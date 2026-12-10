@@ -1,3 +1,4 @@
+import { Platform } from "react-native";
 type Identifier = string;
 import type {
   PluginClientContext,
@@ -10,10 +11,21 @@ export function installPills(client: PluginClientContext) {
     string,
     { workspaceId: string; agentTitle: string; reg: PluginButtonRegistration }
   >();
+  const headerButtons = new Map<string, PluginButtonRegistration>();
   const streams = new Map<string, () => void>(),
     states = new Map<string, State>();
   let stopped = false,
     running = false;
+  const isMobile = Platform.OS === "ios" || Platform.OS === "android";
+
+  function openTower(workspaceId: string) {
+    if (isMobile) {
+      client.openScreen({ screenId: "hub", params: { workspaceId } });
+    } else {
+      client.workspaceLayout(workspaceId).open({ panelId: "tower" });
+    }
+  }
+
   function render(id: string) {
     const pill = pills.get(id);
     if (!pill) return;
@@ -57,7 +69,7 @@ export function installPills(client: PluginClientContext) {
                 workspaceId,
               },
             });
-          client.workspaceLayout(workspaceId).open({ panelId: "tower" });
+          openTower(workspaceId);
         },
       },
     });
@@ -79,6 +91,28 @@ export function installPills(client: PluginClientContext) {
           if (!workspaceId) continue;
           seen.add(id);
           workspaces.add(workspaceId);
+          if (!headerButtons.has(workspaceId)) {
+            headerButtons.set(
+              workspaceId,
+              client.addHeaderButton({
+                id: "ct-hdr-" + workspaceId,
+                workspaceId,
+                button: {
+                  icon: "Crown",
+                  title: "打开总控台",
+                  behavior: {
+                    kind: "action",
+                    onPress() {
+                      client.openScreen({
+                        screenId: "hub",
+                        params: { workspaceId },
+                      });
+                    },
+                  },
+                },
+              }),
+            );
+          }
           const existing = pills.get(id);
           if (existing) {
             existing.agentTitle = agent.title ?? "";
@@ -122,6 +156,11 @@ export function installPills(client: PluginClientContext) {
           p.reg.remove();
           pills.delete(id);
         }
+      for (const [id, reg] of headerButtons)
+        if (!workspaces.has(id)) {
+          reg.remove();
+          headerButtons.delete(id);
+        }
       for (const [id, stop] of streams)
         if (!workspaces.has(id)) {
           stop();
@@ -140,6 +179,7 @@ export function installPills(client: PluginClientContext) {
     stopped = true;
     clearInterval(timer);
     for (const p of pills.values()) p.reg.remove();
+    for (const reg of headerButtons.values()) reg.remove();
     for (const stop of streams.values()) stop();
   };
 }

@@ -11,6 +11,7 @@ import {
   settings,
   control,
   changes,
+  overview,
   inputs,
   toolInputs,
   actionSchema,
@@ -643,6 +644,48 @@ export default function contribute(server: PluginServerContext) {
     if (currentState.root || scopeRoot.get(scopeId)) {
       void syncProjectSchedules(scopeId, paseo, scopeRoot.get(scopeId));
     }
+    await new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve(), { once: true }),
+    );
+  });
+
+  function readOverviewStates(): State[] {
+    const allStates = store.all();
+    const projectRoots = new Set(
+      allStates
+        .filter((s) => s.workspaceId.startsWith("project:") && s.root)
+        .map((s) => normRoot(s.root)),
+    );
+    return allStates
+      .filter(
+        (s) =>
+          s.workspaceId.startsWith("project:") ||
+          !s.root ||
+          !projectRoots.has(normRoot(s.root)),
+      )
+      .sort((a, b) => {
+        const ac = a.chief ? 1 : 0;
+        const bc = b.chief ? 1 : 0;
+        if (ac !== bc) return bc - ac;
+        return a.workspaceId.localeCompare(b.workspaceId);
+      });
+  }
+
+  server.handle(overview, async (_input, { signal, push }) => {
+    if (signal.aborted) return;
+    let pending = Promise.resolve();
+    const emit = () => {
+      pending = pending
+        .then(() => push(readOverviewStates()))
+        .catch((e) => console.error("Overview stream", e));
+    };
+    store.events.on("*", emit);
+    signal.addEventListener(
+      "abort",
+      () => store.events.off("*", emit),
+      { once: true },
+    );
+    emit();
     await new Promise<void>((resolve) =>
       signal.addEventListener("abort", () => resolve(), { once: true }),
     );

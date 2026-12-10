@@ -1,10 +1,22 @@
+import { Platform } from "react-native";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { Panel, Badge } from "./client/panel";
+import { ChiefHubScreen, ChiefSidebarItem } from "./client/hub";
 import { SettingsPage } from "./client/settings";
 import { installPills } from "./client/pills";
 import { control } from "./shared/contracts";
 
 export default function contribute(client: PluginClientContext) {
+  client.addScreen({
+    id: "hub",
+    title: (params) => (params.workspaceId ? "总控台" : "大管家指挥中心"),
+    Component: ChiefHubScreen,
+  });
+  client.addSidebarHeaderItem({
+    id: "hub",
+    title: "大管家",
+    Component: ChiefSidebarItem,
+  });
   client.addWorkspacePanel({
     id: "tower",
     title: "总控台",
@@ -48,8 +60,12 @@ export default function contribute(client: PluginClientContext) {
     argumentHint: "",
     context: "workspace",
     description: "打开总控台面板",
-    onSubmit({ workspaceLayout }) {
-      workspaceLayout.open({ panelId: "tower" });
+    onSubmit({ workspace, workspaceLayout, openScreen }) {
+      if (Platform.OS === "ios" || Platform.OS === "android") {
+        openScreen({ screenId: "hub", params: { workspaceId: workspace.id } });
+      } else {
+        workspaceLayout.open({ panelId: "tower" });
+      }
     },
   });
   return installPills(client);

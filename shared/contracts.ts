@@ -423,3 +423,8 @@ export const changes = defineSubscription({
   input: scope,
   event: stateSchema,
 });
+export const overview = defineSubscription({
+  name: "tower.overview",
+  input: z.object({}),
+  event: z.array(stateSchema),
+});

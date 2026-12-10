@@ -64,6 +64,7 @@ export class Store {
       rmSync(tmp, { force: true });
     }
     this.events.emit(targetId, migrated);
+    this.events.emit("*", migrated);
     return true;
   }
   all() {
@@ -88,6 +89,7 @@ export class Store {
         rmSync(tmp, { force: true });
       }
       this.events.emit(id, s);
+      this.events.emit("*", s);
     }
     return s;
   }

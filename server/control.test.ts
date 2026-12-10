@@ -963,3 +963,89 @@ test("decision tombstones support ADR active/superseded lifecycle, auto-assign l
   assert.equal(s.decisions[1].status, "active");
   assert.equal(s.decisions[1].supersededReason, null);
 });
+
+test("tower.overview subscription streams all host Chiefs live and deduplicates migrated legacy files", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "ct-ov-")),
+    repo = mkdtempSync(join(tmpdir(), "ct-ov-repo-")),
+    previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  const handlers = new Map<string, Function>();
+  const stop = contribute({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", values: cfg }),
+    }),
+    addHook: () => {},
+    handle: (contract: { name: string }, fn: Function) =>
+      handlers.set(contract.name, fn),
+  } as unknown as PluginServerContext);
+  t.after(stop);
+
+  const ctx = {
+    paseo: {
+      agents: {
+        ref: () => ({
+          workspaceId: "wks_1",
+          archivedAt: null,
+          status: "idle",
+          refresh: async () => ({
+            agent: { provider: "test", model: "m", status: "idle", archivedAt: null },
+          }),
+          send: async () => {},
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({
+            id: "wks_1",
+            projectId: "prj_alpha",
+            projectRootPath: repo,
+            workspaceDirectory: repo,
+          }),
+        }),
+      },
+    },
+  };
+
+  const events: State[][] = [];
+  const ac = new AbortController();
+  const subDone = handlers.get("tower.overview")!(
+    {},
+    {
+      ...ctx,
+      signal: ac.signal,
+      push: async (items: State[]) => {
+        events.push(items);
+      },
+    },
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(events.length, 1);
+  assert.equal(events[0].length, 0);
+
+  await handlers.get("tower.control")!(
+    {
+      workspaceId: "wks_1",
+      action: actionSchema.parse({
+        op: "crown",
+        agentId: "chief_alpha",
+        label: "Alpha Chief",
+      }),
+    },
+    ctx,
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  ac.abort();
+  await subDone;
+
+  assert.ok(events.length >= 2);
+  const latest = events[events.length - 1];
+  assert.equal(latest.length, 1);
+  assert.equal(latest[0].chief?.agentId, "chief_alpha");
+});

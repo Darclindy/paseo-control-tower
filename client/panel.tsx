@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Text, View, Pressable } from "react-native";
 import {
   useAgent,
@@ -1088,12 +1088,16 @@ type ModalKind =
   | "schedule"
   | "finding";
 
-export function Panel({
+export function TowerBoard({
   workspaceId,
   theme,
   layout,
   navigation,
-}: PluginWorkspacePanelProps) {
+  headerSlot,
+}: Pick<
+  PluginWorkspacePanelProps,
+  "workspaceId" | "theme" | "layout" | "navigation"
+> & { headerSlot?: ReactNode }) {
   const { s, error } = useStateStream(workspaceId);
   const call = useRpc(control);
   const toast = useToast();
@@ -1154,7 +1158,8 @@ export function Panel({
   if (!s) {
     if (error) {
       return (
-        <View style={{ flex: 1, backgroundColor: c.surface0, padding: 24 }}>
+        <View style={{ flex: 1, backgroundColor: c.surface0, padding: 24, gap: 12 }}>
+          {headerSlot}
           <EmptyBox text={error} colors={c} />
         </View>
       );
@@ -1187,6 +1192,7 @@ export function Panel({
       }}
     >
       <View style={{ width: "100%", maxWidth: 1080, gap: 16 }}>
+        {headerSlot}
         {/* 1. Chief Hero Card */}
         {chief ? (
           <ChiefHeroCard
@@ -3026,5 +3032,16 @@ export function Panel({
         </Modal.Content>
       </Modal>
     </ScrollView>
+  );
+}
+
+export function Panel(props: PluginWorkspacePanelProps) {
+  return (
+    <TowerBoard
+      workspaceId={props.workspaceId}
+      theme={props.theme}
+      layout={props.layout}
+      navigation={props.navigation}
+    />
   );
 }
