@@ -330,6 +330,16 @@ export default function contribute(server: PluginServerContext) {
           });
           throw error;
         }
+        if (cfg.autoPin) {
+          try {
+            const wsRef = paseo.workspaces.ref(targetWorkspaceId);
+            if (typeof wsRef.setPinned === "function") {
+              await wsRef.setPinned(true);
+            }
+          } catch (e) {
+            console.warn("Control Tower pin chief workspace", targetWorkspaceId, e);
+          }
+        }
         if (a.archivePrevious) {
           try {
             await paseo.agents.ref(old.agentId).archive();
@@ -546,6 +556,20 @@ export default function contribute(server: PluginServerContext) {
             ),
             { activeTurnBehavior: "queue" },
           );
+      if (cfg.autoPin && state.chief?.workspaceId) {
+        try {
+          const wsRef = paseo.workspaces.ref(state.chief.workspaceId);
+          if (typeof wsRef.setPinned === "function") {
+            await wsRef.setPinned(true);
+          }
+        } catch (e) {
+          console.warn(
+            "Control Tower pin chief workspace",
+            state.chief.workspaceId,
+            e,
+          );
+        }
+      }
       if (cfg.autoRename)
         await execCommand(
           "paseo",

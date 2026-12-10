@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import {
   useAgent,
   useHosts,
@@ -74,6 +74,155 @@ function countStateAlerts(s: State) {
   };
 }
 
+function sortStatesByProject(states: State[]) {
+  return [...states].sort((a, b) => {
+    const na = a.root ? baseName(a.root) : a.workspaceId;
+    const nb = b.root ? baseName(b.root) : b.workspaceId;
+    return na.localeCompare(nb);
+  });
+}
+
+const handledJumpKeys = new Set<string>();
+
+function rememberJumpKey(key: string) {
+  handledJumpKeys.add(key);
+  if (handledJumpKeys.size > 60) {
+    const oldest = handledJumpKeys.values().next().value;
+    if (oldest) handledJumpKeys.delete(oldest);
+  }
+}
+
+function PinnedChiefSidebarRow({
+  state,
+  theme,
+  currentScreen,
+  openScreen,
+}: {
+  state: State;
+  theme: PluginSidebarItemProps["theme"];
+  currentScreen: PluginSidebarItemProps["currentScreen"];
+  openScreen: PluginSidebarItemProps["openScreen"];
+}) {
+  const chief = state.chief!;
+  const targetWsId = chief.workspaceId || state.workspaceId;
+  const ws = useWorkspace(targetWsId);
+  const agent = useAgent(chief.agentId);
+  const c = theme.colors;
+
+  const projectName =
+    ws?.projectDisplayName ||
+    (state.root ? baseName(state.root) : state.workspaceId);
+  const alerts = countStateAlerts(state);
+  const activeWorkers = state.workers.filter((w) => w.status === "active").length;
+  const isOverdue = chief.handoffRequired;
+  const isRunning = agent?.status === "running";
+
+  const icon = isOverdue
+    ? "AlertOctagon"
+    : isRunning
+      ? "Activity"
+      : "MessageSquare";
+
+  const isTowerActive =
+    currentScreen?.screenId === "hub" &&
+    currentScreen.params.workspaceId === targetWsId &&
+    !currentScreen.params.jumpAgentId;
+
+  const trailing = (
+    <Pressable
+      onPress={() =>
+        openScreen({ screenId: "hub", params: { workspaceId: targetWsId } })
+      }
+      hitSlop={6}
+      accessibilityRole="button"
+      accessibilityLabel={`打开 ${projectName} 总控台`}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 4,
+        opacity: pressed ? 0.65 : 1,
+        paddingVertical: 2,
+        paddingHorizontal: 2,
+      })}
+    >
+      {activeWorkers > 0 && (
+        <View
+          style={{
+            backgroundColor: c.surface2,
+            borderColor: c.border,
+            borderWidth: 1,
+            borderRadius: 999,
+            paddingHorizontal: 5,
+            paddingVertical: 1,
+          }}
+        >
+          <Text
+            style={{
+              color: c.foregroundMuted,
+              fontSize: 10,
+              fontWeight: "600",
+            }}
+          >
+            {`W${activeWorkers}`}
+          </Text>
+        </View>
+      )}
+      {alerts.total > 0 || isOverdue ? (
+        <View
+          style={{
+            backgroundColor: c.statusDanger,
+            borderRadius: 999,
+            paddingHorizontal: 5,
+            paddingVertical: 1,
+          }}
+        >
+          <Text
+            style={{
+              color: c.accentForeground,
+              fontSize: 10,
+              fontWeight: "700",
+            }}
+          >
+            {alerts.total > 0 ? String(alerts.total) : "!"}
+          </Text>
+        </View>
+      ) : (
+        <View
+          style={{
+            backgroundColor: c.surface2,
+            borderColor: c.border,
+            borderWidth: 1,
+            borderRadius: 6,
+            padding: 3,
+          }}
+        >
+          <Icon name="LayoutDashboard" size={11} color={c.foregroundMuted} />
+        </View>
+      )}
+    </Pressable>
+  );
+
+  return (
+    <SidebarRow
+      id={`chief-${chief.agentId}`}
+      icon={icon}
+      label={projectName}
+      active={isTowerActive}
+      trailing={trailing}
+      onPress={() =>
+        openScreen({
+          screenId: "hub",
+          params: {
+            workspaceId: targetWsId,
+            jumpAgentId: chief.agentId,
+            ts: String(Date.now()),
+          },
+        })
+      }
+    />
+  );
+}
+
 export function ChiefSidebarItem({
   theme,
   host,
@@ -83,7 +232,7 @@ export function ChiefSidebarItem({
   const { list } = useOverviewStream();
   const hosts = useHosts();
   const c = theme.colors;
-  const chiefs = (list ?? []).filter((s) => Boolean(s.chief));
+  const chiefs = sortStatesByProject((list ?? []).filter((s) => Boolean(s.chief)));
   const totalAlerts = chiefs.reduce(
     (sum, s) => sum + countStateAlerts(s).total,
     0,
@@ -140,13 +289,27 @@ export function ChiefSidebarItem({
     ) : undefined;
 
   return (
-    <SidebarRow
-      icon="Crown"
-      label={label}
-      active={currentScreen?.screenId === "hub"}
-      trailing={trailing}
-      onPress={() => openScreen({ screenId: "hub" })}
-    />
+    <>
+      <SidebarRow
+        id="hub"
+        icon="Crown"
+        label={label}
+        active={
+          currentScreen?.screenId === "hub" && !currentScreen.params.workspaceId
+        }
+        trailing={trailing}
+        onPress={() => openScreen({ screenId: "hub" })}
+      />
+      {chiefs.map((s) => (
+        <PinnedChiefSidebarRow
+          key={s.chief!.agentId}
+          state={s}
+          theme={theme}
+          currentScreen={currentScreen}
+          openScreen={openScreen}
+        />
+      ))}
+    </>
   );
 }
 
@@ -405,8 +568,29 @@ export function ChiefHubScreen({
     setSelectedWorkspaceId(params.workspaceId ?? "");
   }, [params.workspaceId]);
 
+  useEffect(() => {
+    const jumpAgentId = params.jumpAgentId;
+    if (!jumpAgentId || !navigation) return;
+    const jumpKey = `${host.id}:${jumpAgentId}:${params.ts ?? ""}`;
+    if (handledJumpKeys.has(jumpKey)) return;
+    const tsNum = params.ts ? Number(params.ts) : NaN;
+    if (Number.isFinite(tsNum) && Date.now() - tsNum > 10000) return;
+    rememberJumpKey(jumpKey);
+    navigation.openAgent({
+      agentId: jumpAgentId,
+      serverId: host.id,
+      focusHost: true,
+    });
+  }, [params.jumpAgentId, params.ts, host.id, navigation]);
+
   // Direct Control Tower view inside the cross-platform Screen (works on iOS/Android/Web/Desktop!)
   if (selectedWorkspaceId) {
+    const matchedState = (list ?? []).find(
+      (s) =>
+        s.workspaceId === selectedWorkspaceId ||
+        s.chief?.workspaceId === selectedWorkspaceId,
+    );
+    const matchedChiefId = matchedState?.chief?.agentId;
     return (
       <TowerBoard
         workspaceId={selectedWorkspaceId}
@@ -429,14 +613,32 @@ export function ChiefHubScreen({
               paddingVertical: 8,
             }}
           >
-            <ActionButton
-              icon="ArrowLeft"
-              label="返回大管家总览"
-              compact
-              variant="secondary"
-              onPress={() => setSelectedWorkspaceId("")}
-              colors={c}
-            />
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <ActionButton
+                icon="ArrowLeft"
+                label="返回大管家总览"
+                compact
+                variant="secondary"
+                onPress={() => setSelectedWorkspaceId("")}
+                colors={c}
+              />
+              {matchedChiefId && navigation && (
+                <ActionButton
+                  icon="MessageSquare"
+                  label="进入大管家对话"
+                  compact
+                  variant="primary"
+                  onPress={() =>
+                    navigation.openAgent({
+                      agentId: matchedChiefId,
+                      serverId: host.id,
+                      focusHost: true,
+                    })
+                  }
+                  colors={c}
+                />
+              )}
+            </View>
             <Pill
               icon="Server"
               label={host.label}
@@ -461,7 +663,7 @@ export function ChiefHubScreen({
     return <Loading />;
   }
 
-  const withChief = list.filter((s) => Boolean(s.chief));
+  const withChief = sortStatesByProject(list.filter((s) => Boolean(s.chief)));
   const withoutChief = list.filter(
     (s) =>
       !s.chief &&

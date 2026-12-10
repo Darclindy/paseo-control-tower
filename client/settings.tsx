@@ -58,6 +58,7 @@ function Editor({
     auditPaths: initial.auditPaths.join("\n"),
     deniedCommandPatterns: initial.deniedCommandPatterns.join("\n"),
     autoRename: initial.autoRename,
+    autoPin: initial.autoPin,
     notifyChief: initial.notifyChief,
   });
   const [saving, setSaving] = useState(false);
@@ -77,6 +78,7 @@ function Editor({
       auditPaths: lines(values.auditPaths),
       deniedCommandPatterns: lines(values.deniedCommandPatterns),
       autoRename: values.autoRename,
+      autoPin: values.autoPin,
       notifyChief: values.notifyChief,
     });
     if (!parsed.success) {
@@ -190,6 +192,12 @@ function Editor({
 
         <SettingsSection title="自动化选项">
           <SettingsCard>
+            <SettingsSwitch
+              label="自动置顶大管家所在工作区"
+              hint="设为大管家或换班时自动在 Paseo 侧边栏置顶该工作区"
+              value={values.autoPin}
+              onValueChange={(v) => set({ ...values, autoPin: v })}
+            />
             <SettingsSwitch
               label="自动重命名大管家会话"
               hint="设为大管家或换班时自动冠名会话标题"

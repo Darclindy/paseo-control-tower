@@ -542,6 +542,7 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
     config: Record<string, unknown>;
   }> = [];
   const archived: string[] = [];
+  const pinned: Array<{ workspaceId: string; value: boolean }> = [];
   const sent: Array<{ agentId: string; text: string }> = [];
   const ctx = {
     paseo: {
@@ -570,13 +571,17 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
         }),
       },
       workspaces: {
-        ref: () => ({
+        ref: (workspaceId: string) => ({
           refresh: async () => ({
-            id: "wks_main",
+            id: workspaceId,
             projectId: "prj_rot",
             projectRootPath: repo,
             workspaceDirectory: repo,
           }),
+          setPinned: async (value: boolean) => {
+            pinned.push({ workspaceId, value });
+            return { pinned: value };
+          },
           agents: {
             create: async (opts: {
               agentId: string;
@@ -605,6 +610,7 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
 
   await rpc({ op: "crown", agentId: "chief_1", label: "Chief-1" });
   assert.match(sent.at(-1)!.text, /AGENTS\.md/);
+  assert.deepEqual(pinned, [{ workspaceId: "wks_main", value: true }]);
 
   // Register and close one worker so it appears in recentClosedWorkers
   await rpc({
@@ -649,6 +655,10 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
   assert.equal(created[0].config.modeId, "full-access");
   assert.equal(created[0].config.thinkingOptionId, "high");
   assert.deepEqual(archived, ["chief_1"]);
+  assert.deepEqual(pinned, [
+    { workspaceId: "wks_main", value: true },
+    { workspaceId: "wks_main", value: true },
+  ]);
 
   // Handover message has brief + AGENTS.md + notes + recentClosedWorkers, and does NOT duplicate role instructions
   const handoffMsg = sent.at(-1)!.text;

@@ -35,6 +35,7 @@ export const configSchema = z
     auditPaths: paths.default([]),
     deniedCommandPatterns: patterns.default([]),
     autoRename: z.boolean().default(false),
+    autoPin: z.boolean().default(true),
     notifyChief: z.boolean().default(false),
   })
   .refine((v) => v.warnTurns <= v.hardTurns, "warnTurns 超过 hardTurns");
