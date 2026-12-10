@@ -553,6 +553,7 @@ export default function contribute(server: PluginServerContext) {
               state,
               actionToApply.agentId,
               detectProjectDocs(state.root || resolvedRoot),
+              cfg.chiefPreferences,
             ),
             { activeTurnBehavior: "queue" },
           );
@@ -761,9 +762,11 @@ export default function contribute(server: PluginServerContext) {
             ctx.agent.workspaceId,
             effectiveAuditPaths(result.state, cfg.auditPaths),
             verbose,
+            cfg.chiefPreferences,
           );
           const prompt = instructions(result.state, ctx.agent.id, {
             scheduleId: agentScheduleMeta.get(ctx.agent.id)?.scheduleId,
+            hostPreferences: cfg.chiefPreferences,
           });
           return {
             text:
@@ -799,7 +802,10 @@ export default function contribute(server: PluginServerContext) {
         runId: scheduleRunId,
       });
     }
-    const prompt = instructions(s, request.agentId, { scheduleId });
+    const prompt = instructions(s, request.agentId, {
+      scheduleId,
+      hostPreferences: cfg.chiefPreferences,
+    });
     return {
       ...request,
       tools: [...request.tools, ...tools],

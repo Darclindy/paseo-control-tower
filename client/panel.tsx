@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { Text, View, Pressable } from "react-native";
 import {
   useAgent,
+  useSettings,
   useSubscription,
   useRpc,
   useWorkspaceLayout,
@@ -19,6 +20,7 @@ import {
 import {
   changes,
   control,
+  settings,
   type State,
   type Action,
   type FindingSeverity,
@@ -1084,6 +1086,7 @@ type ModalKind =
   | "decision"
   | "supersede"
   | "auditPaths"
+  | "preferences"
   | "rotate"
   | "schedule"
   | "finding";
@@ -1099,6 +1102,11 @@ export function TowerBoard({
   "workspaceId" | "theme" | "layout" | "navigation"
 > & { headerSlot?: ReactNode }) {
   const { s, error } = useStateStream(workspaceId);
+  const hostSettingsDoc = useSettings(settings);
+  const hostPreferences =
+    hostSettingsDoc.status === "ready"
+      ? hostSettingsDoc.values.chiefPreferences.trim()
+      : "";
   const call = useRpc(control);
   const toast = useToast();
   const workspaceLayout = useWorkspaceLayout(workspaceId);
@@ -2230,6 +2238,120 @@ export function TowerBoard({
           )}
         </SectionCard>
 
+        {/* 8. User Preferences & Dispatch Biases (Two-Tier) */}
+        <SectionCard
+          icon="SlidersHorizontal"
+          title="大管家偏好与派单倾向"
+          colors={c}
+          action={
+            <ActionButton
+              icon="Pencil"
+              label={s.projectPreferences ? "编辑本项目偏好" : "配置本项目偏好"}
+              compact
+              variant="secondary"
+              disabled={busy}
+              onPress={() =>
+                openModal("preferences", {
+                  preferences: s.projectPreferences || "",
+                })
+              }
+              colors={c}
+            />
+          }
+        >
+          {!hostPreferences && !s.projectPreferences ? (
+            <EmptyBox
+              text="尚未配置个人偏好或派单倾向"
+              hint="适合填写个人选模型习惯（如检查派 Codex、编码派 Claude）、本机环境约束或汇报偏好。作为软性参考仅注入大管家，不覆盖项目规范与硬性红线；本机全局偏好可在插件设置页配置。"
+              colors={c}
+            />
+          ) : (
+            <View style={{ gap: 10 }}>
+              {Boolean(hostPreferences) && (
+                <ItemCard colors={c}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <Pill
+                      icon="Server"
+                      label="本机全局偏好（生效中）"
+                      color={c.foregroundMuted}
+                      backgroundColor={c.surface1}
+                      borderColor={c.border}
+                    />
+                    <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
+                      在插件设置页修改，对本机所有项目大管家生效
+                    </Text>
+                  </View>
+                  <Text
+                    style={{
+                      color: c.foreground,
+                      fontSize: 12,
+                      lineHeight: 18,
+                    }}
+                  >
+                    {hostPreferences}
+                  </Text>
+                </ItemCard>
+              )}
+              {Boolean(s.projectPreferences) ? (
+                <ItemCard colors={c} accentColor={c.accent}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <Pill
+                      icon="SlidersHorizontal"
+                      label="本项目补充偏好（换班自动继承）"
+                      color={c.accent}
+                      backgroundColor={c.surface1}
+                      borderColor={c.border}
+                    />
+                    <ActionButton
+                      icon="Trash2"
+                      label="清空"
+                      compact
+                      variant="ghost"
+                      disabled={busy}
+                      onPress={() =>
+                        void run(
+                          { op: "set_preferences", preferences: "" },
+                          "已清空本项目偏好",
+                        )
+                      }
+                      colors={c}
+                    />
+                  </View>
+                  <Text
+                    style={{
+                      color: c.foreground,
+                      fontSize: 12,
+                      lineHeight: 18,
+                    }}
+                  >
+                    {s.projectPreferences}
+                  </Text>
+                </ItemCard>
+              ) : (
+                <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+                  本项目尚未填写补充偏好；当前仅继承上方本机全局偏好。
+                </Text>
+              )}
+            </View>
+          )}
+        </SectionCard>
+
         {/* Footer Scope Bar */}
         <View
           style={{
@@ -3026,6 +3148,64 @@ export function TowerBoard({
                   "巡检发现已保存",
                 );
               }}
+              colors={c}
+            />
+          </View>
+        </Modal.Content>
+      </Modal>
+      <Modal
+        title="配置本项目大管家偏好"
+        open={modal === "preferences"}
+        onOpenChange={(open) => !open && setModal("")}
+      >
+        <Modal.Content>
+          <Text
+            style={{
+              color: c.foregroundMuted,
+              fontSize: 12,
+              lineHeight: 18,
+            }}
+          >
+            仅作用于当前项目的大管家（与本机全局偏好自动叠加，换班后永久继承），作为软性参考，不覆盖项目规范、安全红线和已定案墓碑。
+          </Text>
+          <FormField
+            label="本项目补充偏好 / 派单倾向"
+            placeholder={
+              "例如：\n- 本项目代码审稿和单测优先派给 Codex GPT\n- 本项目核心业务/前端编码优先派给 Claude\n- 跑测试请优先在指定环境或隔离目录执行"
+            }
+            multiline
+            value={fields.preferences ?? ""}
+            onChangeText={(v) => setFields({ ...fields, preferences: v })}
+            colors={c}
+          />
+          <View
+            style={{
+              flexDirection: "row",
+              justifyContent: "flex-end",
+              gap: 8,
+              marginTop: 6,
+            }}
+          >
+            <ActionButton
+              label="取消"
+              variant="secondary"
+              onPress={() => setModal("")}
+              colors={c}
+            />
+            <ActionButton
+              icon="Check"
+              label="保存偏好"
+              variant="primary"
+              disabled={busy}
+              onPress={() =>
+                void run(
+                  {
+                    op: "set_preferences",
+                    preferences: (fields.preferences ?? "").trim(),
+                  },
+                  "本项目偏好已保存（大管家下次检查状态或新会话生效）",
+                )
+              }
               colors={c}
             />
           </View>

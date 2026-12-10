@@ -17,6 +17,7 @@ export function empty(workspaceId: string, defaults: string[] = []): State {
     generation: 1,
     previousChiefAgentId: null,
     handoffNotes: "",
+    projectPreferences: "",
     chief: null,
     hypotheses: [],
     workers: [],
@@ -115,6 +116,9 @@ export function apply(
       return;
     case "set_audit_paths":
       s.auditPaths = Array.from(new Set(a.paths));
+      return;
+    case "set_preferences":
+      s.projectPreferences = a.preferences.trim();
       return;
     case "register_worker": {
       const d = inputs.register_worker.parse(a.data);
@@ -440,10 +444,27 @@ export function apply(
   }
 }
 
+export function formatUserPreferences(
+  hostPreferences?: string,
+  projectPreferences?: string,
+) {
+  const host = (hostPreferences ?? "").trim();
+  const project = (projectPreferences ?? "").trim();
+  if (!host && !project) return "";
+  const blocks: string[] = [];
+  if (host) blocks.push(`[全局偏好（本机）]\n${host}`);
+  if (project) blocks.push(`[本项目补充偏好]\n${project}`);
+  return [
+    "【用户自定义偏好与派单倾向（软性参考）】",
+    "以下为用户个人习惯与当前环境偏好，在不违背项目规范、安全红线和已定案决策禁令的前提下尽量遵循；若指定模型/工具不可用或遇到明显不适用场景，可灵活调整并简明告知用户：",
+    ...blocks,
+  ].join("\n");
+}
+
 export function instructions(
   s: State,
   id: string,
-  opts?: { scheduleId?: string },
+  opts?: { scheduleId?: string; hostPreferences?: string },
 ) {
   const c = s.chief,
     worker = s.workers.find((w) => w.agentId === id && w.status === "active");
@@ -492,6 +513,7 @@ export function instructions(
         (w) =>
           `⚠️ 僵尸租约提醒：Worker ${w.workerId}（${w.goal}）${w.staleReason}，请核实后调用 ct_close_worker 释放租约。`,
       ),
+      formatUserPreferences(opts?.hostPreferences, s.projectPreferences),
     ]
       .filter(Boolean)
       .join("\n");
@@ -530,6 +552,7 @@ export function crownGreeting(
   s: State,
   agentId: string,
   projectDocs: string[] = [],
+  hostPreferences = "",
 ) {
   const activeWorkers = s.workers.filter((w) => w.status === "active").length;
   const openAlerts = s.redAlerts.filter((a) => a.status === "open").length;
@@ -540,7 +563,7 @@ export function crownGreeting(
   const emptyBoard =
     !s.hypotheses.length && !activeWorkers && !openAlerts && !activeDecisionsCount;
   return [
-    instructions(s, agentId),
+    instructions(s, agentId, { hostPreferences }),
     "",
     ...(projectDocs.length
       ? [`请先用 read_file 精读本项目规范文档：${projectDocs.join("、")}。`]
@@ -557,6 +580,7 @@ export function compactStatus(
   callerWorkspaceId: string | null,
   effectiveAuditPaths: string[],
   verbose = false,
+  hostPreferences = "",
 ) {
   const activeWorkers = s.workers.filter((w) => w.status === "active");
   const activeWorker = activeWorkers.find((w) => w.agentId === agentId) ?? null;
@@ -602,11 +626,21 @@ export function compactStatus(
     summary: sc.lastReport?.summary ?? "",
     reportPath: sc.lastReport?.reportPath ?? null,
   }));
+  const hostPref = hostPreferences.trim();
+  const projPref = (s.projectPreferences ?? "").trim();
+  const userPreferences =
+    self.role === "chief" && (hostPref || projPref)
+      ? {
+          ...(hostPref ? { host: hostPref } : {}),
+          ...(projPref ? { project: projPref } : {}),
+        }
+      : undefined;
   if (verbose) {
     return {
       self,
       root: s.root,
       chief: chiefSummary,
+      ...(userPreferences ? { userPreferences } : {}),
       auditPaths: effectiveAuditPaths,
       hypotheses: s.hypotheses,
       workers: s.workers,
@@ -622,6 +656,7 @@ export function compactStatus(
     self,
     root: s.root,
     chief: chiefSummary,
+    ...(userPreferences ? { userPreferences } : {}),
     auditPaths: effectiveAuditPaths,
     hypotheses: s.hypotheses,
     activeWorkers,

@@ -1059,3 +1059,146 @@ test("tower.overview subscription streams all host Chiefs live and deduplicates 
   assert.equal(latest.length, 1);
   assert.equal(latest[0].chief?.agentId, "chief_alpha");
 });
+
+test("two-tier user preferences inject softly into chief only and hot-reload via ct_get_status", async (t) => {
+  const s = chief();
+  act(s, {
+    op: "set_preferences",
+    preferences: "本项目前端编码优先 Claude，单测优先 Codex",
+  });
+  assert.equal(
+    s.projectPreferences,
+    "本项目前端编码优先 Claude，单测优先 Codex",
+  );
+  act(s, register);
+
+  const hostPref = "检查类工作优先派给 Codex GPT，复杂编码优先派给 Claude";
+  const chiefPrompt = instructions(s, "a", { hostPreferences: hostPref });
+  assert.match(chiefPrompt, /软性参考/);
+  assert.match(chiefPrompt, /\[全局偏好（本机）\]/);
+  assert.match(chiefPrompt, /Codex GPT/);
+  assert.match(chiefPrompt, /\[本项目补充偏好\]/);
+  assert.match(chiefPrompt, /本项目前端编码优先 Claude/);
+
+  // Must NOT leak into worker, observer, or scheduled patrol prompts
+  const workerPrompt = instructions(s, "worker", { hostPreferences: hostPref });
+  assert.doesNotMatch(workerPrompt, /软性参考/);
+  assert.doesNotMatch(workerPrompt, /Codex GPT/);
+
+  const observerPrompt = instructions(s, "random_agent", {
+    hostPreferences: hostPref,
+  });
+  assert.doesNotMatch(observerPrompt, /软性参考/);
+
+  const patrolPrompt = instructions(s, "patrol_agent", {
+    scheduleId: "sched_1",
+    hostPreferences: hostPref,
+  });
+  assert.doesNotMatch(patrolPrompt, /软性参考/);
+
+  // Live hook & ct_get_status hot-reload check
+  const home = mkdtempSync(join(tmpdir(), "ct-pref-")),
+    repo = mkdtempSync(join(tmpdir(), "ct-pref-repo-")),
+    previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  const hostCfg = configSchema.parse({
+    chiefPreferences: hostPref,
+  });
+  const hooks = new Map<string, Function>(),
+    handlers = new Map<string, Function>();
+  const stop = contribute({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", values: hostCfg }),
+    }),
+    addHook: (name: string, fn: Function) => hooks.set(name, fn),
+    handle: (contract: { name: string }, fn: Function) =>
+      handlers.set(contract.name, fn),
+  } as unknown as PluginServerContext);
+  t.after(stop);
+
+  const ctx = {
+    paseo: {
+      agents: {
+        ref: () => ({
+          workspaceId: "wks_p",
+          archivedAt: null,
+          status: "idle",
+          refresh: async () => ({
+            agent: { provider: "test", model: "m", status: "idle", archivedAt: null },
+          }),
+          send: async () => {},
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({
+            id: "wks_p",
+            projectId: "prj_pref",
+            projectRootPath: repo,
+            workspaceDirectory: repo,
+          }),
+        }),
+      },
+    },
+  };
+
+  await handlers.get("tower.control")!(
+    {
+      workspaceId: "wks_p",
+      action: actionSchema.parse({
+        op: "crown",
+        agentId: "chief_p",
+        label: "Chief-P",
+      }),
+    },
+    ctx,
+  );
+  await handlers.get("tower.control")!(
+    {
+      workspaceId: "wks_p",
+      action: actionSchema.parse({
+        op: "set_preferences",
+        preferences: "本项目测试走隔离容器",
+      }),
+    },
+    ctx,
+  );
+
+  const openChief = await hooks.get("agent.open.before")!(
+    {
+      request: {
+        workspaceId: "wks_p",
+        agentId: "chief_p",
+        purpose: "interactive",
+        tools: [],
+        appendSystemPrompt: [],
+      },
+    },
+    ctx,
+  );
+  assert.match(openChief.appendSystemPrompt.join("\n"), /Codex GPT/);
+  assert.match(openChief.appendSystemPrompt.join("\n"), /本项目测试走隔离容器/);
+
+  const getStatusTool = openChief.tools.find(
+    (tool: { name: string }) => tool.name === "ct_get_status",
+  );
+  const chiefStatus = await getStatusTool.execute(
+    {},
+    { ...ctx, agent: { id: "chief_p", workspaceId: "wks_p" } },
+  );
+  assert.match(chiefStatus.text, /"userPreferences"/);
+  assert.match(chiefStatus.text, /本项目测试走隔离容器/);
+
+  const observerStatus = await getStatusTool.execute(
+    {},
+    { ...ctx, agent: { id: "other_agent", workspaceId: "wks_p" } },
+  );
+  assert.doesNotMatch(observerStatus.text, /"userPreferences"/);
+});

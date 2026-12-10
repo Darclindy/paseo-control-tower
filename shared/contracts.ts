@@ -32,6 +32,7 @@ const thresholds = {
 export const configSchema = z
   .object({
     ...thresholds,
+    chiefPreferences: z.string().trim().max(4000).default(""),
     auditPaths: paths.default([]),
     deniedCommandPatterns: patterns.default([]),
     autoRename: z.boolean().default(false),
@@ -296,6 +297,10 @@ export const actionSchema = z.discriminatedUnion("op", [
   }),
   z.object({ op: z.literal("rules"), patterns }),
   z.object({ op: z.literal("set_audit_paths"), paths }),
+  z.object({
+    op: z.literal("set_preferences"),
+    preferences: z.string().trim().max(4000),
+  }),
   z.object({ op: z.literal("restore_decision"), decisionId: str }),
   z.object({ op: z.literal("sync_schedules") }),
   z.object({
@@ -374,6 +379,7 @@ export const stateSchema = z.object({
   generation: z.number().int().nonnegative().default(1),
   previousChiefAgentId: z.string().nullable().default(null),
   handoffNotes: z.string().default(""),
+  projectPreferences: z.string().default(""),
   chief: chiefSchema.nullable(),
   hypotheses: z.array(hypothesis),
   workers: z.array(

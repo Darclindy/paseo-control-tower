@@ -55,6 +55,7 @@ function Editor({
     warnTurns: String(initial.warnTurns),
     hardTurns: String(initial.hardTurns),
     maxCompacts: String(initial.maxCompacts),
+    chiefPreferences: initial.chiefPreferences,
     auditPaths: initial.auditPaths.join("\n"),
     deniedCommandPatterns: initial.deniedCommandPatterns.join("\n"),
     autoRename: initial.autoRename,
@@ -75,6 +76,7 @@ function Editor({
       warnTurns: Number(values.warnTurns),
       hardTurns: Number(values.hardTurns),
       maxCompacts: Number(values.maxCompacts),
+      chiefPreferences: values.chiefPreferences.trim(),
       auditPaths: lines(values.auditPaths),
       deniedCommandPatterns: lines(values.deniedCommandPatterns),
       autoRename: values.autoRename,
@@ -108,6 +110,37 @@ function Editor({
       }}
     >
       <View style={{ width: "100%", maxWidth: 820, gap: 18 }}>
+        <SettingsSection title="大管家偏好与派单倾向（本机全局）">
+          <SettingsCard>
+            <SettingsRow
+              label="个人偏好与环境约束（软性参考）"
+              hint="仅注入给本机所有项目的大管家，作为软性参考（不覆盖项目规范、安全红线和墓碑禁令）；可在各项目总控台再做项目级补充"
+            >
+              <TextInput
+                multiline
+                value={values.chiefPreferences}
+                onChangeText={(v) => set({ ...values, chiefPreferences: v })}
+                placeholder={
+                  "例如：\n- 代码审查、巡检、单测优先派给 Codex GPT\n- 复杂功能实现、前端改造优先派给 Claude\n- 本机某个模型额度紧张时，轻量查询优先用省额度模型\n- 汇报时先给结论和风险，再展开细节"
+                }
+                placeholderTextColor={c.foregroundMuted}
+                style={{
+                  color: c.foreground,
+                  backgroundColor: c.surface2,
+                  borderColor: c.border,
+                  borderWidth: 1,
+                  borderRadius: 8,
+                  padding: 10,
+                  minHeight: 112,
+                  fontSize: 13,
+                  lineHeight: 20,
+                  textAlignVertical: "top",
+                }}
+              />
+            </SettingsRow>
+          </SettingsCard>
+        </SettingsSection>
+
         <SettingsSection title="大管家换班水位">
           <SettingsCard>
             <SettingsInput
