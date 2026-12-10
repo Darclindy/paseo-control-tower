@@ -270,8 +270,8 @@ test("project-scoped sharing allows cross-worktree workers, custom alertId, self
   });
 
   // Write a push-delivered audit file in repo
-  const auditRel = "data/2026-12-09_1800_strategic.md";
-  writeFileSync(join(repo, "2026-12-09_1800_strategic.md"), "PREMISE_ALERT\n");
+  const auditRel = "docs/2026-01-01_audit.md";
+  writeFileSync(join(repo, "2026-01-01_audit.md"), "PREMISE_ALERT\n");
   const { createHash } = await import("node:crypto");
   const expectedSha = createHash("sha256")
     .update("PREMISE_ALERT\n")
@@ -295,13 +295,13 @@ test("project-scoped sharing allows cross-worktree workers, custom alertId, self
   > = {
     wks_main: {
       id: "wks_main",
-      projectId: "prj_quant",
+      projectId: "prj_demo",
       projectRootPath: repo,
       workspaceDirectory: repo,
     },
     wks_wt1: {
       id: "wks_wt1",
-      projectId: "prj_quant",
+      projectId: "prj_demo",
       projectRootPath: repo,
       workspaceDirectory: join(repo, ".wt1"),
     },
@@ -385,9 +385,9 @@ test("project-scoped sharing allows cross-worktree workers, custom alertId, self
   const crowned = await rpc("wks_main", {
     op: "crown",
     agentId: "chief1",
-    label: "Chief-Quant",
+    label: "Chief-Demo",
   });
-  assert.equal(crowned.state.workspaceId, "project:prj_quant");
+  assert.equal(crowned.state.workspaceId, "project:prj_demo");
   assert.equal(crowned.state.chief.workspaceId, "wks_main");
   assert.match(sent.at(-1)!, /你已就任本项目大管家/);
 
@@ -418,10 +418,10 @@ test("project-scoped sharing allows cross-worktree workers, custom alertId, self
   // 4. Chief registers cross-worktree worker1 -> succeeds! Outsider from another project -> rejected!
   await invoke("ct_register_worker", "chief1", "wks_main", {
     agentId: "worker1",
-    track: "bsc",
+    track: "backend",
     goal: "backfill",
     worktree: join(repo, ".wt1"),
-    leases: ["bsc_funding"],
+    leases: ["db_migration"],
   });
   await assert.rejects(
     invoke("ct_register_worker", "chief1", "wks_main", {
@@ -444,15 +444,15 @@ test("project-scoped sharing allows cross-worktree workers, custom alertId, self
   // 6. Custom alertId preserved and resolvable by that ID
   await invoke("ct_manage_alert", "chief1", "wks_main", {
     action: "open",
-    alertId: "ALERT-BSC-PARITY-BOMB",
+    alertId: "ALERT-API-DRIFT",
     severity: "critical",
-    source: "strategic-1800",
+    source: "audit-1800",
     summary: "parity drift",
   });
   await assert.rejects(
     invoke("ct_manage_alert", "chief1", "wks_main", {
       action: "open",
-      alertId: "ALERT-BSC-PARITY-BOMB",
+      alertId: "ALERT-API-DRIFT",
       severity: "warning",
       source: "dup",
       summary: "dup",
@@ -461,7 +461,7 @@ test("project-scoped sharing allows cross-worktree workers, custom alertId, self
   );
   await invoke("ct_manage_alert", "chief1", "wks_main", {
     action: "resolve",
-    alertId: "ALERT-BSC-PARITY-BOMB",
+    alertId: "ALERT-API-DRIFT",
   });
   const chiefCompact = await invoke("ct_get_status", "chief1", "wks_main", {});
   assert.equal(chiefCompact.structuredContent.self.role, "chief");
@@ -476,7 +476,7 @@ test("project-scoped sharing allows cross-worktree workers, custom alertId, self
     /未找到审计文件/,
   );
   await invoke("ct_ack_audit", "chief1", "wks_main", {
-    path: join(repo, "2026-12-09_1800_strategic.md"),
+    path: join(repo, "2026-01-01_audit.md"),
     sha256: expectedSha,
   });
   const afterAck = await rpc("wks_main", { op: "get_status", data: {} });
@@ -486,9 +486,9 @@ test("project-scoped sharing allows cross-worktree workers, custom alertId, self
   // 8. Project-level audit paths setting
   const withPaths = await rpc("wks_main", {
     op: "set_audit_paths",
-    paths: ["2026-12-09_1800_strategic.md"],
+    paths: ["2026-01-01_audit.md"],
   });
-  assert.deepEqual(withPaths.state.auditPaths, ["2026-12-09_1800_strategic.md"]);
+  assert.deepEqual(withPaths.state.auditPaths, ["2026-01-01_audit.md"]);
 });
 
 test("legacy workspace state migrates seamlessly to project scope", (t) => {
@@ -612,9 +612,9 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
     data: {
       agentId: "w_done",
       track: "ops",
-      goal: "Deploy v2026.12.09-3",
+      goal: "Deploy release v1.2.0",
       worktree: repo,
-      leases: ["dev_deploy"],
+      leases: ["staging_deploy"],
     },
   });
   const afterReg = await rpc({ op: "get_status", data: {} });
@@ -622,7 +622,7 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
     op: "close_worker",
     data: {
       workerId: afterReg.state.workers[0].workerId,
-      summary: "v2026.12.09-3 live, 79 BUY / 80 SELL balanced",
+      summary: "v1.2.0 deployed, health checks 100% green",
     },
   });
 
@@ -633,7 +633,7 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
   });
   assert.match(prepared.brief, /用户偏好大白话汇报/);
   assert.match(prepared.brief, /AGENTS\.md/);
-  assert.match(prepared.brief, /79 BUY \/ 80 SELL balanced/);
+  assert.match(prepared.brief, /health checks 100% green/);
 
   // Rotate with archivePrevious: true
   const rotated = await rpc({
@@ -655,7 +655,7 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
   assert.match(handoffMsg, /第 2 任大管家接班指引/);
   assert.match(handoffMsg, /AGENTS\.md/);
   assert.match(handoffMsg, /用户偏好大白话汇报/);
-  assert.match(handoffMsg, /79 BUY \/ 80 SELL balanced/);
+  assert.match(handoffMsg, /health checks 100% green/);
   assert.doesNotMatch(handoffMsg, /你是本项目的【大管家/);
 
   // Retired chief gets explicit stand-down instruction if woken by stale callbacks
@@ -665,35 +665,32 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
 test("schedule output parser, failed-run merge, and ct_submit_report chief routing form a closed loop", async (t) => {
   const sampleOutput = [
     "状态：`🔴 PREMISE_ALERT`",
-    "产物：[2026-12-09_1800_strategic.md](file:///C:/repo/data/derived/audits/strategic/2026-12-09_1800_strategic.md)",
+    "产物：[2026-01-01_audit.md](file:///C:/repo/docs/audits/2026-01-01_audit.md)",
     "### 核心摘要",
-    "1. **BSC Parity 炸弹**：离线 HyperSync 与实盘默认 rpc 存在 3 处结构性 Parity 断裂。",
-    "2. **Poly 负 CLV 假盈利**：78.5% 账面收益来自负 CLV 赌赢赛果，Guard 上线零成交。",
+    "1. **数据同步断裂**：离线批处理与线上实时服务存在 3 处字段口径不一致。",
+    "2. **服务超时阻断**：高峰期接口响应超时率升至 12%，需要立即排查连接池。",
   ].join("\n");
   const parsed = parseScheduleOutput(sampleOutput, "C:\\repo");
   assert.equal(parsed.verdict, "CRITICAL");
-  assert.equal(
-    parsed.reportPath,
-    "data/derived/audits/strategic/2026-12-09_1800_strategic.md",
-  );
+  assert.equal(parsed.reportPath, "docs/audits/2026-01-01_audit.md");
   assert.ok(parsed.findings.length >= 2);
   assert.equal(parsed.findings[0].severity, "critical");
-  assert.match(parsed.findings[0].title, /Parity/);
+  assert.match(parsed.findings[0].title, /数据同步断裂/);
 
   const failedMerged = mergeScheduleRecord(
     {
       id: "sched-ops",
-      name: "ops-and-sanity-4h",
+      name: "ops-health-4h",
       cadence: { expression: "0 */4 * * *", timezone: "Asia/Shanghai" },
-      target: { config: { provider: "codex", model: "gpt-6.2-astra", cwd: "C:\\repo" } },
+      target: { config: { provider: "provider-a", model: "model-x", cwd: "C:\\repo" } },
       status: "active",
       runs: [
         {
           id: "run-fail-1",
           status: "failed",
           error: "Scheduled agent was canceled",
-          startedAt: "2026-12-09T12:00:00Z",
-          endedAt: "2026-12-09T12:09:00Z",
+          startedAt: "2026-01-01T12:00:00Z",
+          endedAt: "2026-01-01T12:09:00Z",
         },
       ],
     },
@@ -817,26 +814,26 @@ test("schedule output parser, failed-run merge, and ct_submit_report chief routi
   await submitTool.execute(
     {
       verdict: "CRITICAL",
-      summary: "发现 dev 延迟击穿 2.5s 红线",
+      summary: "发现服务延迟超过 2.5s 红线",
       findings: [
         {
-          id: "bsc-latency",
+          id: "api-latency",
           severity: "critical",
           category: "ops",
-          title: "BSC 采集延迟略超 2.5 秒红线",
+          title: "核心接口延迟略超 2.5 秒红线",
           detail: "实测中位延迟 2.68 秒，比 2.5 秒及格线慢了 0.18 秒",
-          suggestion: "将轮询间隔进一步压到 1.0 秒并复测",
+          suggestion: "调整轮询间隔至 1.0 秒并复测",
         },
         {
-          id: "kuma-empty",
+          id: "monitor-empty",
           severity: "warning",
           category: "ops",
-          title: "Uptime Kuma 监控项尚未初始化",
-          detail: "8 个站点中仅剩此项为空壳",
-          suggestion: "终端运行 bootstrap_uptime_kuma.py --apply",
+          title: "健康监控项尚未初始化",
+          detail: "监控面板当前为空壳",
+          suggestion: "运行初始化脚本补齐监控探针",
         },
       ],
-      reportPath: join(repo, "data/derived/audits/LATEST_STRATEGIC.md"),
+      reportPath: join(repo, "docs/audits/LATEST_REPORT.md"),
     },
     { ...ctx, agent: { id: "patrol_agent", workspaceId: "wks_main" } },
   );
@@ -846,8 +843,8 @@ test("schedule output parser, failed-run merge, and ct_submit_report chief routi
     (m) => m.agentId === "chief_live" && m.text.includes("定时计划汇报"),
   );
   assert.ok(notify);
-  assert.match(notify!.text, /BSC 采集延迟略超 2\.5 秒红线/);
-  assert.match(notify!.text, /建议：将轮询间隔进一步压到 1\.0 秒/);
+  assert.match(notify!.text, /核心接口延迟略超 2\.5 秒红线/);
+  assert.match(notify!.text, /建议：调整轮询间隔至 1\.0 秒/);
 
   // Chief prompt enforces plain-language reporting rules
   const st0 = await rpc({ op: "get_status", data: {} });
@@ -863,10 +860,10 @@ test("schedule output parser, failed-run merge, and ct_submit_report chief routi
       action: "upsert_finding",
       scheduleId: "a8a119bc",
       finding: {
-        id: "bsc-latency",
+        id: "api-latency",
         severity: "critical",
         category: "ops",
-        title: "BSC 延迟已编辑标题",
+        title: "接口延迟已编辑标题",
         detail: "更新后的详情",
         suggestion: "压至 1.0 秒",
       },
@@ -877,8 +874,8 @@ test("schedule output parser, failed-run merge, and ct_submit_report chief routi
     data: {
       action: "promote_finding",
       scheduleId: "a8a119bc",
-      findingId: "bsc-latency",
-      alertId: "ALERT-BSC-1S",
+      findingId: "api-latency",
+      alertId: "ALERT-API-1S",
     },
   });
   await rpc({
@@ -886,7 +883,7 @@ test("schedule output parser, failed-run merge, and ct_submit_report chief routi
     data: {
       action: "set_finding_status",
       scheduleId: "a8a119bc",
-      findingId: "kuma-empty",
+      findingId: "monitor-empty",
       status: "dismissed",
     },
   });
@@ -896,16 +893,16 @@ test("schedule output parser, failed-run merge, and ct_submit_report chief routi
   assert.equal(st.state.schedules[0].lastReport.source, "tool");
   assert.equal(
     st.state.schedules[0].lastReport.reportPath,
-    "data/derived/audits/LATEST_STRATEGIC.md",
+    "docs/audits/LATEST_REPORT.md",
   );
-  assert.equal(st.state.schedules[0].lastReport.findings[0].title, "BSC 延迟已编辑标题");
+  assert.equal(st.state.schedules[0].lastReport.findings[0].title, "接口延迟已编辑标题");
   assert.equal(st.state.schedules[0].lastReport.findings[0].status, "promoted");
-  assert.equal(st.state.schedules[0].lastReport.findings[0].alertId, "ALERT-BSC-1S");
+  assert.equal(st.state.schedules[0].lastReport.findings[0].alertId, "ALERT-API-1S");
   assert.equal(st.state.schedules[0].lastReport.findings[1].status, "dismissed");
   assert.ok(
     st.state.redAlerts.some(
       (a: { alertId: string; status: string }) =>
-        a.alertId === "ALERT-BSC-1S" && a.status === "open",
+        a.alertId === "ALERT-API-1S" && a.status === "open",
     ),
   );
 
@@ -922,10 +919,10 @@ test("decision tombstones support ADR active/superseded lifecycle, auto-assign l
   act(s, {
     op: "add_decision",
     data: {
-      track: "bsc",
-      verdict: "暂停 funding 补数等待 21 天盲测结论",
-      evidence: "ablation_comparison.md",
-      ban: "盲测出结论前禁止大规模回填",
+      track: "backend",
+      verdict: "暂停旧队列同步，等待新架构压测结论",
+      evidence: "bench_comparison.md",
+      ban: "压测出结论前禁止大规模回填旧表",
     },
   });
   assert.equal(s.decisions[0].decisionId, "DEC-1");
@@ -935,10 +932,10 @@ test("decision tombstones support ADR active/superseded lifecycle, auto-assign l
   act(s, {
     op: "add_decision",
     data: {
-      track: "bsc",
-      verdict: "正式切向纯微观结构，永久放弃 wallet_funding",
+      track: "backend",
+      verdict: "正式切向事件流架构，永久放弃旧同步表",
       evidence: "summary_report.md",
-      ban: "不再投入 wallet_funding 与 hypersync_funding",
+      ban: "不再投入旧同步表与历史脚本重构",
       supersedes: ["DEC-1"],
     },
   });
@@ -951,7 +948,7 @@ test("decision tombstones support ADR active/superseded lifecycle, auto-assign l
   // Handoff brief only includes active decisions (excludes superseded DEC-1 ban)
   const handoff = brief(s);
   assert.match(handoff, /DEC-2/);
-  assert.doesNotMatch(handoff, /盲测出结论前禁止大规模回填/);
+  assert.doesNotMatch(handoff, /压测出结论前禁止大规模回填旧表/);
   assert.match(handoff, /"supersededDecisionsCount": 1/);
 
   // Direct supersede_decision & restore_decision

@@ -1866,7 +1866,7 @@ export function Panel({
           {!s.auditFiles.length && (
             <EmptyBox
               text="暂无监听到的审计报告"
-              hint="点击右上角「配置监听路径」为本项目添加相对路径（例如 data/derived/audits/LATEST_STRATEGIC.md）。"
+              hint="点击右上角「配置监听路径」为本项目添加相对路径（例如 docs/audits/LATEST_REPORT.md）。"
               colors={c}
             />
           )}
@@ -2256,14 +2256,14 @@ export function Panel({
         <Modal.Content>
           <FormField
             label="赛道（Track）"
-            placeholder="例如 bsc / poly"
+            placeholder="例如 backend / frontend / ops"
             value={fields.track ?? ""}
             onChangeText={(v) => setFields({ ...fields, track: v })}
             colors={c}
           />
           <FormField
             label="标识（Key）"
-            placeholder="例如 bsc-primary"
+            placeholder="例如 core-primary"
             value={fields.key ?? ""}
             onChangeText={(v) => setFields({ ...fields, key: v })}
             colors={c}
@@ -2373,14 +2373,14 @@ export function Panel({
           </View>
           <FormField
             label="红牌编号（可选）"
-            placeholder="例如 ALERT-BSC-PARITY，留空自动生成"
+            placeholder="例如 ALERT-API-LATENCY，留空自动生成"
             value={fields.alertId ?? ""}
             onChangeText={(v) => setFields({ ...fields, alertId: v })}
             colors={c}
           />
           <FormField
             label="来源"
-            placeholder="例如 strategic-1800 / ops / manual"
+            placeholder="例如 audit-daily / ops / manual"
             value={fields.source ?? ""}
             onChangeText={(v) => setFields({ ...fields, source: v })}
             colors={c}
@@ -2463,7 +2463,7 @@ export function Panel({
         <Modal.Content>
           <FormField
             label="赛道（可选）"
-            placeholder="例如 bsc / poly / ops，留空为 global"
+            placeholder="例如 backend / frontend / ops，留空为 global"
             value={fields.track ?? ""}
             onChangeText={(v) => setFields({ ...fields, track: v })}
             colors={c}
@@ -2616,7 +2616,7 @@ export function Panel({
         <Modal.Content>
           <FormField
             label="相对路径列表（每行一条）"
-            placeholder={"data/derived/audits/LATEST_STRATEGIC.md\ndata/derived/audits/LATEST_OPS.md"}
+            placeholder={"docs/audits/LATEST_REPORT.md\ndocs/audits/LATEST_OPS.md"}
             multiline
             value={fields.auditPaths ?? ""}
             onChangeText={(v) => setFields({ ...fields, auditPaths: v })}
@@ -2775,7 +2775,7 @@ export function Panel({
           />
           <FormField
             label="执行模型（可选，留空沿用默认）"
-            placeholder="例如 antigravity/gemini-4-neon 或 codex/gpt-6.2-astra"
+            placeholder="例如 provider/model（留空沿用默认配置）"
             value={fields.provider ?? ""}
             onChangeText={(v) => setFields({ ...fields, provider: v })}
             colors={c}
@@ -2957,7 +2957,7 @@ export function Panel({
           />
           <FormField
             label="问题标题（人话概括）"
-            placeholder="例如：Forgejo 19:15 自动备份失败"
+            placeholder="例如：每日定时备份任务执行失败"
             value={fields.title ?? ""}
             onChangeText={(v) => setFields({ ...fields, title: v })}
             colors={c}
@@ -2972,7 +2972,7 @@ export function Panel({
           />
           <FormField
             label="建议动作"
-            placeholder="例如：终端手动跑一次 scripts/backup_forgejo.ps1 查看报错"
+            placeholder="例如：在终端手动执行备份脚本排查报错原因"
             multiline
             value={fields.suggestion ?? ""}
             onChangeText={(v) => setFields({ ...fields, suggestion: v })}

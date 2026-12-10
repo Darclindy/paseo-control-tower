@@ -145,7 +145,7 @@ function Editor({
                 multiline
                 value={values.auditPaths}
                 onChangeText={(v) => set({ ...values, auditPaths: v })}
-                placeholder="data/derived/audits/LATEST_STRATEGIC.md"
+                placeholder="docs/audits/LATEST_REPORT.md"
                 placeholderTextColor={c.foregroundMuted}
                 style={{
                   color: c.foreground,

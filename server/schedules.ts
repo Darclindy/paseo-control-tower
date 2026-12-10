@@ -75,22 +75,22 @@ function stripMarkdown(s: string) {
 
 function inferSeverity(text: string): FindingSeverity {
   if (
-    /(P0|红灯|炸弹|阻断|断裂|负\s*CLV|PREMISE_ALERT|ACTION REQUIRED|OOM|DOWN|严重)/i.test(
+    /(P0|红灯|阻断|断裂|崩溃|PREMISE_ALERT|ACTION REQUIRED|OOM|DOWN|CRITICAL|严重)/i.test(
       text,
     )
   )
     return "critical";
-  if (/(P1|P2|告警|警告|异常|失败|失真|漂移|超|空壳|EMPTY_SHELL|WATCH|REJECT|BLOCK|叫停|止损|证伪|待处理|漏录)/i.test(text))
+  if (/(P1|P2|告警|警告|异常|失败|失真|漂移|超|空壳|EMPTY_SHELL|WATCH|REJECT|BLOCK|叫停|止损|证伪|待处理|漏录|超时)/i.test(text))
     return "warning";
   return "info";
 }
 
 function inferCategory(text: string): string {
-  if (/(CLV|Markout|Alpha|盲测|Guard|Maker|Taker|BSC|Poly|策略|证伪|样本)/i.test(text))
+  if (/(策略|假设|证伪|样本|实验|模型|指标|回测|评估)/i.test(text))
     return "strategy";
-  if (/(Parquet|录制|分区|数据湖|Parity|回填|funding|trace)/i.test(text))
+  if (/(Parquet|数据库|分区|数据湖|同步|回填|ETL|schema|迁移|一致性)/i.test(text))
     return "data";
-  if (/(dev|nas|备份|kuma|OOM|服务|归档|磁盘|延迟|轮询|429|docker|systemd|backup)/i.test(text))
+  if (/(dev|prod|staging|备份|监控|OOM|服务|归档|磁盘|延迟|轮询|429|500|docker|systemd|backup|ci)/i.test(text))
     return "ops";
   return "general";
 }
@@ -181,7 +181,7 @@ export function parseScheduleOutput(
     if (findings.length >= 6) break;
     if (
       /^([-*•]|\d+\.)\s+/.test(l) &&
-      /(P0|P1|红灯|红线|阻断|告警|异常|失败|失真|断裂|漂移|超|空壳|EMPTY_SHELL|REJECT|BLOCK|叫停|止损|证伪|待处理|漏录|负\s*CLV|炸弹)/i.test(
+      /(P0|P1|红灯|红线|阻断|告警|异常|失败|失真|断裂|漂移|超|空壳|EMPTY_SHELL|REJECT|BLOCK|叫停|止损|证伪|待处理|漏录|超时|崩溃)/i.test(
         l,
       )
     ) {
