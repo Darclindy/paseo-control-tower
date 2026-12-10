@@ -1,0 +1,488 @@
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { execCommand } from "@getpaseo/plugin/server";
+import type {
+  FindingSeverity,
+  NotifyPolicy,
+  ScheduleFinding,
+  ScheduleRecord,
+  ScheduleReport,
+  ScheduleVerdict,
+} from "../shared/contracts";
+import { normalizeAuditPath } from "./audit";
+
+export interface RawScheduleRun {
+  id: string;
+  scheduledFor?: string | null;
+  startedAt?: string | null;
+  endedAt?: string | null;
+  status: string;
+  agentId?: string | null;
+  workspaceId?: string | null;
+  output?: string | null;
+  error?: string | null;
+}
+
+export interface RawScheduleDetail {
+  id: string;
+  name?: string | null;
+  prompt?: string | null;
+  cadence?: {
+    type?: string;
+    expression?: string;
+    timezone?: string;
+  } | null;
+  target?: {
+    type?: string;
+    config?: {
+      provider?: string;
+      model?: string;
+      cwd?: string;
+      modeId?: string;
+      thinkingOptionId?: string;
+    };
+  } | null;
+  status?: string;
+  nextRunAt?: string | null;
+  lastRunAt?: string | null;
+  runs?: RawScheduleRun[];
+}
+
+function normPath(p: string) {
+  return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+export function isIssueVerdict(v: ScheduleVerdict) {
+  return v === "CRITICAL" || v === "WARNING" || v === "WATCH" || v === "FAILED";
+}
+
+export function shouldNotifyChief(
+  policy: NotifyPolicy,
+  verdict: ScheduleVerdict,
+) {
+  if (policy === "off") return false;
+  if (policy === "always") return true;
+  return isIssueVerdict(verdict);
+}
+
+function stripMarkdown(s: string) {
+  return s
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[*`]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function inferSeverity(text: string): FindingSeverity {
+  if (
+    /(P0|红灯|炸弹|阻断|断裂|负\s*CLV|PREMISE_ALERT|ACTION REQUIRED|OOM|DOWN|严重)/i.test(
+      text,
+    )
+  )
+    return "critical";
+  if (/(P1|P2|告警|警告|异常|失败|失真|漂移|超|空壳|EMPTY_SHELL|WATCH|REJECT|BLOCK|叫停|止损|证伪|待处理|漏录)/i.test(text))
+    return "warning";
+  return "info";
+}
+
+function inferCategory(text: string): string {
+  if (/(CLV|Markout|Alpha|盲测|Guard|Maker|Taker|BSC|Poly|策略|证伪|样本)/i.test(text))
+    return "strategy";
+  if (/(Parquet|录制|分区|数据湖|Parity|回填|funding|trace)/i.test(text))
+    return "data";
+  if (/(dev|nas|备份|kuma|OOM|服务|归档|磁盘|延迟|轮询|429|docker|systemd|backup)/i.test(text))
+    return "ops";
+  return "general";
+}
+
+function splitTitleDetail(cleaned: string): { title: string; detail: string } {
+  const m = cleaned.match(/^([^：:]{4,64})[：:]\s*(.+)$/);
+  if (m) {
+    return {
+      title: m[1].trim(),
+      detail: m[2].length > 260 ? m[2].slice(0, 257) + "…" : m[2].trim(),
+    };
+  }
+  return cleaned.length > 90
+    ? {
+        title: cleaned.slice(0, 87) + "…",
+        detail: cleaned.length > 260 ? cleaned.slice(0, 257) + "…" : cleaned,
+      }
+    : { title: cleaned, detail: "" };
+}
+
+export function parseScheduleOutput(
+  output: string,
+  root: string,
+): {
+  verdict: ScheduleVerdict;
+  summary: string;
+  findings: ScheduleFinding[];
+  reportPath: string | null;
+} {
+  const text = output || "";
+  let verdict: ScheduleVerdict = "UNKNOWN";
+  if (/PREMISE_ALERT|ACTION REQUIRED|🔴\s*CRITICAL/i.test(text)) {
+    verdict = "CRITICAL";
+  } else if (/DRIFT_WARNING/i.test(text)) {
+    verdict = "WARNING";
+  } else if (/\bWATCH\b|🟡\s*WATCH/i.test(text)) {
+    verdict = "WATCH";
+  } else if (/NO_MATERIAL_CHANGE/i.test(text)) {
+    verdict = "NO_MATERIAL_CHANGE";
+  } else if (/HEALTHY|ALIGNED|🟢/i.test(text)) {
+    verdict = "HEALTHY";
+  }
+
+  // Extract first local markdown report path from file:/// links or relative data/docs paths
+  let reportPath: string | null = null;
+  const fileLink = text.match(/file:\/\/\/([^)\s"'`]+\.md)/i);
+  if (fileLink) {
+    const raw = decodeURIComponent(fileLink[1]).replace(/^\/([a-z]:\/)/i, "$1");
+    reportPath = normalizeAuditPath(root, raw);
+  } else {
+    const relLink = text.match(
+      /(?:data|docs)\/[A-Za-z0-9_./-]+\.md/i,
+    );
+    if (relLink) reportPath = normalizeAuditPath(root, relLink[0]);
+  }
+
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const findings: ScheduleFinding[] = [];
+  const seen = new Set<string>();
+  const addFinding = (raw: string) => {
+    const cleaned = stripMarkdown(raw)
+      .replace(/^[-•*]\s*/, "")
+      .replace(/^\d+\.\s*/, "")
+      .trim();
+    if (cleaned.length < 12) return;
+    if (/[:：]$/.test(cleaned)) return;
+    if (/^(详细报告|最新快照|巡检台账|产物|状态)[:：]/.test(cleaned)) return;
+    const { title, detail } = splitTitleDetail(cleaned);
+    if (seen.has(title)) return;
+    seen.add(title);
+    findings.push({
+      id: `parsed-${findings.length + 1}`,
+      severity: inferSeverity(cleaned),
+      category: inferCategory(cleaned),
+      title,
+      detail,
+      suggestion: "",
+      status: "open",
+    });
+  };
+
+  // Pass 1: high-signal lines
+  for (const l of lines) {
+    if (findings.length >= 6) break;
+    if (
+      /^([-*•]|\d+\.)\s+/.test(l) &&
+      /(P0|P1|红灯|红线|阻断|告警|异常|失败|失真|断裂|漂移|超|空壳|EMPTY_SHELL|REJECT|BLOCK|叫停|止损|证伪|待处理|漏录|负\s*CLV|炸弹)/i.test(
+        l,
+      )
+    ) {
+      addFinding(l);
+    }
+  }
+
+  // Pass 2: fallback to numbered bullets if pass 1 found few items
+  if (findings.length < 3) {
+    for (const l of lines) {
+      if (findings.length >= 5) break;
+      if (/^\d+\.\s+/.test(l)) addFinding(l);
+    }
+  }
+
+  let summary = "";
+  for (const l of lines) {
+    if (l.startsWith("#")) continue;
+    const c = stripMarkdown(l);
+    if (c.length >= 10) {
+      summary = c.length > 180 ? c.slice(0, 177) + "…" : c;
+      break;
+    }
+  }
+  if (!summary && findings.length) summary = findings[0].title;
+
+  return { verdict, summary, findings, reportPath };
+}
+
+function resolveWindowsDirectPaseo(): {
+  command: string;
+  prefixArgs: string[];
+  env: Record<string, string>;
+} | null {
+  if (process.platform !== "win32") return null;
+  const candidates = [
+    process.env.PASEO_CLI,
+    "C:\\Program Files\\Paseo\\resources\\bin\\paseo.cmd",
+  ].filter(Boolean) as string[];
+  for (const cmdPath of candidates) {
+    if (!existsSync(cmdPath)) continue;
+    let binDir = dirname(cmdPath);
+    if (!existsSync(join(binDir, "..", "..", "Paseo.exe"))) {
+      // Wrapper shim pointing to BUNDLED_CLI
+      try {
+        const text = readFileSync(cmdPath, "utf8");
+        const m = text.match(/BUNDLED_CLI=([^"\r\n]+)/i);
+        if (m && existsSync(m[1])) binDir = dirname(m[1]);
+      } catch {
+        continue;
+      }
+    }
+    const resourcesDir = resolve(binDir, "..");
+    const appExe = resolve(resourcesDir, "..", "Paseo.exe");
+    const runner = join(
+      resourcesDir,
+      "app.asar.unpacked",
+      "dist",
+      "daemon",
+      "node-entrypoint-runner.js",
+    );
+    const cliEntry = join(
+      resourcesDir,
+      "app.asar",
+      "node_modules",
+      "@getpaseo",
+      "cli",
+      "dist",
+      "index.js",
+    );
+    if (existsSync(appExe) && existsSync(runner)) {
+      return {
+        command: appExe,
+        prefixArgs: [
+          "--disable-warning=DEP0040",
+          runner,
+          "node-script",
+          cliEntry,
+        ],
+        env: {
+          ELECTRON_RUN_AS_NODE: "1",
+          PASEO_NODE_ENV: "production",
+        },
+      };
+    }
+  }
+  return null;
+}
+
+async function runPaseoCli(
+  args: string[],
+  home: string,
+  timeout = 15000,
+): Promise<string> {
+  const fullArgs = [...args, "--home", home];
+  const direct = resolveWindowsDirectPaseo();
+  const res = direct
+    ? await execCommand(direct.command, [...direct.prefixArgs, ...fullArgs], {
+        timeout,
+        env: { ...process.env, ...direct.env },
+      })
+    : await execCommand("paseo", fullArgs, { timeout });
+  return res.stdout;
+}
+
+export async function fetchProjectSchedules(
+  root: string,
+  home: string,
+): Promise<RawScheduleDetail[]> {
+  if (!root) return [];
+  const lsRaw = await runPaseoCli(["schedule", "ls", "--json"], home);
+  const items = JSON.parse(lsRaw) as Array<{ id: string }>;
+  if (!Array.isArray(items) || !items.length) return [];
+  const targetRoot = normPath(root);
+  const results: RawScheduleDetail[] = [];
+  for (const item of items) {
+    if (!item?.id) continue;
+    try {
+      const raw = await runPaseoCli(
+        ["schedule", "inspect", item.id, "--json"],
+        home,
+      );
+      const detail = JSON.parse(raw) as RawScheduleDetail;
+      const cwd = detail.target?.config?.cwd;
+      if (!cwd) continue;
+      const normCwd = normPath(cwd);
+      if (normCwd === targetRoot || normCwd.startsWith(targetRoot + "/")) {
+        results.push(detail);
+      }
+    } catch (e) {
+      console.warn("Control Tower schedule inspect", item.id, e);
+    }
+  }
+  return results;
+}
+
+export function mergeScheduleRecord(
+  detail: RawScheduleDetail,
+  existing: ScheduleRecord | undefined,
+  root: string,
+): ScheduleRecord {
+  const cfg = detail.target?.config;
+  const provider = cfg?.provider
+    ? cfg.model
+      ? `${cfg.provider}/${cfg.model}`
+      : cfg.provider
+    : "";
+  const latestRun = detail.runs?.length
+    ? detail.runs[detail.runs.length - 1]
+    : null;
+
+  let lastReport: ScheduleReport | null = existing?.lastReport ?? null;
+  if (latestRun) {
+    const isSameRun = existing?.lastReport?.runId === latestRun.id;
+    // Preserve structured tool-submitted report or user-edited findings for the same run
+    if (isSameRun && existing?.lastReport) {
+      lastReport = {
+        ...existing.lastReport,
+        status: latestRun.status,
+        startedAtUtc: latestRun.startedAt ?? existing.lastReport.startedAtUtc,
+        endedAtUtc: latestRun.endedAt ?? existing.lastReport.endedAtUtc,
+        error: latestRun.error ?? existing.lastReport.error,
+      };
+    } else if (latestRun.status === "failed") {
+      const errMsg = latestRun.error || "定时任务执行失败（无详细错误）";
+      lastReport = {
+        runId: latestRun.id,
+        agentId: latestRun.agentId ?? null,
+        status: "failed",
+        startedAtUtc: latestRun.startedAt ?? null,
+        endedAtUtc: latestRun.endedAt ?? null,
+        verdict: "FAILED",
+        summary: errMsg,
+        findings: [
+          {
+            id: "run-failed",
+            severity: "critical",
+            category: "ops",
+            title: "定时任务运行失败",
+            detail: errMsg,
+            suggestion: "点击「查看巡检会话」确认失败原因，或点击「立即运行」重试。",
+            status: "open",
+          },
+        ],
+        reportPath: null,
+        error: errMsg,
+        source: "parsed",
+        acked: false,
+      };
+    } else if (latestRun.output) {
+      const parsed = parseScheduleOutput(latestRun.output, root);
+      lastReport = {
+        runId: latestRun.id,
+        agentId: latestRun.agentId ?? null,
+        status: latestRun.status,
+        startedAtUtc: latestRun.startedAt ?? null,
+        endedAtUtc: latestRun.endedAt ?? null,
+        verdict: parsed.verdict,
+        summary: parsed.summary,
+        findings: parsed.findings,
+        reportPath: parsed.reportPath,
+        error: null,
+        source: "parsed",
+        acked: false,
+      };
+    } else {
+      lastReport = {
+        runId: latestRun.id,
+        agentId: latestRun.agentId ?? null,
+        status: latestRun.status,
+        startedAtUtc: latestRun.startedAt ?? null,
+        endedAtUtc: latestRun.endedAt ?? null,
+        verdict: "UNKNOWN",
+        summary: "",
+        findings: [],
+        reportPath: null,
+        error: latestRun.error ?? null,
+        source: "parsed",
+        acked: false,
+      };
+    }
+  }
+
+  return {
+    scheduleId: detail.id,
+    name: detail.name || detail.id,
+    cron: detail.cadence?.expression || "",
+    timezone: detail.cadence?.timezone || "Asia/Shanghai",
+    provider,
+    status: detail.status === "paused" ? "paused" : "active",
+    prompt: detail.prompt || "",
+    nextRunAtUtc: detail.nextRunAt ?? null,
+    lastRunAtUtc: detail.lastRunAt ?? null,
+    notifyPolicy: existing?.notifyPolicy ?? "on_issue",
+    lastNotifiedRunId: existing?.lastNotifiedRunId ?? null,
+    lastReport,
+  };
+}
+
+export async function cliCreateSchedule(
+  home: string,
+  opts: {
+    name: string;
+    cron: string;
+    timezone: string;
+    cwd: string;
+    provider?: string;
+    prompt: string;
+  },
+): Promise<string> {
+  const args = [
+    "schedule",
+    "create",
+    "--name",
+    opts.name,
+    "--cron",
+    opts.cron,
+    "--timezone",
+    opts.timezone,
+    "--cwd",
+    opts.cwd,
+    ...(opts.provider ? ["--provider", opts.provider] : []),
+    "--json",
+    opts.prompt,
+  ];
+  const out = await runPaseoCli(args, home);
+  const parsed = JSON.parse(out) as { id?: string; schedule?: { id?: string } };
+  const id = parsed.id ?? parsed.schedule?.id;
+  if (!id) throw Error("创建定时计划失败：未返回计划 ID");
+  return id;
+}
+
+export async function cliUpdateSchedule(
+  home: string,
+  opts: {
+    scheduleId: string;
+    name?: string;
+    cron?: string;
+    timezone?: string;
+    provider?: string;
+    prompt?: string;
+  },
+) {
+  const args = ["schedule", "update", opts.scheduleId];
+  if (opts.name !== undefined) args.push("--name", opts.name);
+  if (opts.cron !== undefined) {
+    args.push("--cron", opts.cron);
+    if (opts.timezone) args.push("--timezone", opts.timezone);
+  }
+  if (opts.provider) args.push("--provider", opts.provider);
+  if (opts.prompt !== undefined) args.push("--prompt", opts.prompt);
+  args.push("--json");
+  if (args.length <= 4) return;
+  await runPaseoCli(args, home);
+}
+
+export async function cliControlSchedule(
+  home: string,
+  action: "pause" | "resume" | "run_once" | "delete",
+  scheduleId: string,
+) {
+  const cmd = action === "run_once" ? "run-once" : action;
+  await runPaseoCli(["schedule", cmd, scheduleId, "--json"], home);
+}

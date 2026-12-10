@@ -1,0 +1,8 @@
+{
+  "id": "paseo-control-tower",
+  "name": "总控台 · Control Tower",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.19.1"
+  }
+}

@@ -1,0 +1,425 @@
+import {
+  defineRpc,
+  defineSettings,
+  defineSubscription,
+} from "@getpaseo/plugin";
+import { z } from "zod";
+
+const str = z.string().trim().min(1);
+const num = z.number().int().positive();
+export const patterns = z.array(
+  str.max(256).refine((v) => {
+    try {
+      new RegExp(v);
+      return true;
+    } catch {
+      return false;
+    }
+  }, "无效正则"),
+);
+export const paths = z.array(
+  str.refine(
+    (v) => !/[:\\]|^\/|(^|\/)\.\.(\/|$)/.test(v),
+    "使用工作区相对路径及 /",
+  ),
+);
+const thresholds = {
+  maxAgeHours: num.default(24),
+  warnTurns: num.default(30),
+  hardTurns: num.default(50),
+  maxCompacts: num.default(2),
+};
+export const configSchema = z
+  .object({
+    ...thresholds,
+    auditPaths: paths.default([]),
+    deniedCommandPatterns: patterns.default([]),
+    autoRename: z.boolean().default(false),
+    notifyChief: z.boolean().default(false),
+  })
+  .refine((v) => v.warnTurns <= v.hardTurns, "warnTurns 超过 hardTurns");
+export type Config = z.infer<typeof configSchema>;
+export const settings = defineSettings({
+  id: "governance",
+  scope: "host",
+  version: 1,
+  schema: configSchema,
+});
+const workerFields = {
+  agentId: str,
+  track: str,
+  goal: str,
+  worktree: str,
+  leases: z.array(str).min(1),
+};
+const hypothesis = z.object({
+  track: str,
+  key: str,
+  claim: str,
+  killCriteria: str,
+});
+const alertFields = {
+  severity: z.enum(["warning", "critical"]),
+  source: str,
+  summary: str,
+};
+export const decisionStatusSchema = z.enum(["active", "superseded"]);
+export type DecisionStatus = z.infer<typeof decisionStatusSchema>;
+
+const decisionInputSchema = z.object({
+  decisionId: str.optional(),
+  track: z.string().trim().default("global"),
+  verdict: str,
+  evidence: str,
+  ban: str,
+  supersedes: z.array(str).default([]),
+});
+
+export const decisionSchema = z.object({
+  decisionId: z.string().trim().min(1).optional(),
+  track: z.string().trim().default("global"),
+  verdict: str,
+  evidence: str,
+  ban: str,
+  status: decisionStatusSchema.default("active"),
+  createdAtUtc: z.string().nullable().optional(),
+  supersededBy: z.string().nullable().optional(),
+  supersededAtUtc: z.string().nullable().optional(),
+  supersededReason: z.string().nullable().optional(),
+});
+export type DecisionRecord = Omit<z.infer<typeof decisionSchema>, "decisionId"> & {
+  decisionId: string;
+};
+
+const decisionsArraySchema = z
+  .array(decisionSchema)
+  .default([])
+  .transform((arr): DecisionRecord[] =>
+    arr.map((d, idx) => ({
+      ...d,
+      decisionId: d.decisionId || `DEC-${idx + 1}`,
+    })),
+  );
+export const scheduleVerdictSchema = z.enum([
+  "HEALTHY",
+  "NO_MATERIAL_CHANGE",
+  "WATCH",
+  "WARNING",
+  "CRITICAL",
+  "FAILED",
+  "UNKNOWN",
+]);
+export type ScheduleVerdict = z.infer<typeof scheduleVerdictSchema>;
+export const notifyPolicySchema = z.enum(["on_issue", "always", "off"]);
+export type NotifyPolicy = z.infer<typeof notifyPolicySchema>;
+
+export const findingSeveritySchema = z.enum(["critical", "warning", "info"]);
+export type FindingSeverity = z.infer<typeof findingSeveritySchema>;
+export const findingStatusSchema = z.enum([
+  "open",
+  "promoted",
+  "resolved",
+  "dismissed",
+]);
+export type FindingStatus = z.infer<typeof findingStatusSchema>;
+
+export const scheduleFindingSchema = z.object({
+  id: str,
+  severity: findingSeveritySchema.default("warning"),
+  category: z.string().trim().default("general"),
+  title: str,
+  detail: z.string().default(""),
+  suggestion: z.string().default(""),
+  status: findingStatusSchema.default("open"),
+  alertId: z.string().nullable().optional(),
+});
+export type ScheduleFinding = z.infer<typeof scheduleFindingSchema>;
+
+const findingInputObjectSchema = z.object({
+  id: str.optional(),
+  severity: findingSeveritySchema.default("warning"),
+  category: z.string().trim().default("general"),
+  title: str,
+  detail: z.string().default(""),
+  suggestion: z.string().default(""),
+  status: findingStatusSchema.optional(),
+});
+
+const legacyFindingsArray = z
+  .array(z.union([scheduleFindingSchema, str]))
+  .default([])
+  .transform((arr): ScheduleFinding[] =>
+    arr.map((item, idx) =>
+      typeof item !== "string"
+        ? item
+        : {
+            id: `legacy-${idx + 1}`,
+            severity: "warning",
+            category: "general",
+            title: item,
+            detail: "",
+            suggestion: "",
+            status: "open",
+          },
+    ),
+  );
+
+export const scheduleReportSchema = z.object({
+  runId: z.string().nullable().default(null),
+  agentId: z.string().nullable().default(null),
+  status: z.string().default("unknown"),
+  startedAtUtc: z.string().nullable().default(null),
+  endedAtUtc: z.string().nullable().default(null),
+  verdict: scheduleVerdictSchema.default("UNKNOWN"),
+  summary: z.string().default(""),
+  findings: legacyFindingsArray,
+  reportPath: z.string().nullable().default(null),
+  error: z.string().nullable().default(null),
+  source: z.enum(["tool", "parsed"]).default("parsed"),
+  acked: z.boolean().default(false),
+});
+export type ScheduleReport = z.infer<typeof scheduleReportSchema>;
+
+export const scheduleRecordSchema = z.object({
+  scheduleId: str,
+  name: z.string().default(""),
+  cron: z.string().default(""),
+  timezone: z.string().default("Asia/Shanghai"),
+  provider: z.string().default(""),
+  status: z.enum(["active", "paused"]).default("active"),
+  prompt: z.string().default(""),
+  nextRunAtUtc: z.string().nullable().default(null),
+  lastRunAtUtc: z.string().nullable().default(null),
+  notifyPolicy: notifyPolicySchema.default("on_issue"),
+  lastNotifiedRunId: z.string().nullable().default(null),
+  lastReport: scheduleReportSchema.nullable().default(null),
+});
+export type ScheduleRecord = z.infer<typeof scheduleRecordSchema>;
+
+export const inputs = {
+  get_status: z.object({ verbose: z.boolean().optional() }),
+  register_worker: z.object(workerFields),
+  close_worker: z.object({ workerId: str, summary: str }),
+  manage_hypothesis: z.discriminatedUnion("action", [
+    hypothesis.extend({ action: z.literal("set") }),
+    z.object({ action: z.literal("remove"), track: str, key: str }),
+  ]),
+  manage_alert: z.discriminatedUnion("action", [
+    z.object({
+      action: z.literal("open"),
+      alertId: str.optional(),
+      ...alertFields,
+    }),
+    z.object({ action: z.literal("resolve"), alertId: str }),
+  ]),
+  ack_audit: z.object({ path: str, sha256: str }),
+  add_decision: decisionInputSchema,
+  supersede_decision: z.object({
+    decisionId: str,
+    supersededBy: str.optional(),
+    reason: str.optional(),
+  }),
+  prepare_handoff: z.object({ notes: z.string().trim().max(4000).optional() }),
+  submit_report: z.object({
+    scheduleId: str.optional(),
+    verdict: z.enum([
+      "HEALTHY",
+      "NO_MATERIAL_CHANGE",
+      "WATCH",
+      "WARNING",
+      "CRITICAL",
+    ]),
+    summary: str,
+    findings: z.array(z.union([findingInputObjectSchema, str])).default([]),
+    reportPath: str.optional(),
+    notifyChief: z.boolean().optional(),
+  }),
+};
+// Provider function tools require an object at the root. The action parser
+// below still enforces the required fields for each operation.
+export const toolInputs = {
+  ...inputs,
+  manage_alert: z.object({
+    action: z.enum(["open", "resolve"]),
+    severity: alertFields.severity.optional(),
+    source: str.optional(),
+    summary: str.optional(),
+    alertId: str.optional(),
+  }),
+  manage_hypothesis: z.object({
+    action: z.enum(["set", "remove"]),
+    track: str,
+    key: str,
+    claim: str.optional(),
+    killCriteria: str.optional(),
+  }),
+  submit_report: z.object({
+    scheduleId: str.optional(),
+    verdict: z.enum([
+      "HEALTHY",
+      "NO_MATERIAL_CHANGE",
+      "WATCH",
+      "WARNING",
+      "CRITICAL",
+    ]),
+    summary: str,
+    findings: z
+      .array(
+        z.object({
+          id: str.optional(),
+          severity: findingSeveritySchema.optional(),
+          category: z.string().optional(),
+          title: str,
+          detail: z.string().optional(),
+          suggestion: z.string().optional(),
+        }),
+      )
+      .default([]),
+    reportPath: str.optional(),
+    notifyChief: z.boolean().optional(),
+  }),
+};
+export const actionSchema = z.discriminatedUnion("op", [
+  z.object({
+    op: z.literal("crown"),
+    agentId: str,
+    label: str,
+    workspaceId: str.optional(),
+  }),
+  z.object({ op: z.literal("off"), agentId: str }),
+  z.object({
+    op: z.literal("rotate"),
+    agentId: str,
+    notes: z.string().trim().max(4000).optional(),
+    archivePrevious: z.boolean().optional(),
+  }),
+  z.object({ op: z.literal("rules"), patterns }),
+  z.object({ op: z.literal("set_audit_paths"), paths }),
+  z.object({ op: z.literal("restore_decision"), decisionId: str }),
+  z.object({ op: z.literal("sync_schedules") }),
+  z.object({
+    op: z.literal("manage_schedule"),
+    data: z.discriminatedUnion("action", [
+      z.object({
+        action: z.literal("create"),
+        name: str,
+        cron: str,
+        timezone: str.default("Asia/Shanghai"),
+        provider: z.string().trim().optional(),
+        prompt: str,
+        notifyPolicy: notifyPolicySchema.default("on_issue"),
+      }),
+      z.object({
+        action: z.literal("update"),
+        scheduleId: str,
+        name: str.optional(),
+        cron: str.optional(),
+        timezone: str.optional(),
+        provider: z.string().trim().optional(),
+        prompt: str.optional(),
+        notifyPolicy: notifyPolicySchema.optional(),
+      }),
+      z.object({
+        action: z.enum(["pause", "resume", "run_once", "delete", "ack_report"]),
+        scheduleId: str,
+      }),
+      z.object({
+        action: z.literal("upsert_finding"),
+        scheduleId: str,
+        finding: findingInputObjectSchema,
+      }),
+      z.object({
+        action: z.literal("set_finding_status"),
+        scheduleId: str,
+        findingId: str,
+        status: findingStatusSchema,
+      }),
+      z.object({
+        action: z.literal("delete_finding"),
+        scheduleId: str,
+        findingId: str,
+      }),
+      z.object({
+        action: z.literal("promote_finding"),
+        scheduleId: str,
+        findingId: str,
+        alertId: str.optional(),
+        severity: alertFields.severity.optional(),
+        source: str.optional(),
+        summary: str.optional(),
+      }),
+    ]),
+  }),
+  ...Object.entries(inputs).map(([op, input]) =>
+    z.object({ op: z.literal(op as keyof typeof inputs), data: input }),
+  ),
+]);
+export type Action = z.infer<typeof actionSchema>;
+const chiefSchema = z.object({
+  agentId: str,
+  label: str,
+  workspaceId: str.optional(),
+  boundAtUtc: str,
+  ...thresholds,
+  compactCount: z.number(),
+  turns: z.number(),
+  lastTurn: z.string().nullable(),
+  lastCompactTurn: z.string().optional(),
+  handoffRequired: z.boolean(),
+});
+export const stateSchema = z.object({
+  workspaceId: str,
+  root: z.string(),
+  generation: z.number().int().nonnegative().default(1),
+  previousChiefAgentId: z.string().nullable().default(null),
+  handoffNotes: z.string().default(""),
+  chief: chiefSchema.nullable(),
+  hypotheses: z.array(hypothesis),
+  workers: z.array(
+    z.object({
+      ...workerFields,
+      workerId: str,
+      workspaceId: str.optional(),
+      status: z.enum(["active", "closed"]),
+      startedAtUtc: str,
+      endedAtUtc: str.nullable(),
+      summary: z.string(),
+      staleReason: z.string().nullable().optional(),
+      lastObservedStatus: z.string().nullable().optional(),
+    }),
+  ),
+  redAlerts: z.array(
+    z.object({
+      ...alertFields,
+      alertId: str,
+      status: z.enum(["open", "resolved"]),
+      openedAtUtc: str,
+      resolvedAtUtc: str.nullable(),
+    }),
+  ),
+  deniedCommandPatterns: patterns,
+  auditPaths: paths.default([]),
+  decisions: decisionsArraySchema,
+  schedules: z.array(scheduleRecordSchema).default([]),
+  auditFiles: z.array(
+    z.object({
+      path: str,
+      sha256: str,
+      verdict: str,
+      unacked: z.boolean(),
+      mtimeUtc: str,
+    }),
+  ),
+});
+export type State = z.infer<typeof stateSchema>;
+export const scope = z.object({ workspaceId: str });
+export const control = defineRpc({
+  name: "tower.control",
+  input: scope.extend({ action: actionSchema }),
+  output: z.object({ state: stateSchema, brief: z.string().optional() }),
+});
+export const changes = defineSubscription({
+  name: "tower.state",
+  input: scope,
+  event: stateSchema,
+});

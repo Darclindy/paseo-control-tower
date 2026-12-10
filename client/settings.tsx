@@ -1,0 +1,233 @@
+import { useState } from "react";
+import { View, Text } from "react-native";
+import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import {
+  Loading,
+  ScrollView,
+  SettingsCard,
+  SettingsInput,
+  SettingsRow,
+  SettingsSection,
+  SettingsSwitch,
+  TextInput,
+  useToast,
+} from "@getpaseo/plugin/client/ui";
+import { settings, configSchema, type Config } from "../shared/contracts";
+import { ActionButton } from "./ui";
+
+type SaveSettings = (values: Config) => Promise<boolean>;
+
+export function SettingsPage(p: PluginSurfaceProps) {
+  const doc = useSettings(settings);
+  if (doc.status === "loading") return <Loading />;
+  if (doc.status !== "ready")
+    return (
+      <View style={{ padding: 24 }}>
+        <Text style={{ color: p.theme.colors.statusDanger }}>{doc.error}</Text>
+      </View>
+    );
+  return (
+    <Editor
+      key={doc.revision}
+      {...p}
+      initial={doc.values}
+      save={(v) => doc.save(v, doc.revision)}
+      error={doc.saveError}
+    />
+  );
+}
+
+function Editor({
+  theme,
+  layout,
+  initial,
+  save,
+  error,
+}: PluginSurfaceProps & {
+  initial: Config;
+  save: SaveSettings;
+  error: string | null;
+}) {
+  const toast = useToast();
+  const c = theme.colors;
+  const [values, set] = useState({
+    maxAgeHours: String(initial.maxAgeHours),
+    warnTurns: String(initial.warnTurns),
+    hardTurns: String(initial.hardTurns),
+    maxCompacts: String(initial.maxCompacts),
+    auditPaths: initial.auditPaths.join("\n"),
+    deniedCommandPatterns: initial.deniedCommandPatterns.join("\n"),
+    autoRename: initial.autoRename,
+    notifyChief: initial.notifyChief,
+  });
+  const [saving, setSaving] = useState(false);
+
+  const lines = (text: string) =>
+    text
+      .split("\n")
+      .map((v) => v.trim())
+      .filter(Boolean);
+
+  async function submit() {
+    const parsed = configSchema.safeParse({
+      maxAgeHours: Number(values.maxAgeHours),
+      warnTurns: Number(values.warnTurns),
+      hardTurns: Number(values.hardTurns),
+      maxCompacts: Number(values.maxCompacts),
+      auditPaths: lines(values.auditPaths),
+      deniedCommandPatterns: lines(values.deniedCommandPatterns),
+      autoRename: values.autoRename,
+      notifyChief: values.notifyChief,
+    });
+    if (!parsed.success) {
+      toast.error(
+        parsed.error.issues
+          .map((i) => i.path.join(".") + ": " + i.message)
+          .join("；"),
+      );
+      return;
+    }
+    setSaving(true);
+    try {
+      const ok = await save(parsed.data);
+      if (ok) toast.show("总控台设置已保存", { variant: "success" });
+      else toast.error("保存失败，请检查设置版本冲突");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <ScrollView
+      style={{ flex: 1, backgroundColor: c.surface0 }}
+      contentContainerStyle={{
+        padding: layout.compact ? 12 : 24,
+        alignItems: "center",
+      }}
+    >
+      <View style={{ width: "100%", maxWidth: 820, gap: 18 }}>
+        <SettingsSection title="大管家换班水位">
+          <SettingsCard>
+            <SettingsInput
+              label="最长值班时长（小时）"
+              hint="超过后禁止新派单并提示换班"
+              initialValue={values.maxAgeHours}
+              onChangeText={(v) => set({ ...values, maxAgeHours: v })}
+            />
+            <SettingsInput
+              label="换班预警轮次"
+              hint="达到后在面板与指令中黄灯提醒"
+              initialValue={values.warnTurns}
+              onChangeText={(v) => set({ ...values, warnTurns: v })}
+            />
+            <SettingsInput
+              label="强制换班轮次上限"
+              hint="达到后硬锁定新派单，须生成简报换班"
+              initialValue={values.hardTurns}
+              onChangeText={(v) => set({ ...values, hardTurns: v })}
+            />
+            <SettingsInput
+              label="上下文压缩次数上限"
+              hint="达到后强制要求换班以防记忆衰减"
+              initialValue={values.maxCompacts}
+              onChangeText={(v) => set({ ...values, maxCompacts: v })}
+            />
+          </SettingsCard>
+        </SettingsSection>
+
+        <SettingsSection title="审计监听与命令红线">
+          <SettingsCard>
+            <SettingsRow
+              label="全局默认审计监听路径"
+              hint="每行一条工作区相对路径，留空关闭；推荐优先在各项目「总控台」面板按项目单独配置"
+            >
+              <TextInput
+                multiline
+                value={values.auditPaths}
+                onChangeText={(v) => set({ ...values, auditPaths: v })}
+                placeholder="data/derived/audits/LATEST_STRATEGIC.md"
+                placeholderTextColor={c.foregroundMuted}
+                style={{
+                  color: c.foreground,
+                  backgroundColor: c.surface2,
+                  borderColor: c.border,
+                  borderWidth: 1,
+                  borderRadius: 8,
+                  padding: 10,
+                  minHeight: 72,
+                  fontSize: 13,
+                  textAlignVertical: "top",
+                }}
+              />
+            </SettingsRow>
+            <SettingsRow
+              label="默认禁止命令正则"
+              hint="每行一条正则，对新建项目工作区生效"
+            >
+              <TextInput
+                multiline
+                value={values.deniedCommandPatterns}
+                onChangeText={(v) =>
+                  set({ ...values, deniedCommandPatterns: v })
+                }
+                placeholder="rm\s+-rf"
+                placeholderTextColor={c.foregroundMuted}
+                style={{
+                  color: c.foreground,
+                  backgroundColor: c.surface2,
+                  borderColor: c.border,
+                  borderWidth: 1,
+                  borderRadius: 8,
+                  padding: 10,
+                  minHeight: 72,
+                  fontSize: 13,
+                  textAlignVertical: "top",
+                }}
+              />
+            </SettingsRow>
+          </SettingsCard>
+        </SettingsSection>
+
+        <SettingsSection title="自动化选项">
+          <SettingsCard>
+            <SettingsSwitch
+              label="自动重命名大管家会话"
+              hint="设为大管家或换班时自动冠名会话标题"
+              value={values.autoRename}
+              onValueChange={(v) => set({ ...values, autoRename: v })}
+            />
+            <SettingsSwitch
+              label="新审计告警自动排队提醒大管家"
+              hint="监听到 PREMISE_ALERT / ACTION REQUIRED 更新时自动发消息唤醒大管家"
+              value={values.notifyChief}
+              onValueChange={(v) => set({ ...values, notifyChief: v })}
+            />
+          </SettingsCard>
+        </SettingsSection>
+
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "flex-end",
+            gap: 12,
+          }}
+        >
+          {Boolean(error) && (
+            <Text style={{ color: c.statusDanger, fontSize: 13, flex: 1 }}>
+              {error}
+            </Text>
+          )}
+          <ActionButton
+            icon="Save"
+            label={saving ? "保存中…" : "保存设置"}
+            variant="primary"
+            disabled={saving}
+            onPress={() => void submit()}
+            colors={c}
+          />
+        </View>
+      </View>
+    </ScrollView>
+  );
+}
