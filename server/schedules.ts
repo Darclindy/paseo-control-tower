@@ -7,6 +7,7 @@ import type {
   ScheduleFinding,
   ScheduleRecord,
   ScheduleReport,
+  ScheduleTier,
   ScheduleVerdict,
 } from "../shared/contracts";
 import { normalizeAuditPath } from "./audit";
@@ -63,6 +64,45 @@ export function shouldNotifyChief(
   if (policy === "off") return false;
   if (policy === "always") return true;
   return isIssueVerdict(verdict);
+}
+
+export function formatScheduleAlert(opts: {
+  name: string;
+  tier?: ScheduleTier;
+  verdict: string;
+  summary: string;
+  findings: ScheduleFinding[];
+  reportPath: string | null;
+  error: string | null;
+}) {
+  const tier = opts.tier ?? "liveness";
+  const header =
+    tier === "meta"
+      ? `🧭 [定时计划汇报 · 协作体检] ${opts.name} · ${opts.verdict}`
+      : tier === "quality"
+        ? `🔎 [定时计划汇报 · 产出抽检] ${opts.name} · ${opts.verdict}`
+        : `⏰ [定时计划汇报 · 活性巡检] ${opts.name} · ${opts.verdict}`;
+  const maxFindings = tier === "liveness" ? 4 : 6;
+  const footer =
+    tier === "meta"
+      ? "以上为独立外部监理原文（用户已在对话中直接看到）。请勿自辩或淡化——逐条明确表态「认领并给出下一步动作」或「给出实证反驳」，交由用户定夺。"
+      : tier === "quality"
+        ? "以上为独立产出抽检原文（用户已在对话中直接看到）。请勿淡化或自行搁置——逐条核实并给出人话结论与处置建议，必要时可立即派只读排查。"
+        : "请审阅上述发现，并用简洁人话向用户汇报（必要时转为红牌或派单处置）。";
+  const lines = [
+    header,
+    opts.summary ? `摘要：${opts.summary}` : "",
+    opts.error ? `错误：${opts.error}` : "",
+    ...opts.findings.slice(0, maxFindings).map((f, i) => {
+      const parts = [`[${f.severity}/${f.category}] ${f.title}`];
+      if (f.detail) parts.push(f.detail);
+      if (f.suggestion) parts.push(`建议：${f.suggestion}`);
+      return `${i + 1}. ${parts.join(" — ")}`;
+    }),
+    opts.reportPath ? `报告路径：${opts.reportPath}` : "",
+    footer,
+  ].filter(Boolean);
+  return lines.join("\n");
 }
 
 function stripMarkdown(s: string) {
@@ -408,6 +448,7 @@ export function mergeScheduleRecord(
   return {
     scheduleId: detail.id,
     name: detail.name || detail.id,
+    tier: existing?.tier ?? "liveness",
     cron: detail.cadence?.expression || "",
     timezone: detail.cadence?.timezone || "Asia/Shanghai",
     provider,

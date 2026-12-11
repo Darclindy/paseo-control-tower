@@ -115,6 +115,9 @@ export type ScheduleVerdict = z.infer<typeof scheduleVerdictSchema>;
 export const notifyPolicySchema = z.enum(["on_issue", "always", "off"]);
 export type NotifyPolicy = z.infer<typeof notifyPolicySchema>;
 
+export const scheduleTierSchema = z.enum(["liveness", "quality", "meta"]);
+export type ScheduleTier = z.infer<typeof scheduleTierSchema>;
+
 export const findingSeveritySchema = z.enum(["critical", "warning", "info"]);
 export type FindingSeverity = z.infer<typeof findingSeveritySchema>;
 export const findingStatusSchema = z.enum([
@@ -185,6 +188,7 @@ export type ScheduleReport = z.infer<typeof scheduleReportSchema>;
 export const scheduleRecordSchema = z.object({
   scheduleId: str,
   name: z.string().default(""),
+  tier: scheduleTierSchema.default("liveness"),
   cron: z.string().default(""),
   timezone: z.string().default("Asia/Shanghai"),
   provider: z.string().default(""),
@@ -309,6 +313,7 @@ export const actionSchema = z.discriminatedUnion("op", [
       z.object({
         action: z.literal("create"),
         name: str,
+        tier: scheduleTierSchema.default("liveness"),
         cron: str,
         timezone: str.default("Asia/Shanghai"),
         provider: z.string().trim().optional(),
@@ -319,6 +324,7 @@ export const actionSchema = z.discriminatedUnion("op", [
         action: z.literal("update"),
         scheduleId: str,
         name: str.optional(),
+        tier: scheduleTierSchema.optional(),
         cron: str.optional(),
         timezone: str.optional(),
         provider: z.string().trim().optional(),

@@ -28,6 +28,7 @@ import {
   type NotifyPolicy,
   type ScheduleFinding,
   type ScheduleRecord,
+  type ScheduleTier,
   type ScheduleVerdict,
 } from "../shared/contracts";
 import {
@@ -94,6 +95,49 @@ function policyLabel(p: NotifyPolicy) {
       ? "静默"
       : "异常提醒大管家";
 }
+
+function tierMeta(tier: ScheduleTier | undefined, colors: Colors) {
+  if (tier === "meta")
+    return { label: "协作体检", color: colors.accent, icon: "Compass" as const };
+  if (tier === "quality")
+    return {
+      label: "产出抽检",
+      color: colors.statusWarning,
+      icon: "Search" as const,
+    };
+  return {
+    label: "活性巡检",
+    color: colors.foregroundMuted,
+    icon: "Activity" as const,
+  };
+}
+
+const SCHEDULE_PRESETS: Record<
+  ScheduleTier,
+  { name: string; cron: string; notifyPolicy: NotifyPolicy; prompt: string }
+> = {
+  liveness: {
+    name: "liveness-health-2h",
+    cron: "0 */2 * * *",
+    notifyPolicy: "on_issue",
+    prompt:
+      "执行本项目只读活性巡检（严禁修改任何代码、配置或线上资源）：核对核心服务存活、错误率/5xx、关键接口延迟与数据新鲜度（请按本项目补充具体检查端点或日志命令）。若因认证过期等观测工具故障导致无法采样，请在 findings 中单独标明工具/凭据异常，避免与业务故障混淆。完成后调用 ct_submit_report。",
+  },
+  quality: {
+    name: "output-quality-spotcheck",
+    cron: "0 10,18 * * *",
+    notifyPolicy: "on_issue",
+    prompt:
+      "以挑刺的真实用户与对抗视角，只读抽检本项目最新一批真实产出（【请补充本项目的只读样本拉取命令或接口】）。不要只报平均指标——直接肉眼查看头部与边缘切片，重点排查：头部有没有不该出现的低质/重复/异常垄断项、与近期基线相比有无反常漂移、最容易被用户吐槽或钻空子的点是什么。附上具体样本证据并调用 ct_submit_report。",
+  },
+  meta: {
+    name: "meta-collab-audit-3d",
+    cron: "0 11 */3 * *",
+    notifyPolicy: "on_issue",
+    prompt:
+      "以零上下文独立外部监理视角，只读复盘本项目最近 3 天的协作历史与仓库状态：调用 ct_get_status(verbose=true)、list_agents 并抽查近期大管家关键轮次，同时查看 git log、git status 与 git worktree list。若近 3 天无实质提交或协作活动，直接上报 NO_MATERIAL_CHANGE。否则不留情面地指出最值得警惕的 2–4 个问题（重点留意：是否出现连续返工或补丁叠补丁、关键复杂度或测试盲区是否被淡化、现有巡检是否存在盲区、是否存在僵尸 worktree 或长期未同步的脏工作区），最后调用 ct_submit_report。",
+  },
+};
 
 function findingSeverityMeta(sev: FindingSeverity, colors: Colors) {
   if (sev === "critical")
@@ -637,6 +681,7 @@ function ScheduleCard({
   onDeleteFinding: (findingId: string) => void;
 }) {
   const rep = schedule.lastReport;
+  const tm = tierMeta(schedule.tier, colors);
   const vm = rep ? verdictMeta(rep.verdict, colors) : null;
   const hasIssue = Boolean(rep && isScheduleIssue(rep.verdict));
   const needsAck = Boolean(rep && hasIssue && !rep.acked);
@@ -679,6 +724,13 @@ function ScheduleCard({
           >
             {schedule.name || schedule.scheduleId}
           </Text>
+          <Pill
+            icon={tm.icon}
+            label={tm.label}
+            color={tm.color}
+            backgroundColor={colors.surface1}
+            borderColor={colors.border}
+          />
           <Pill
             label={schedule.status === "paused" ? "已暂停" : "运行中"}
             color={
@@ -1119,6 +1171,7 @@ export function TowerBoard({
     "critical",
   );
   const [schedulePolicy, setSchedulePolicy] = useState<NotifyPolicy>("on_issue");
+  const [scheduleTier, setScheduleTier] = useState<ScheduleTier>("liveness");
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(
     null,
   );
@@ -1695,10 +1748,11 @@ export function TowerBoard({
                 disabled={busy}
                 onPress={() => {
                   setEditingScheduleId(null);
+                  setScheduleTier("liveness");
                   setSchedulePolicy("on_issue");
                   openModal("schedule", {
                     timezone: "Asia/Shanghai",
-                    cron: "0 */4 * * *",
+                    cron: "0 */2 * * *",
                   });
                 }}
                 colors={c}
@@ -1742,6 +1796,7 @@ export function TowerBoard({
               }
               onEdit={() => {
                 setEditingScheduleId(sc.scheduleId);
+                setScheduleTier(sc.tier ?? "liveness");
                 setSchedulePolicy(sc.notifyPolicy);
                 openModal("schedule", {
                   name: sc.name,
@@ -2880,6 +2935,119 @@ export function TowerBoard({
         onOpenChange={(open) => !open && setModal("")}
       >
         <Modal.Content>
+          <View style={{ gap: 6 }}>
+            <Text
+              style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}
+            >
+              巡检层级
+            </Text>
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              {(
+                [
+                  ["liveness", "活性巡检"],
+                  ["quality", "产出抽检"],
+                  ["meta", "协作体检"],
+                ] as const
+              ).map(([tier, label]) => {
+                const selected = scheduleTier === tier;
+                return (
+                  <Pressable
+                    key={tier}
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setScheduleTier(tier);
+                      if (!editingScheduleId) {
+                        const preset = SCHEDULE_PRESETS[tier];
+                        const isPresetPrompt =
+                          !fields.prompt?.trim() ||
+                          Object.values(SCHEDULE_PRESETS).some(
+                            (p) => p.prompt === fields.prompt,
+                          );
+                        const isPresetName =
+                          !fields.name?.trim() ||
+                          Object.values(SCHEDULE_PRESETS).some(
+                            (p) => p.name === fields.name,
+                          );
+                        setSchedulePolicy(preset.notifyPolicy);
+                        setFields({
+                          ...fields,
+                          name: isPresetName ? preset.name : fields.name,
+                          cron: preset.cron,
+                          timezone: fields.timezone || "Asia/Shanghai",
+                          prompt: isPresetPrompt
+                            ? preset.prompt
+                            : fields.prompt,
+                        });
+                      }
+                    }}
+                    style={{
+                      flex: 1,
+                      paddingVertical: 7,
+                      paddingHorizontal: 8,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: selected ? c.accent : c.border,
+                      backgroundColor: selected ? c.surface2 : c.surface0,
+                      alignItems: "center",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: selected ? c.accent : c.foregroundMuted,
+                        fontSize: 12,
+                        fontWeight: selected ? "700" : "500",
+                      }}
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                flexWrap: "wrap",
+              }}
+            >
+              <Text
+                style={{
+                  color: c.foregroundMuted,
+                  fontSize: 11,
+                  flex: 1,
+                }}
+              >
+                {scheduleTier === "meta"
+                  ? "外部监理视角：建议执行模型选择与大管家不同的模型家族，避免同源盲区"
+                  : scheduleTier === "quality"
+                    ? "肉眼抽检真实产出头部与边缘样本，报告原文会直接呈现在大管家对话中"
+                    : "高频盯系统存活、延迟与错误率，发现异常自动路由大管家处置"}
+              </Text>
+              {!editingScheduleId && (
+                <ActionButton
+                  icon="Sparkles"
+                  label="套用模板"
+                  compact
+                  variant="secondary"
+                  onPress={() => {
+                    const preset = SCHEDULE_PRESETS[scheduleTier];
+                    setSchedulePolicy(preset.notifyPolicy);
+                    setFields({
+                      ...fields,
+                      name: preset.name,
+                      cron: preset.cron,
+                      timezone: fields.timezone || "Asia/Shanghai",
+                      prompt: preset.prompt,
+                    });
+                  }}
+                  colors={c}
+                />
+              )}
+            </View>
+          </View>
           <FormField
             label="计划名称"
             placeholder="例如 ops-and-sanity-4h"
@@ -2989,6 +3157,7 @@ export function TowerBoard({
                         action: "update",
                         scheduleId: editingScheduleId,
                         name: fields.name,
+                        tier: scheduleTier,
                         cron: fields.cron,
                         timezone: fields.timezone || "Asia/Shanghai",
                         ...(fields.provider?.trim()
@@ -3007,6 +3176,7 @@ export function TowerBoard({
                       data: {
                         action: "create",
                         name: fields.name,
+                        tier: scheduleTier,
                         cron: fields.cron,
                         timezone: fields.timezone || "Asia/Shanghai",
                         ...(fields.provider?.trim()
