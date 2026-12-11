@@ -16,7 +16,6 @@ import {
   toolInputs,
   actionSchema,
   type Action,
-  type ScheduleFinding,
   type State,
 } from "./shared/contracts";
 import {
@@ -35,6 +34,7 @@ import {
   cliCreateSchedule,
   cliUpdateSchedule,
   fetchProjectSchedules,
+  formatScheduleAlert,
   mergeScheduleRecord,
   shouldNotifyChief,
 } from "./server/schedules";
@@ -65,30 +65,6 @@ export default function contribute(server: PluginServerContext) {
     { scheduleId: string; runId?: string }
   >();
   const syncingSchedules = new Set<string>();
-
-  function formatScheduleAlert(
-    name: string,
-    verdict: string,
-    summary: string,
-    findings: ScheduleFinding[],
-    reportPath: string | null,
-    error: string | null,
-  ) {
-    const lines = [
-      `⏰ [定时计划汇报] ${name} · ${verdict}`,
-      summary ? `摘要：${summary}` : "",
-      error ? `错误：${error}` : "",
-      ...findings.slice(0, 4).map((f, i) => {
-        const parts = [`[${f.severity}/${f.category}] ${f.title}`];
-        if (f.detail) parts.push(f.detail);
-        if (f.suggestion) parts.push(`建议：${f.suggestion}`);
-        return `${i + 1}. ${parts.join(" — ")}`;
-      }),
-      reportPath ? `报告路径：${reportPath}` : "",
-      "请审阅上述发现，并用简洁人话向用户汇报（必要时转为红牌或派单处置）。",
-    ].filter(Boolean);
-    return lines.join("\n");
-  }
 
   async function syncProjectSchedules(
     scopeId: string,
@@ -128,14 +104,15 @@ export default function contribute(server: PluginServerContext) {
               merged.lastNotifiedRunId = rep.runId;
               notifications.push({
                 chiefAgentId: s.chief.agentId,
-                message: formatScheduleAlert(
-                  merged.name || merged.scheduleId,
-                  rep.verdict,
-                  rep.summary,
-                  rep.findings,
-                  rep.reportPath,
-                  rep.error,
-                ),
+                message: formatScheduleAlert({
+                  name: merged.name || merged.scheduleId,
+                  tier: merged.tier,
+                  verdict: rep.verdict,
+                  summary: rep.summary,
+                  findings: rep.findings,
+                  reportPath: rep.reportPath,
+                  error: rep.error,
+                }),
               });
             }
           }
@@ -376,6 +353,7 @@ export default function contribute(server: PluginServerContext) {
           s.schedules.push({
             scheduleId: createdId,
             name: d.name,
+            tier: d.tier,
             cron: d.cron,
             timezone: d.timezone,
             provider: d.provider ?? "",
@@ -400,7 +378,7 @@ export default function contribute(server: PluginServerContext) {
           provider: d.provider,
           prompt: d.prompt,
         });
-        if (d.notifyPolicy) {
+        if (d.notifyPolicy || d.tier) {
           store.update(scopeId, (s) => apply(s, a, cfg));
         }
         const synced = await syncProjectSchedules(scopeId, paseo, rootDir);
@@ -609,14 +587,15 @@ export default function contribute(server: PluginServerContext) {
           await paseo.agents
             .ref(state.chief.agentId)
             .send(
-              formatScheduleAlert(
-                sched?.name || sid,
-                d.verdict,
-                d.summary,
-                rep.findings,
-                rep.reportPath,
-                null,
-              ),
+              formatScheduleAlert({
+                name: sched?.name || sid,
+                tier: sched?.tier,
+                verdict: d.verdict,
+                summary: d.summary,
+                findings: rep.findings,
+                reportPath: rep.reportPath,
+                error: null,
+              }),
               { activeTurnBehavior: "queue" },
             );
         } catch (e) {
@@ -739,7 +718,7 @@ export default function contribute(server: PluginServerContext) {
           supersede_decision:
             "Mark an outdated decision tombstone as superseded (keeps audit history intact while removing it from active context and handoff briefs).",
           prepare_handoff:
-            "Generate the structured handoff brief for rotating to a new Chief. Optionally pass notes (e.g., user style preferences, implicit agreements, top priorities) to persist for the incoming Chief.",
+            "Generate the structured handoff brief for rotating to a new Chief. Optionally pass concise notes for current in-flight context and next priorities only (persist long-term user preferences in project preferences rather than repeating them in handoff notes).",
           submit_report:
             "Submit a structured JSON patrol/audit report (verdict, plain-language summary, findings: [{ severity, category, title, detail, suggestion }], optional reportPath) to Control Tower. Renders editable finding cards and routes alerts to the active Chief.",
         } as Record<string, string>

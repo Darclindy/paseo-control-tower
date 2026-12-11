@@ -5,10 +5,19 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { configSchema, actionSchema, type State } from "../shared/contracts";
+import {
+  configSchema,
+  actionSchema,
+  scheduleRecordSchema,
+  type State,
+} from "../shared/contracts";
 import { apply, empty, instructions, overdue, brief } from "./model";
 import { auditResult, inspect } from "./audit";
-import { parseScheduleOutput, mergeScheduleRecord } from "./schedules";
+import {
+  parseScheduleOutput,
+  mergeScheduleRecord,
+  formatScheduleAlert,
+} from "./schedules";
 import { Store } from "./store";
 const cfg = configSchema.parse({});
 const register = {
@@ -1201,4 +1210,104 @@ test("two-tier user preferences inject softly into chief only and hot-reload via
     { ...ctx, agent: { id: "other_agent", workspaceId: "wks_p" } },
   );
   assert.doesNotMatch(observerStatus.text, /"userPreferences"/);
+});
+
+test("schedule tiers default to liveness, persist across merges, format tier-aware alerts, and keep brief handoffNotes deduplicated", () => {
+  // Backward compatibility: legacy schedule without tier defaults to liveness
+  const legacy = scheduleRecordSchema.parse({
+    scheduleId: "sched_legacy",
+    name: "health-2h",
+  });
+  assert.equal(legacy.tier, "liveness");
+
+  // Update tier & preserve across mergeScheduleRecord
+  const s = chief();
+  s.schedules.push({
+    ...legacy,
+    scheduleId: "sched_meta",
+    name: "meta-audit-3d",
+    tier: "liveness",
+  });
+  act(s, {
+    op: "manage_schedule",
+    data: { action: "update", scheduleId: "sched_meta", tier: "meta" },
+  });
+  assert.equal(s.schedules[0].tier, "meta");
+
+  const merged = mergeScheduleRecord(
+    {
+      id: "sched_meta",
+      name: "meta-audit-3d",
+      cadence: { expression: "0 11 */3 * *", timezone: "Asia/Shanghai" },
+      status: "active",
+    },
+    s.schedules[0],
+    "/repo",
+  );
+  assert.equal(merged.tier, "meta");
+
+  // Role instructions include complexity/blind-spot principle for Chief and tier hints for meta/quality
+  const chiefInstr = instructions(s, "a");
+  assert.match(chiefInstr, /复杂度与测试盲区/);
+  const metaInstr = instructions(s, "meta_runner", {
+    scheduleId: "sched_meta",
+  });
+  assert.match(metaInstr, /独立外部监理/);
+  assert.match(metaInstr, /NO_MATERIAL_CHANGE/);
+
+  // formatScheduleAlert differentiates headers, finding caps (4 vs 6), and footers
+  const sixFindings = Array.from({ length: 6 }, (_, i) => ({
+    id: `f-${i + 1}`,
+    severity: "warning" as const,
+    category: "collab",
+    title: `发现项 ${i + 1}`,
+    detail: `详情 ${i + 1}`,
+    suggestion: "",
+    status: "open" as const,
+  }));
+  const liveAlert = formatScheduleAlert({
+    name: "health-2h",
+    tier: "liveness",
+    verdict: "WARNING",
+    summary: "延迟升高",
+    findings: sixFindings,
+    reportPath: null,
+    error: null,
+  });
+  assert.match(liveAlert, /活性巡检/);
+  assert.match(liveAlert, /4\. \[warning\/collab\] 发现项 4/);
+  assert.doesNotMatch(liveAlert, /5\. \[warning\/collab\] 发现项 5/);
+
+  const metaAlert = formatScheduleAlert({
+    name: "meta-audit-3d",
+    tier: "meta",
+    verdict: "WARNING",
+    summary: "连续返工",
+    findings: sixFindings,
+    reportPath: null,
+    error: null,
+  });
+  assert.match(metaAlert, /协作体检/);
+  assert.match(metaAlert, /6\. \[warning\/collab\] 发现项 6/);
+  assert.match(metaAlert, /请勿自辩或淡化/);
+
+  const qualityAlert = formatScheduleAlert({
+    name: "spotcheck",
+    tier: "quality",
+    verdict: "WATCH",
+    summary: "头部低质异常",
+    findings: sixFindings.slice(0, 2),
+    reportPath: null,
+    error: null,
+  });
+  assert.match(qualityAlert, /产出抽检/);
+  assert.match(qualityAlert, /请勿淡化或自行搁置/);
+
+  // brief() includes handoffNotes once in the prose header, not duplicated inside JSON
+  const handoffText = brief(s, {
+    handoffNotes: "UNIQUE_INFLIGHT_CONTEXT_NOTE",
+  });
+  const occurrences = handoffText.split("UNIQUE_INFLIGHT_CONTEXT_NOTE").length - 1;
+  assert.equal(occurrences, 1);
+  assert.doesNotMatch(handoffText, /"handoffNotes":/);
 });

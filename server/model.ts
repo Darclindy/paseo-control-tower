@@ -326,6 +326,7 @@ export function apply(
         s.schedules.push({
           scheduleId,
           name: scheduleId,
+          tier: "liveness",
           cron: "",
           timezone: "Asia/Shanghai",
           provider: "",
@@ -346,9 +347,12 @@ export function apply(
         const target = s.schedules.find((x) => x.scheduleId === d.scheduleId);
         if (!target) throw Error("未知定时计划：" + d.scheduleId);
         if (target.lastReport) target.lastReport.acked = true;
-      } else if (d.action === "update" && d.notifyPolicy) {
+      } else if (d.action === "update" && (d.notifyPolicy || d.tier)) {
         const target = s.schedules.find((x) => x.scheduleId === d.scheduleId);
-        if (target) target.notifyPolicy = d.notifyPolicy;
+        if (target) {
+          if (d.notifyPolicy) target.notifyPolicy = d.notifyPolicy;
+          if (d.tier) target.tier = d.tier;
+        }
       } else if (d.action === "delete") {
         s.schedules = s.schedules.filter((x) => x.scheduleId !== d.scheduleId);
       } else if (d.action === "upsert_finding") {
@@ -471,9 +475,16 @@ export function instructions(
   if (opts?.scheduleId) {
     const sched = s.schedules.find((x) => x.scheduleId === opts.scheduleId);
     const label = sched?.name ? `${sched.name} (${opts.scheduleId})` : opts.scheduleId;
+    const tierHint =
+      sched?.tier === "meta"
+        ? "- 你处于独立外部监理视角，报告原文会直接呈现在大管家对话中；若近几天无实质提交或协作活动，直接提交 NO_MATERIAL_CHANGE 即可。"
+        : sched?.tier === "quality"
+          ? "- 你负责抽检真实业务/实盘产出，请基于具体头部或边缘样本给出客观结论，不要只报平均指标。"
+          : "";
     return [
       `你是本项目的【定时巡检/审计 Agent】（计划：${label}）。`,
       "- 你属于定时只读/巡检任务，无需调用 ct_register_worker 登记独占租约。",
+      ...(tierHint ? [tierHint] : []),
       "- 完成检查后，请调用 ct_submit_report 提交结构化 JSON 结论（verdict、人话 summary、findings 对象数组 [{ severity, category, title, detail, suggestion }] 与可选 reportPath）。",
       "- findings 的 title / detail / suggestion 请用清晰人话写明“出了什么问题、影响是什么、建议怎么做”；总控台会直接渲染为可编辑卡片并自动通知当前现役大管家，无需手动查找大管家 ID 或读取旧控制文件。",
       ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
@@ -495,6 +506,7 @@ export function instructions(
       "  2. 禁止裸抛内部 ID 与工程黑话：正文不要直接甩 alertId/UUID、长 commit SHA、内部函数名或 ct_close_worker 等台账操作词（台账登记/销账自己后台做完即可，ID 仅在必要时放括号或文末）。",
       "  3. 数字必带人话参照系：不干巴巴只报技术指标（如 p50=2.68s、错误率 3.2%），顺手翻译成直观业务含义（如“比 2.5 秒目标线慢了 0.18 秒”、“每 100 次请求有 3 次失败，已影响正常使用”）。",
       "  4. 首屏先给 1–3 句核心结论，再分层展开细节，不刷满屏工程日志。",
+      "  5. 交代复杂度与测试盲区：汇报方案、实验通过或准备上线时，顺带说清这次比原来新增了什么复杂度，以及当前验证没覆盖哪些盲区。",
       "- 工具闭环：派发写权限/独占资源 Worker 后用 ct_register_worker 登记（或确认其自登记），完工/归档后及时 ct_close_worker；假设调整用 ct_manage_hypothesis；风险用 ct_manage_alert（可指定可读 alertId）并在解决后 resolve；长期避坑禁令或正式证伪结论用 ct_add_decision 写入墓碑（勿把临时阶段安排写进墓碑，新决策覆盖旧决策时传 supersedes 或用 ct_supersede_decision 归档旧墓碑防膨胀）；精读新审计后用 ct_ack_audit 核销。",
       "- 状态核对：在派单、决策、验收或换班前调用 ct_get_status 确认最新台账与水位（仅简单进度确认时不必重复调用）。",
       overdue(c)
@@ -615,6 +627,7 @@ export function compactStatus(
   const scheduleSummaries = s.schedules.map((sc) => ({
     scheduleId: sc.scheduleId,
     name: sc.name,
+    tier: sc.tier ?? "liveness",
     status: sc.status,
     cron: sc.cron,
     notifyPolicy: sc.notifyPolicy,
@@ -744,7 +757,6 @@ export function brief(
         root: s.root,
         previousChiefAgentId: prevId ?? null,
         projectDocs: docs,
-        handoffNotes: notes || null,
         hypotheses: s.hypotheses,
         workers: activeWorkers,
         recentClosedWorkers,
@@ -752,6 +764,7 @@ export function brief(
         schedules: s.schedules.map((sc) => ({
           scheduleId: sc.scheduleId,
           name: sc.name,
+          tier: sc.tier ?? "liveness",
           status: sc.status,
           cron: sc.cron,
           notifyPolicy: sc.notifyPolicy,
