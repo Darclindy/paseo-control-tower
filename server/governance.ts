@@ -9,6 +9,7 @@ import type {
   Threat,
   Verdict,
 } from "../shared/contracts";
+import { draftStamp } from "../shared/contracts";
 
 // Governance rules that separate the three posts:
 //   the user owns the intent contract (goal / boundary / evidence / red lines / tier),
@@ -163,9 +164,14 @@ export function lockContract(
   track: string,
   now: string,
   reason = "",
+  expect?: string,
 ) {
   const c = contractOf(s, track);
   if (!c) throw Error("未知契约轨道：" + track);
+  if (!c.draft)
+    throw Error("这条轨道没有待生效的草稿（可能已经生效，或已被丢弃）");
+  if (expect && draftStamp(c.draft) !== expect)
+    throw Error("草稿在这之后又改过了：请以对话里最新的一张契约卡片为准");
   const blockers = lockBlockers(c.draft);
   if (blockers.length) throw Error("契约无法锁定：" + blockers.join("；"));
   const afterFail = c.failStreak > 0;

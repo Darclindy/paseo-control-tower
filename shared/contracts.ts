@@ -148,6 +148,24 @@ const verdictFindingInput = z.object({
   reach: z.string().trim().default(""),
 });
 export const verdictOverallSchema = z.enum(["PASS", "FAIL", "INCOMPLETE"]);
+/** Identifies one exact draft text, so "make it effective" can only apply to the text that was shown. */
+export function draftStamp(f: unknown) {
+  const text = JSON.stringify(f);
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
+  return h.toString(36) + "-" + text.length.toString(36);
+}
+export const draftCardSchema = z.object({
+  workspaceId: z.string(),
+  track: z.string(),
+  fields: contractFieldsSchema,
+  previous: contractFieldsSchema.nullable(),
+  revision: z.number(),
+  note: z.string(),
+  stamp: z.string(),
+});
+export type DraftCard = z.infer<typeof draftCardSchema>;
+
 export const verdictSchema = z.object({
   verdictId: str,
   track: str,
@@ -533,6 +551,7 @@ export const actionSchema = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("lock_contract"),
     track: str,
+    expect: z.string().max(64).optional(),
     reason: z.string().trim().max(1000).optional(),
   }),
   z.object({ op: z.literal("discard_draft"), track: str }),

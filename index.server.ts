@@ -18,6 +18,7 @@ import {
   userOnlyOps,
   type Action,
   type State,
+  draftStamp,
 } from "./shared/contracts";
 import {
   HANDOFF_ONLY_OPS,
@@ -685,6 +686,34 @@ export default function contribute(server: PluginServerContext) {
       cfg.deniedCommandPatterns,
     );
 
+    if (actionToApply.op === "draft_contract" && caller) {
+      // The user reads the full draft where the conversation is, and makes it effective there.
+      const track = String((actionToApply.data as { track?: string }).track ?? "");
+      const c = contractOf(state, track);
+      if (c?.draft) {
+        const stamp = draftStamp(c.draft);
+        try {
+          await paseo.agents.ref(caller).timeline.append({
+            type: "plugin",
+            id: `draft-${track}-${stamp}`,
+            kind: "contract-draft",
+            version: 1,
+            data: {
+              workspaceId: callerWorkspaceId,
+              track,
+              fields: c.draft,
+              previous: c.locked,
+              revision: c.revision,
+              note: c.draftNote,
+              stamp,
+            },
+          });
+        } catch (e) {
+          console.warn("Control Tower draft card", e);
+        }
+      }
+    }
+
     if (actionToApply.op === "submit_verdict") {
       // The verdict reaches the user as the plugin rendered it, not as anyone retells it.
       const v = state.verdicts.at(-1);
@@ -955,7 +984,7 @@ export default function contribute(server: PluginServerContext) {
           close_worker:
             "Record outcome summary and release the worker's exclusive resource leases. Rejected while the worker's own worktree has uncommitted changes: the deliverable is a commit.",
           draft_contract:
-            "Chief only. Draft or propose a revision of a track's intent contract (goal, usage boundary, success evidence, red lines, tier). Drafts are not binding: only the user can lock a contract in the Control Tower panel.",
+            "Chief only. Draft or propose a revision of a track's intent contract (goal, usage boundary, success evidence, red lines, tier). Drafts are not binding and you cannot make one effective. Control Tower shows the full draft to the user as a card in this conversation, where they make it effective with a button or by typing /lock; do not retype the contract and do not ask them to open the panel.",
           request_review:
             "Chief only. Ask Control Tower to dispatch an independent reviewer for a track with a locked contract. Give the commit under review; the plugin picks a different model family from the track's workers and writes the reviewer's brief from the contract. note (max 300 chars) may only point at where to look.",
           submit_verdict:

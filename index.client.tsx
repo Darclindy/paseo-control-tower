@@ -4,8 +4,8 @@ import { Panel, Badge } from "./client/panel";
 import { ChiefHubScreen, ChiefSidebarItem } from "./client/hub";
 import { SettingsPage } from "./client/settings";
 import { installPills } from "./client/pills";
-import { control, verdictSchema } from "./shared/contracts";
-import { VerdictTimelineItem } from "./client/contract";
+import { control, draftCardSchema, verdictSchema } from "./shared/contracts";
+import { DraftTimelineItem, VerdictTimelineItem } from "./client/contract";
 
 export default function contribute(client: PluginClientContext) {
   client.addScreen({
@@ -69,6 +69,37 @@ export default function contribute(client: PluginClientContext) {
       }
     },
   });
+  client.addSlashCommand({
+    name: "lock",
+    argumentHint: "[轨道]",
+    context: "workspace",
+    description: "让大管家起草的契约生效（只有你能执行）",
+    async onSubmit({ args, workspace, rpc }) {
+      const { state } = await rpc(control, {
+        workspaceId: workspace.id,
+        action: { op: "get_status", data: {} },
+      });
+      const drafts = state.contracts.filter((c) => c.draft);
+      const wanted = (args ?? "").trim();
+      const target = wanted
+        ? drafts.find((c) => c.track === wanted)
+        : drafts.length === 1
+          ? drafts[0]
+          : undefined;
+      if (!target)
+        throw Error(
+          !drafts.length
+            ? "没有待生效的契约草稿"
+            : wanted
+              ? `没有名为「${wanted}」的待生效草稿；现有：${drafts.map((c) => c.track).join("、")}`
+              : `有多份草稿，请写明轨道：/lock ${drafts.map((c) => c.track).join(" 或 /lock ")}`,
+        );
+      await rpc(control, {
+        workspaceId: workspace.id,
+        action: { op: "lock_contract", track: target.track },
+      });
+    },
+  });
   // Older apps have no plugin timeline rows; the verdict still reaches the panel and the chat text.
   const stopVerdict =
     typeof client.addTimelineRenderer === "function"
@@ -80,7 +111,17 @@ export default function contribute(client: PluginClientContext) {
         })
       : () => {};
   const stopPills = installPills(client);
+  const stopDraft =
+    typeof client.addTimelineRenderer === "function"
+      ? client.addTimelineRenderer({
+          kind: "contract-draft",
+          version: 1,
+          schema: draftCardSchema,
+          Component: DraftTimelineItem,
+        })
+      : () => {};
   return () => {
+    stopDraft();
     stopVerdict();
     stopPills();
   };
