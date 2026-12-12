@@ -33,6 +33,7 @@ export function empty(workspaceId: string, defaults: string[] = []): State {
     workers: [],
     redAlerts: [],
     contracts: [],
+    reviewers: [],
     verdicts: [],
     repo: null,
     decisions: [],
@@ -43,12 +44,9 @@ export function empty(workspaceId: string, defaults: string[] = []): State {
   };
 }
 export function overdue(c: NonNullable<State["chief"]>, now = Date.now()) {
-  return (
-    c.handoffRequired ||
-    c.turns >= c.hardTurns ||
-    c.compactCount >= c.maxCompacts ||
-    now - Date.parse(c.boundAtUtc) >= 3600000 * c.maxAgeHours
-  );
+  // Wall-clock age says nothing about how much context a Chief has burned, so it no longer counts.
+  void now;
+  return c.turns >= c.hardTurns || c.compactCount >= c.maxCompacts;
 }
 export function crown(
   s: State,
@@ -231,6 +229,21 @@ export function apply(
     }
     case "delete_contract":
       s.contracts = s.contracts.filter((x) => x.track !== a.track);
+      return;
+    case "register_reviewer": {
+      const c = contractOf(s, a.reviewer.track);
+      if (!c?.locked) throw Error("没有已锁定的契约，不能派出审查者");
+      s.reviewers.push({
+        ...a.reviewer,
+        revision: c.revision,
+        createdAtUtc: now,
+        verdictId: null,
+      });
+      if (s.reviewers.length > 80) s.reviewers = s.reviewers.slice(-80);
+      return;
+    }
+    case "request_review":
+      // Creating the session is the server's job; nothing to record here.
       return;
     case "submit_verdict": {
       const d = inputs.submit_verdict.parse(a.data);
@@ -651,13 +664,7 @@ export function instructions(
       "  3. 数字必带人话参照系：不干巴巴只报技术指标（如 p50=2.68s、错误率 3.2%），顺手翻译成直观业务含义（如“比 2.5 秒目标线慢了 0.18 秒”、“每 100 次请求有 3 次失败，已影响正常使用”）。",
       "  4. 首屏先给 1–3 句核心结论，再分层展开细节，不刷满屏工程日志。",
       "  5. 交代复杂度与测试盲区：汇报方案、实验通过或准备上线时，顺带说清这次比原来新增了什么复杂度，以及当前验证没覆盖哪些盲区。",
-      "- 工具闭环：派发写权限/独占资源 Worker 后用 ct_register_worker 登记（或确认其自登记），完工/归档后及时 ct_close_worker；假设调整用 ct_manage_hypothesis；风险用 ct_manage_alert（可指定可读 alertId）并在解决后 resolve；长期避坑禁令或正式证伪结论用 ct_add_decision 写入墓碑（勿把临时阶段安排写进墓碑，新决策覆盖旧决策时传 supersedes 或用 ct_supersede_decision 归档旧墓碑防膨胀）；精读新审计后用 ct_ack_audit 核销。",
-      "- 状态核对：在派单、决策、验收或换班前调用 ct_get_status 确认最新台账与水位（仅简单进度确认时不必重复调用）。",
-      "- 意图契约（由插件强制，不是建议）：目标、使用边界、成功证据、红线、档位由用户持有。你只能用 ct_draft_contract 起草或提出修订，锁定只能由用户在总控台完成；有契约的轨道在锁定前、或连续未通过被暂停时，ct_register_worker 会被拒绝。",
-      "- 判决不经你手：验收与审查结论由独立会话用 ct_submit_verdict 提交，插件会把原文直接展示给用户。你不能提交判决，也不要转述成与原文不同的结论；派审查时只给契约轨道名和待审提交，不要在派单里写你自己的结论、数字或“用户已同意”。",
-      "- 审查意见不自动变成任务：未关联契约条款的发现是观察项，已由插件归档，不要为它派单。",
-      "- 墓碑要有依据：ct_add_decision 带上 FAIL 判决的 verdictId 才立即生效；否则只是提议，由用户在总控台确认后才具约束力。未确认的提议不要当作禁令执行或转述。",
-      "- 交付物是提交：Worker 的工作目录有未提交改动时 ct_close_worker 会被拒绝，派单时就要求其提交到自己的分支。",
+      "- 流程由总控台强制，不必背规则：工具不允许时会直接拒绝并说明原因，照报错处理即可。要点只有三条——成功标准写在意图契约里，由用户在总控台锁定，你用 ct_draft_contract 起草；验收用 ct_request_review 派出独立审查者，判决原文由总控台直接给用户，你不转述成别的结论；交付物是提交。",
       ...s.contracts.map(contractText),
       repoLine(s),
       overdue(c)
@@ -680,6 +687,15 @@ export function instructions(
     ]
       .filter(Boolean)
       .join("\n");
+  }
+  const seat = s.reviewers.find((r) => r.agentId === id && !r.verdictId);
+  if (seat) {
+    const c = s.contracts.find((x) => x.track === seat.track);
+    return [
+      `你是总控台派出的独立审查者（轨道 ${seat.track}）。任务书见首条消息；只读，完成后用 ct_submit_verdict 提交一次判决。`,
+      ...(c ? [contractText(c)] : []),
+      ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
+    ].join("\n");
   }
   if (worker) {
     return [
@@ -709,12 +725,6 @@ export function instructions(
     "- 只读任务（代码审稿、独立审计、巡检、纯问答）无需登记独占租约，直接执行即可。",
     "- 若你是被派发修改代码或占用独占资源的 Worker：先调用 ct_get_status 查看 self.worker；若大管家已为你预登记则直接复用，未登记再调用 ct_register_worker 锁定工作目录与独占资源。",
     "- Worker 汇报格式：Header 1–3 行写状态、产物路径、关键验证/反证；Body 自由表达，长日志落盘。（若派单要求严格 JSON 等特定格式，以派单为准。）",
-    ...(s.contracts.some((x) => x.locked)
-      ? [
-          "- 若你被派来做验收或审查：对照下列契约逐条检验，用 ct_submit_verdict 提交（每条成功证据给出 pass/fail/not_tested 与实测结果；标注「什么都不改时不成立」的证据必须同时给出空对照结果）。判决原文会由插件直接展示给用户。",
-          ...reviewScope(s),
-        ]
-      : []),
     ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
   ].join("\n");
 }

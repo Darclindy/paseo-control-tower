@@ -44,6 +44,8 @@ export const configSchema = z
     failStreakHalt: num.default(2),
     autoSyncMain: z.boolean().default(true),
     forceRemoteBase: z.boolean().default(true),
+    // provider or provider/model used for reviewers the plugin dispatches.
+    reviewerProvider: z.string().trim().default(""),
   })
   .refine((v) => v.warnTurns <= v.hardTurns, "warnTurns 超过 hardTurns");
 export type Config = z.infer<typeof configSchema>;
@@ -374,6 +376,16 @@ export const inputs = {
     track: str,
     note: z.string().trim().max(1000).optional(),
   }),
+  request_review: z.object({
+    track: str,
+    kind: z.enum(["acceptance", "challenge"]).default("acceptance"),
+    // What is under review. A commit, because uncommitted work cannot be judged twice.
+    commit: str,
+    worktree: z.string().trim().optional(),
+    // Pointers only (where to look). Conclusions belong to the reviewer.
+    note: z.string().trim().max(300).optional(),
+    provider: z.string().trim().optional(),
+  }),
   submit_verdict: z.object({
     track: str,
     kind: z.enum(["acceptance", "challenge"]).default("acceptance"),
@@ -431,22 +443,10 @@ export const inputs = {
 };
 // Provider function tools require an object at the root. The action parser
 // below still enforces the required fields for each operation.
+// Hypotheses and red alerts are retired as agent tools: the contract carries what they held.
+const { manage_hypothesis: _h, manage_alert: _a, ...agentInputs } = inputs;
 export const toolInputs = {
-  ...inputs,
-  manage_alert: z.object({
-    action: z.enum(["open", "resolve"]),
-    severity: alertFields.severity.optional(),
-    source: str.optional(),
-    summary: str.optional(),
-    alertId: str.optional(),
-  }),
-  manage_hypothesis: z.object({
-    action: z.enum(["set", "remove"]),
-    track: str,
-    key: str,
-    claim: str.optional(),
-    killCriteria: str.optional(),
-  }),
+  ...agentInputs,
   submit_report: z.object({
     scheduleId: str.optional(),
     verdict: z.enum([
@@ -477,6 +477,7 @@ export const toolInputs = {
 };
 // User-only contract operations: reachable from the panel RPC, never exposed as agent tools.
 export const userOnlyOps = [
+  "register_reviewer",
   "confirm_decision",
   "reject_decision",
   "restore_decision",
@@ -508,6 +509,17 @@ export const actionSchema = z.discriminatedUnion("op", [
   }),
   z.object({ op: z.literal("restore_decision"), decisionId: str }),
   z.object({ op: z.literal("confirm_decision"), decisionId: str }),
+  z.object({
+    op: z.literal("register_reviewer"),
+    reviewer: z.object({
+      agentId: str,
+      track: str,
+      kind: z.enum(["acceptance", "challenge"]),
+      provider: z.string(),
+      commit: z.string(),
+      noteLength: z.number().int().nonnegative(),
+    }),
+  }),
   z.object({ op: z.literal("reject_decision"), decisionId: str }),
   z.object({
     op: z.literal("edit_contract"),
@@ -622,6 +634,22 @@ export const stateSchema = z.object({
     }),
   ),
   contracts: z.array(contractSchema).default([]),
+  // Review sessions the plugin itself dispatched; only they may submit a verdict.
+  reviewers: z
+    .array(
+      z.object({
+        agentId: str,
+        track: str,
+        revision: z.number().int(),
+        kind: z.enum(["acceptance", "challenge"]),
+        provider: z.string().default(""),
+        commit: z.string().default(""),
+        noteLength: z.number().int().nonnegative().default(0),
+        createdAtUtc: str,
+        verdictId: z.string().nullable().default(null),
+      }),
+    )
+    .default([]),
   verdicts: z.array(verdictSchema).default([]),
   repo: repoSchema.nullable().default(null),
   redAlerts: z.array(

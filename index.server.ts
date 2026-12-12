@@ -23,6 +23,8 @@ import {
   HANDOFF_ONLY_OPS,
   contractOf,
   dedupeFindings,
+  providerFamily,
+  reviewBrief,
   verdictText,
   worthWaking,
 } from "./server/governance";
@@ -428,6 +430,75 @@ export default function contribute(server: PluginServerContext) {
 
     if (caller && (userOnlyOps as readonly string[]).includes(a.op))
       throw Error("此操作只能由用户在总控台完成");
+
+    if (a.op === "request_review") {
+      // The plugin, not the Chief, creates the reviewer and writes its brief.
+      const d = inputs.request_review.parse(a.data);
+      const current = store.read(scopeId);
+      if (caller && current.chief?.agentId !== caller)
+        throw Error("此操作需要现役大管家身份");
+      const c = contractOf(current, d.track);
+      if (!c?.locked)
+        throw Error(`轨道「${d.track}」没有已锁定的契约，无从审查`);
+      if (c.halted)
+        throw Error(`轨道「${d.track}」已暂停，等待用户复盘后才能继续验收`);
+      const provider = cfg.reviewerProvider || d.provider || "";
+      if (!provider)
+        throw Error(
+          "未指定审查者模型：请传 provider（如 codex/gpt-5.4），或由用户在总控台设置里填写默认审查模型",
+        );
+      if (cfg.reviewerProviderMustDiffer) {
+        const used = new Set<string>();
+        for (const w of current.workers
+          .filter((x) => x.track === d.track)
+          .slice(-8)) {
+          try {
+            const info = await paseo.agents.ref(w.agentId).refresh();
+            if (info?.agent.provider) used.add(providerFamily(info.agent.provider));
+          } catch {
+            // A vanished worker cannot be compared; the verdict-time check still applies.
+          }
+        }
+        if (used.has(providerFamily(provider)))
+          throw Error(
+            `审查者不能与该轨道执行者使用同一模型来源（${providerFamily(provider)}）：请换一个 provider`,
+          );
+      }
+      const agentId = randomUUID();
+      const title = `${d.kind === "challenge" ? "挑战" : "验收"} · ${d.track} · 第 ${c.revision} 版`;
+      store.update(scopeId, (s) =>
+        apply(
+          s,
+          {
+            op: "register_reviewer",
+            reviewer: {
+              agentId,
+              track: d.track,
+              kind: d.kind,
+              provider,
+              commit: d.commit,
+              noteLength: d.note?.length ?? 0,
+            },
+          },
+          cfg,
+        ),
+      );
+      try {
+        const reviewer = await paseo.workspaces
+          .ref(callerWorkspaceId)
+          .agents.create({ agentId, config: { provider }, title });
+        await reviewer.send(reviewBrief(c, d));
+      } catch (e) {
+        store.update(scopeId, (s) => {
+          s.reviewers = s.reviewers.filter((r) => r.agentId !== agentId);
+        });
+        throw e;
+      }
+      return {
+        state: store.read(scopeId),
+        brief: `已派出独立审查者「${title}」（${provider}）。任务书由总控台按契约生成，判决会直接展示给用户；无需再向它补充说明。`,
+      };
+    }
 
     let callerProvider: string | null = null;
     let workerProviders: string[] = [];
@@ -878,8 +949,10 @@ export default function contribute(server: PluginServerContext) {
             "Record outcome summary and release the worker's exclusive resource leases. Rejected while the worker's own worktree has uncommitted changes: the deliverable is a commit.",
           draft_contract:
             "Chief only. Draft or propose a revision of a track's intent contract (goal, usage boundary, success evidence, red lines, tier). Drafts are not binding: only the user can lock a contract in the Control Tower panel.",
+          request_review:
+            "Chief only. Ask Control Tower to dispatch an independent reviewer for a track with a locked contract. Give the commit under review; the plugin picks a different model family from the track's workers and writes the reviewer's brief from the contract. note (max 300 chars) may only point at where to look.",
           submit_verdict:
-            "Reviewers only (not the Chief, not a worker of the same track). Submit the acceptance/challenge verdict against the locked contract: one entry per evidence id with pass/fail/not_tested, the measured result, and the do-nothing baseline where the evidence requires it. The plugin computes the overall verdict and shows it to the user verbatim.",
+            "Only for the reviewer session Control Tower dispatched via ct_request_review. Submit the acceptance/challenge verdict against the locked contract: one entry per evidence id with pass/fail/not_tested, the measured result, and the do-nothing baseline where the evidence requires it. The plugin computes the overall verdict and shows it to the user verbatim.",
           manage_hypothesis:
             "Set or remove a primary track hypothesis and its falsification (kill) criteria.",
           manage_alert:
@@ -916,13 +989,9 @@ export default function contribute(server: PluginServerContext) {
             verbose,
             cfg.chiefPreferences,
           );
-          const prompt = instructions(result.state, ctx.agent.id, {
-            scheduleId: agentScheduleMeta.get(ctx.agent.id)?.scheduleId,
-            hostPreferences: cfg.chiefPreferences,
-          });
+          // Data only: the role text is already in the system prompt of every session.
           return {
-            text:
-              (prompt ? prompt + "\n" : "") + JSON.stringify(summary),
+            text: JSON.stringify(summary),
             structuredContent: { ...result, self: summary.self },
           };
         }
@@ -1078,9 +1147,9 @@ export default function contribute(server: PluginServerContext) {
         )
           continue;
 
-        if (s.chief && overdue(s.chief) && !s.chief.handoffRequired)
+        if (s.chief && overdue(s.chief) !== s.chief.handoffRequired)
           store.update(s.workspaceId, (x) => {
-            if (x.chief) x.chief.handoffRequired = true;
+            if (x.chief) x.chief.handoffRequired = overdue(x.chief);
           });
 
         const paseo = known.get(s.workspaceId);

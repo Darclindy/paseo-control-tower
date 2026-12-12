@@ -10,6 +10,7 @@ import {
   type Tier,
   type Verdict,
 } from "../shared/contracts";
+import { computeSignals } from "../shared/signals";
 import {
   ActionButton,
   EmptyBox,
@@ -677,6 +678,33 @@ export function GovernanceSection({
             }}
           />
         ))}
+    </SectionCard>
+  );
+}
+
+/** Health of the collaboration itself, from the plugin's own records. */
+export function SignalsSection({ s, colors }: { s: State; colors: Colors }) {
+  const signals = computeSignals(s);
+  if (!signals.length) return null;
+  const tone = { ok: colors.statusSuccess, warn: colors.statusWarning, bad: colors.statusDanger };
+  const attention = signals.filter((x) => x.level !== "ok").length;
+  return (
+    <SectionCard icon="Activity" title="协作健康信号" count={attention} colors={colors}>
+      <Label
+        colors={colors}
+        text="全部由插件从自己的记录里统计，不采信任何会话的自述。右上角数字是需要留意的项数。"
+      />
+      {signals.map((x) => (
+        <ItemCard key={x.key} colors={colors} accentColor={tone[x.level]}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+            <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
+              {x.label}
+            </Text>
+            <Text style={{ color: tone[x.level], fontSize: 13 }}>{x.value}</Text>
+          </View>
+          <Label colors={colors} text={x.hint} />
+        </ItemCard>
+      ))}
     </SectionCard>
   );
 }

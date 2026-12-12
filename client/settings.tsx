@@ -65,6 +65,7 @@ function Editor({
     reviewerProviderMustDiffer: initial.reviewerProviderMustDiffer,
     autoSyncMain: initial.autoSyncMain,
     forceRemoteBase: initial.forceRemoteBase,
+    reviewerProvider: initial.reviewerProvider,
   });
   const [saving, setSaving] = useState(false);
 
@@ -91,6 +92,7 @@ function Editor({
       failStreakHalt: initial.failStreakHalt,
       autoSyncMain: values.autoSyncMain,
       forceRemoteBase: values.forceRemoteBase,
+      reviewerProvider: values.reviewerProvider.trim(),
     });
     if (!parsed.success) {
       toast.error(
@@ -152,12 +154,6 @@ function Editor({
 
         <SettingsSection title="大管家换班水位">
           <SettingsCard>
-            <SettingsInput
-              label="最长值班时长（小时）"
-              hint="超过后禁止新派单并提示换班"
-              initialValue={values.maxAgeHours}
-              onChangeText={(v) => set({ ...values, maxAgeHours: v })}
-            />
             <SettingsInput
               label="换班预警轮次"
               hint="达到后在面板与指令中黄灯提醒"
@@ -234,6 +230,12 @@ function Editor({
 
         <SettingsSection title="契约与审查">
           <SettingsCard>
+            <SettingsInput
+              label="默认审查模型"
+              hint="总控台派出审查者时使用，写法如 codex/gpt-5.4。留空则由大管家每次指定；须与执行者不同来源"
+              initialValue={values.reviewerProvider}
+              onChangeText={(v) => set({ ...values, reviewerProvider: v })}
+            />
             <SettingsSwitch
               label="没有锁定的契约不能派单"
               hint="关闭时：只有建了契约的轨道受约束，其余轨道照旧。开启后所有轨道都必须先由你锁定契约"

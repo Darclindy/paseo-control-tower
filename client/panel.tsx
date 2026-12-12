@@ -41,7 +41,7 @@ import {
   SectionCard,
   type Colors,
 } from "./ui";
-import { GovernanceSection } from "./contract";
+import { GovernanceSection, SignalsSection } from "./contract";
 
 function shortId(id: string) {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(id) ? id.slice(0, 8) : id;
@@ -290,7 +290,6 @@ function ChiefHeroCard({
       : "值班中";
 
   const turnRatio = chief.turns / Math.max(1, chief.hardTurns);
-  const ageRatio = hoursNum / Math.max(1, chief.maxAgeHours);
   const compactRatio = chief.compactCount / Math.max(1, chief.maxCompacts);
 
   const ratioColor = (r: number) =>
@@ -403,9 +402,9 @@ function ChiefHeroCard({
         <MetricTile
           label="值班时长"
           value={`${hours}h`}
-          sub={`上限 ${chief.maxAgeHours}h`}
-          ratio={ageRatio}
-          barColor={ratioColor(ageRatio)}
+          sub="仅供参考，不触发换班"
+          ratio={0}
+          barColor={colors.accent}
           colors={colors}
         />
         <MetricTile
@@ -437,20 +436,15 @@ function ChiefHeroCard({
             backgroundColor={colors.surface0}
             borderColor={colors.border}
           />
-          <Pill
-            icon="Compass"
-            label={`主假设 ${summary.hypotheses}`}
-            color={colors.foregroundMuted}
-            backgroundColor={colors.surface0}
-            borderColor={colors.border}
-          />
-          <Pill
-            icon="ShieldAlert"
-            label={`未闭环红牌 ${summary.alerts}`}
-            color={summary.alerts ? colors.statusDanger : colors.foregroundMuted}
-            backgroundColor={colors.surface0}
-            borderColor={summary.alerts ? colors.statusDanger : colors.border}
-          />
+          {summary.alerts > 0 && (
+            <Pill
+              icon="ShieldAlert"
+              label={`未闭环红牌 ${summary.alerts}`}
+              color={colors.statusDanger}
+              backgroundColor={colors.surface0}
+              borderColor={colors.statusDanger}
+            />
+          )}
           <Pill
             icon="Clock"
             label={
@@ -1337,6 +1331,7 @@ export function TowerBoard({
         {chief && (
           <GovernanceSection s={s} colors={c} busy={busy} run={run} />
         )}
+        {chief && <SignalsSection s={s} colors={c} />}
 
         {/* 2. Active Workers & Leases */}
         <SectionCard
@@ -1438,22 +1433,16 @@ export function TowerBoard({
           )}
         </SectionCard>
 
-        {/* 3. Primary Hypotheses */}
+        {/* 3. Hypotheses (retired: shown only while old entries remain) */}
+        {s.hypotheses.length > 0 && (
+          <>
         <SectionCard
           icon="Compass"
-          title="当前主假设"
+          title="旧版主假设（已停用，可清理）"
           count={s.hypotheses.length}
           colors={c}
           action={
-            <ActionButton
-              icon="Plus"
-              label="新增 / 更新"
-              compact
-              variant="secondary"
-              disabled={busy}
-              onPress={() => openModal("hypothesis")}
-              colors={c}
-            />
+<View />
           }
         >
           {!s.hypotheses.length ? (
@@ -1576,8 +1565,12 @@ export function TowerBoard({
             </View>
           )}
         </SectionCard>
+          </>
+        )}
 
-        {/* 4. Unresolved Red Alerts */}
+        {/* 4. Red alerts (retired as an agent tool: shown only while any is open) */}
+        {openAlerts.length > 0 && (
+          <>
         <SectionCard
           icon="ShieldAlert"
           title="未闭环红牌"
@@ -1599,15 +1592,7 @@ export function TowerBoard({
                   colors={c}
                 />
               )}
-              <ActionButton
-                icon="Plus"
-                label="新增红牌"
-                compact
-                variant="secondary"
-                disabled={busy}
-                onPress={() => openModal("alert")}
-                colors={c}
-              />
+
             </View>
           }
         >
@@ -1726,6 +1711,8 @@ export function TowerBoard({
             </View>
           )}
         </SectionCard>
+          </>
+        )}
 
         {/* 5. Project Schedules & Patrol Findings */}
         <SectionCard

@@ -19,6 +19,7 @@ import {
   formatScheduleAlert,
 } from "./schedules";
 import { Store } from "./store";
+import { computeSignals } from "../shared/signals";
 import { execFileSync } from "node:child_process";
 import {
   classifyReport,
@@ -98,7 +99,8 @@ test("hook instructions observe actual role, turn and age limits", () => {
   assert.match(instructions(s, "a"), /必须换班/);
   assert.throws(() => act(s, register), /水位/);
   s.chief!.compactCount = 0;
-  assert.ok(overdue(s.chief!, Date.now() + 25 * 3600000));
+  // Time in office alone no longer forces a handoff.
+  assert.equal(overdue(s.chief!, Date.now() + 25 * 3600000), false);
 });
 test("audit parser, scoped paths and hash-bound acknowledgment", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "ct-audit-"));
@@ -237,7 +239,7 @@ test("registered hooks, native tools, dispatcher and handoff share workspace aut
     },
     ctx,
   );
-  assert.equal(open.tools.length, 12);
+  assert.equal(open.tools.length, 11);
   assert.match(open.appendSystemPrompt.join(" "), /只做决策/);
   const invoke = (name: string, agentId: string, data: unknown) =>
     open.tools
@@ -463,30 +465,32 @@ test("project-scoped sharing allows cross-worktree workers, custom alertId, self
   assert.equal(workerStatus.structuredContent.self.role, "worker");
   assert.equal(workerStatus.structuredContent.self.agentId, "worker1");
   assert.ok(workerStatus.structuredContent.self.worker.workerId);
-  assert.match(workerStatus.text, /无需重复调用 ct_register_worker/);
+  // Status is data only; the role text lives in the system prompt.
+  assert.doesNotMatch(workerStatus.text, /无需重复调用/);
+  assert.doesNotThrow(() => JSON.parse(workerStatus.text));
 
   // 6. Custom alertId preserved and resolvable by that ID
-  await invoke("ct_manage_alert", "chief1", "wks_main", {
+  await rpc("wks_main", { op: "manage_alert", data: {
     action: "open",
     alertId: "ALERT-API-DRIFT",
     severity: "critical",
     source: "audit-1800",
     summary: "parity drift",
-  });
+  } });
   await assert.rejects(
-    invoke("ct_manage_alert", "chief1", "wks_main", {
+    rpc("wks_main", { op: "manage_alert", data: {
       action: "open",
       alertId: "ALERT-API-DRIFT",
       severity: "warning",
       source: "dup",
       summary: "dup",
-    }),
+    } }),
     /同名红牌/,
   );
-  await invoke("ct_manage_alert", "chief1", "wks_main", {
+  await rpc("wks_main", { op: "manage_alert", data: {
     action: "resolve",
     alertId: "ALERT-API-DRIFT",
-  });
+  } });
   const chiefCompact = await invoke("ct_get_status", "chief1", "wks_main", {});
   assert.equal(chiefCompact.structuredContent.self.role, "chief");
   assert.match(chiefCompact.text, /"resolvedAlertsCount":1/);
@@ -1353,7 +1357,16 @@ const passing = {
     { evidenceId: "E2", result: "pass", measured: "0.31%" },
   ],
 };
+function seat(s: State, agentId: string, track = "t") {
+  act(s, {
+    op: "register_reviewer",
+    reviewer: { agentId, track, kind: "acceptance", provider: "codex", commit: "abc", noteLength: 0 },
+  });
+}
 function verdict(s: State, data: unknown, meta: Record<string, unknown> = {}) {
+  // Each verdict comes from a freshly dispatched reviewer, as in real use.
+  const who = (meta.callerAgentId as string | undefined) ?? "judge";
+  if (who === "judge" && s.contracts.some((c) => c.track === "t" && c.locked)) seat(s, who);
   apply(s, actionSchema.parse({ op: "submit_verdict", data }), cfg, {
     callerAgentId: "judge",
     callerProvider: "codex",
@@ -1442,7 +1455,15 @@ test("only an independent reviewer can submit a verdict", () => {
   assert.throws(() => verdict(s, passing, { callerAgentId: "worker" }), /自己的产出/);
   assert.throws(() => verdict(s, passing, { callerProvider: "gemini" }), /同一模型来源/);
   assert.throws(() => verdict(s, { ...passing, track: "none" }), /没有已锁定/);
-  assert.equal(s.verdicts.length, 0);
+  // A session nobody dispatched cannot judge, and a dispatched one judges once.
+  assert.throws(() => verdict(s, passing, { callerAgentId: "passerby" }), /只有总控台派出/);
+  seat(s, "once");
+  verdict(s, passing, { callerAgentId: "once" });
+  assert.throws(() => verdict(s, passing, { callerAgentId: "once" }), /已提交过/);
+  assert.equal(s.verdicts.length, 1);
+  assert.match(instructions(s, "passerby"), /总控台/);
+  seat(s, "fresh");
+  assert.match(instructions(s, "fresh"), /独立审查者[\s\S]*让排序更贴近真实热度/);
 });
 
 test("two failed verdicts halt dispatch until the user reviews; relock is flagged post-fail", () => {
@@ -1613,6 +1634,7 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   t.after(stop);
   const sent: { to: string; text: string }[] = [],
     cards: { to: string; item: { kind: string; data: { overall: string } } }[] = [];
+  const created: { agentId: string; provider: string }[] = [];
   const providers: Record<string, string> = { chief: "gemini", worker: "gemini", judge: "codex", twin: "gemini" };
   const ctx = {
     paseo: {
@@ -1632,7 +1654,20 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
         }),
       },
       workspaces: {
-        ref: () => ({ refresh: async () => ({ workspaceDirectory: home }), agents: {} }),
+        ref: () => ({
+          refresh: async () => ({ workspaceDirectory: home }),
+          agents: {
+            create: async ({ agentId, config }: { agentId: string; config: { provider: string } }) => {
+              created.push({ agentId, provider: config.provider });
+              return {
+                id: agentId,
+                send: async (text: string) => {
+                  sent.push({ to: agentId, text });
+                },
+              };
+            },
+          },
+        }),
       },
     },
   };
@@ -1646,6 +1681,8 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   const names = open.tools.map((x: { name: string }) => x.name);
   for (const op of ["lock_contract", "edit_contract", "resume_contract", "delete_contract"])
     assert.equal(names.includes("ct_" + op), false);
+  for (const op of ["manage_hypothesis", "manage_alert", "register_reviewer"])
+    assert.equal(names.includes("ct_" + op), false);
   const invoke = (name: string, agentId: string, data: unknown) =>
     open.tools
       .find((tool: { name: string }) => tool.name === name)
@@ -1657,8 +1694,23 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   assert.match(sent.at(-1)!.text, /用户已锁定/);
   await invoke("ct_register_worker", "chief", register.data);
   await assert.rejects(invoke("ct_submit_verdict", "chief", passing), /大管家不能/);
-  await assert.rejects(invoke("ct_submit_verdict", "twin", passing), /同一模型来源/);
-  await invoke("ct_submit_verdict", "judge", {
+  await assert.rejects(invoke("ct_submit_verdict", "judge", passing), /只有总控台派出/);
+  const review = { track: "t", commit: "abc123", note: "看 experiments/ 目录" };
+  await assert.rejects(invoke("ct_request_review", "worker", { ...review, provider: "codex" }), /大管家/);
+  await assert.rejects(invoke("ct_request_review", "chief", review), /未指定审查者模型/);
+  await assert.rejects(
+    invoke("ct_request_review", "chief", { ...review, provider: "gemini/pro" }),
+    /同一模型来源/,
+  );
+  await assert.rejects(
+    invoke("ct_request_review", "chief", { ...review, provider: "codex", note: "x".repeat(301) }),
+  );
+  await invoke("ct_request_review", "chief", { ...review, provider: "codex/gpt" });
+  const judge = created[0].agentId;
+  // The brief is the contract plus the commit; the Chief's words are fenced off as a pointer.
+  const briefText = sent.find((m) => m.to === judge)!.text;
+  assert.match(briefText, /abc123[\s\S]*让排序更贴近真实热度[\s\S]*目标本身达成了吗[\s\S]*仅作为去哪里看的线索/);
+  await invoke("ct_submit_verdict", judge, {
     ...passing,
     summary: "整体很成功",
     criteria: [{ evidenceId: "E1", result: "fail", measured: "462", baseline: "461" }],
@@ -1782,4 +1834,38 @@ test("repeated patrol findings are recognised by the plugin, whatever the report
     }),
     /已连续第 2 轮/,
   );
+});
+
+test("health signals come from the plugin's own records", () => {
+  assert.deepEqual(computeSignals(empty("x")), []);
+  const s = contracted();
+  act(s, { op: "lock_contract", track: "t" });
+  act(s, register);
+  const fail = {
+    ...passing,
+    criteria: [{ evidenceId: "E1", result: "fail", measured: "1", baseline: "2" }],
+  };
+  verdict(s, fail);
+  verdict(s, fail);
+  act(s, { op: "edit_contract", track: "t", fields: { ...fields, goal: "放宽" } });
+  act(s, { op: "lock_contract", track: "t" });
+  apply(
+    s,
+    actionSchema.parse({ op: "add_decision", data: { verdict: "v", evidence: "e", ban: "b" } }),
+    cfg,
+    { callerAgentId: "a" },
+  );
+  const by = Object.fromEntries(computeSignals(s).map((x) => [x.key, x]));
+  assert.equal(by.uncontracted.level, "ok");
+  assert.match(by.revisions.value, /未通过后修订 1 次/);
+  assert.equal(by.revisions.level, "warn");
+  assert.equal(by.verdicts.level, "bad");
+  assert.match(by.tombstones.value, /待你确认 1/);
+  assert.match(by["review-notes"].value, /平均 0 字/);
+  // Work on a track nobody wrote a contract for is the first thing to show.
+  act(s, {
+    op: "register_worker",
+    data: { ...register.data, agentId: "w2", worktree: "tree/B", leases: ["x"], track: "side" },
+  });
+  assert.match(computeSignals(s).find((x) => x.key === "uncontracted")!.value, /2 单中 1 单/);
 });
