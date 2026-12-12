@@ -18,11 +18,11 @@ import {
   userOnlyOps,
   type Action,
   type State,
-  draftStamp,
 } from "./shared/contracts";
 import {
   HANDOFF_ONLY_OPS,
   contractOf,
+  draftText,
   dedupeFindings,
   providerFamily,
   unattendedMode,
@@ -686,34 +686,6 @@ export default function contribute(server: PluginServerContext) {
       cfg.deniedCommandPatterns,
     );
 
-    if (actionToApply.op === "draft_contract" && caller) {
-      // The user reads the full draft where the conversation is, and makes it effective there.
-      const track = String((actionToApply.data as { track?: string }).track ?? "");
-      const c = contractOf(state, track);
-      if (c?.draft) {
-        const stamp = draftStamp(c.draft);
-        try {
-          await paseo.agents.ref(caller).timeline.append({
-            type: "plugin",
-            id: `draft-${track}-${stamp}`,
-            kind: "contract-draft",
-            version: 1,
-            data: {
-              workspaceId: callerWorkspaceId,
-              track,
-              fields: c.draft,
-              previous: c.locked,
-              revision: c.revision,
-              note: c.draftNote,
-              stamp,
-            },
-          });
-        } catch (e) {
-          console.warn("Control Tower draft card", e);
-        }
-      }
-    }
-
     if (actionToApply.op === "submit_verdict") {
       // The verdict reaches the user as the plugin rendered it, not as anyone retells it.
       const v = state.verdicts.at(-1);
@@ -891,8 +863,22 @@ export default function contribute(server: PluginServerContext) {
               previousChiefAgentId: state.chief?.agentId,
               projectDocs: detectProjectDocs(state.root || resolvedRoot),
             })
-          : undefined,
+          : actionToApply.op === "draft_contract" && caller
+            ? draftReply(state, actionToApply.data)
+            : undefined,
     };
+  }
+
+  /** What the Chief gets back from drafting: the text to show the user, as the plugin laid it out. */
+  function draftReply(state: State, data: unknown) {
+    const c = contractOf(state, String((data as { track?: string }).track ?? ""));
+    if (!c?.draft) return undefined;
+    return [
+      "草稿已保存，尚未生效。请把下面两条分隔线之间的内容原样贴给用户，不要改写、省略或加评价；贴完就停下等用户确认。",
+      "-----",
+      draftText(c),
+      "-----",
+    ].join("\n");
   }
 
   server.handle(control, ({ workspaceId, action }, ctx) =>
@@ -984,7 +970,7 @@ export default function contribute(server: PluginServerContext) {
           close_worker:
             "Record outcome summary and release the worker's exclusive resource leases. Rejected while the worker's own worktree has uncommitted changes: the deliverable is a commit.",
           draft_contract:
-            "Chief only. Draft or propose a revision of a track's intent contract (goal, usage boundary, success evidence, red lines, tier). Drafts are not binding and you cannot make one effective. Control Tower shows the full draft to the user as a card in this conversation, where they make it effective with a button or by typing /lock; do not retype the contract and do not ask them to open the panel.",
+            "Chief only. Draft or propose a revision of a track's intent contract (goal, usage boundary, success evidence, red lines, tier). Drafts are not binding and you cannot make one effective. The tool returns the full draft laid out for reading: paste it to the user verbatim in your reply. The user makes it effective by typing /lock; do not ask them to open the panel.",
           request_review:
             "Chief only. Ask Control Tower to dispatch an independent reviewer for a track with a locked contract. Give the commit under review; the plugin picks a different model family from the track's workers and writes the reviewer's brief from the contract. note (max 300 chars) may only point at where to look.",
           submit_verdict:

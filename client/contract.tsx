@@ -1,9 +1,7 @@
 import { useState } from "react";
 import { Text, View, Pressable } from "react-native";
-import { useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import {
-  control,
-  type DraftCard,
   type Action,
   type Contract,
   type ContractFields,
@@ -228,113 +226,6 @@ export function VerdictTimelineItem({ item, theme }: PluginTimelineItemProps<Ver
     <View style={{ paddingVertical: 6 }}>
       <VerdictView v={item.data} colors={theme.colors} />
     </View>
-  );
-}
-
-/** The full draft, in the conversation where the user is, with the one control that makes it binding. */
-export function DraftTimelineItem({ item, theme }: PluginTimelineItemProps<DraftCard>) {
-  const c = theme.colors;
-  const d = item.data;
-  const call = useRpc(control);
-  const [status, setStatus] = useState<"idle" | "busy" | "done" | "gone">("idle");
-  const [error, setError] = useState("");
-  const prev = d.previous;
-  const prevEvidence = new Set((prev?.evidence ?? []).map((e) => e.text));
-  const prevLines = new Set(prev?.redLines ?? []);
-  const mark = (changed: boolean) => (prev && changed ? "〔改〕" : "");
-  const act = async (action: Action, next: "done" | "gone") => {
-    setStatus("busy");
-    setError("");
-    try {
-      await call({ workspaceId: d.workspaceId, action });
-      setStatus(next);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-      setStatus("idle");
-    }
-  };
-  const tier = TIERS.find((x) => x.value === d.fields.tier)?.label ?? d.fields.tier;
-  return (
-    <View style={{ paddingVertical: 6 }}>
-      <ItemCard colors={c} accentColor={status === "done" ? c.statusSuccess : c.statusWarning}>
-        <Text style={{ color: c.foreground, fontSize: 15, fontWeight: "700" }}>
-          {`契约草稿 · ${d.track}${prev ? ` · 拟替换第 ${d.revision} 版` : ""}`}
-        </Text>
-        {d.note !== "" && <Label colors={c} text={`大管家的理由：${d.note}`} />}
-        <Label colors={c} text={`目标 ${mark(prev?.goal !== d.fields.goal)}`} />
-        <DraftText colors={c} text={d.fields.goal} />
-        <Label colors={c} text={`使用边界 ${mark(prev?.boundary !== d.fields.boundary)}`} />
-        <DraftText colors={c} text={d.fields.boundary} />
-        <Label colors={c} text="成功证据" />
-        {d.fields.evidence.map((e) => (
-          <DraftText
-            key={e.id}
-            colors={c}
-            text={`${mark(!prevEvidence.has(e.text))}${e.id}  ${e.text}${e.noopFails ? "（什么都不改时不成立）" : ""}`}
-          />
-        ))}
-        {prev &&
-          prev.evidence
-            .filter((e) => !d.fields.evidence.some((x) => x.text === e.text))
-            .map((e) => (
-              <Text
-                key={"del-" + e.id}
-                style={{ color: c.foregroundMuted, fontSize: 14, lineHeight: 21, textDecorationLine: "line-through" }}
-              >
-                {`〔删〕${e.text}`}
-              </Text>
-            ))}
-        <Label colors={c} text="红线" />
-        {d.fields.redLines.length ? (
-          d.fields.redLines.map((r) => (
-            <DraftText key={r} colors={c} text={`${mark(!prevLines.has(r))}${r}`} />
-          ))
-        ) : (
-          <DraftText colors={c} text="未列" />
-        )}
-        <Label colors={c} text={`档位 ${mark(prev?.tier !== d.fields.tier)}${tier}`} />
-        {status === "done" ? (
-          <Text style={{ color: c.statusSuccess, fontSize: 14, fontWeight: "600" }}>
-            已生效，大管家已收到通知
-          </Text>
-        ) : status === "gone" ? (
-          <Text style={{ color: c.foregroundMuted, fontSize: 14 }}>草稿已丢弃</Text>
-        ) : (
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            <ActionButton
-              label="契约生效"
-              icon="Check"
-              variant="primary"
-              colors={c}
-              disabled={status === "busy"}
-              onPress={() =>
-                void act({ op: "lock_contract", track: d.track, expect: d.stamp }, "done")
-              }
-            />
-            <ActionButton
-              label="不采纳"
-              variant="ghost"
-              colors={c}
-              disabled={status === "busy"}
-              onPress={() => void act({ op: "discard_draft", track: d.track }, "gone")}
-            />
-          </View>
-        )}
-        {error !== "" && (
-          <Text style={{ color: c.statusDanger, fontSize: 13 }}>{error}</Text>
-        )}
-        <Label
-          colors={c}
-          text="也可以在输入框输入 /lock 让它生效。想改内容就直接告诉大管家，它会重新出一张卡片。"
-        />
-      </ItemCard>
-    </View>
-  );
-}
-
-function DraftText({ text, colors }: { text: string; colors: Colors }) {
-  return (
-    <Text style={{ color: colors.foreground, fontSize: 14, lineHeight: 21 }}>{text}</Text>
   );
 }
 

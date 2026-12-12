@@ -4,8 +4,8 @@ import { Panel, Badge } from "./client/panel";
 import { ChiefHubScreen, ChiefSidebarItem } from "./client/hub";
 import { SettingsPage } from "./client/settings";
 import { installPills } from "./client/pills";
-import { control, draftCardSchema, verdictSchema } from "./shared/contracts";
-import { DraftTimelineItem, VerdictTimelineItem } from "./client/contract";
+import { control, verdictSchema } from "./shared/contracts";
+import { VerdictTimelineItem } from "./client/contract";
 
 export default function contribute(client: PluginClientContext) {
   client.addScreen({
@@ -111,17 +111,7 @@ export default function contribute(client: PluginClientContext) {
         })
       : () => {};
   const stopPills = installPills(client);
-  const stopDraft =
-    typeof client.addTimelineRenderer === "function"
-      ? client.addTimelineRenderer({
-          kind: "contract-draft",
-          version: 1,
-          schema: draftCardSchema,
-          Component: DraftTimelineItem,
-        })
-      : () => {};
   return () => {
-    stopDraft();
     stopVerdict();
     stopPills();
   };

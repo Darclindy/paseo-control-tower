@@ -209,7 +209,7 @@ export function apply(
       setDraft(s, a.track, a.fields, "user");
       return;
     case "lock_contract":
-      lockContract(s, a.track, now, a.reason ?? "", a.expect);
+      lockContract(s, a.track, now, a.reason ?? "");
       return;
     case "discard_draft": {
       const c = contractOf(s, a.track);
@@ -664,7 +664,7 @@ export function instructions(
       "  3. 数字必带人话参照系：不干巴巴只报技术指标（如 p50=2.68s、错误率 3.2%），顺手翻译成直观业务含义（如“比 2.5 秒目标线慢了 0.18 秒”、“每 100 次请求有 3 次失败，已影响正常使用”）。",
       "  4. 首屏先给 1–3 句核心结论，再分层展开细节，不刷满屏工程日志。",
       "  5. 交代复杂度与测试盲区：汇报方案、实验通过或准备上线时，顺带说清这次比原来新增了什么复杂度，以及当前验证没覆盖哪些盲区。",
-      "- 流程由总控台强制，不必背规则：工具不允许时会直接拒绝并说明原因，照报错处理即可。要点只有三条——成功标准写在意图契约里，你用 ct_draft_contract 起草，总控台会把全文作为卡片贴在本对话里，由用户点「契约生效」或输入 /lock 确认（你不能代为生效，也不必复述全文）；验收用 ct_request_review 派出独立审查者，判决原文由总控台直接给用户，你不转述成别的结论；交付物是提交。",
+      "- 流程由总控台强制，不必背规则：工具不允许时会直接拒绝并说明原因，照报错处理即可。要点只有三条——成功标准写在意图契约里，你用 ct_draft_contract 起草，工具会返回排好版的契约全文，你必须把它原样贴给用户（不改写、不省略、不加评价），由用户输入 /lock 确认生效（你不能代为生效）；验收用 ct_request_review 派出独立审查者，判决原文由总控台直接给用户，你不转述成别的结论；交付物是提交。",
       ...s.contracts.map(contractText),
       repoLine(s),
       overdue(c)

@@ -1618,7 +1618,7 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   } as unknown as PluginServerContext);
   t.after(stop);
   const sent: { to: string; text: string }[] = [],
-    cards: { to: string; item: { kind: string; data: { overall: string; stamp?: string } } }[] = [];
+    cards: { to: string; item: { kind: string; data: { overall: string } } }[] = [];
   const created: { agentId: string; provider: string; modeId?: string }[] = [];
   const providers: Record<string, string> = { chief: "gemini", worker: "gemini", judge: "codex", twin: "gemini" };
   const ctx = {
@@ -1673,13 +1673,11 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
       .find((tool: { name: string }) => tool.name === name)
       .execute(data, { ...ctx, agent: { id: agentId, workspaceId: "w" } });
   await assert.rejects(invoke("ct_draft_contract", "worker", { track: "t", ...fields }), /大管家/);
-  await invoke("ct_draft_contract", "chief", { track: "t", ...fields });
+  // Drafting hands the Chief the full text to paste; only the user's /lock makes it binding.
+  const drafted = await invoke("ct_draft_contract", "chief", { track: "t", ...fields });
+  assert.match(drafted.text, /原样贴给用户[\s\S]*契约草稿 · t[\s\S]*让排序更贴近真实热度[\s\S]*E1：[\s\S]*\/lock/);
   await assert.rejects(invoke("ct_register_worker", "chief", register.data), /草稿/);
-  // The full draft lands in the Chief's conversation; its button locks only the text it showed.
-  const draftCard = cards.shift()!;
-  assert.deepEqual([draftCard.to, draftCard.item.kind], ["chief", "contract-draft"]);
-  await assert.rejects(rpc({ op: "lock_contract", track: "t", expect: "stale" }), /又改过了/);
-  await rpc({ op: "lock_contract", track: "t", expect: draftCard.item.data.stamp });
+  await rpc({ op: "lock_contract", track: "t" });
   await assert.rejects(rpc({ op: "lock_contract", track: "t" }), /没有待生效的草稿/);
   assert.match(sent.at(-1)!.text, /用户已锁定/);
   await invoke("ct_register_worker", "chief", register.data);
