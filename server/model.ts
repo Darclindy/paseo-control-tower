@@ -389,6 +389,13 @@ export function apply(
       target.supersededReason = d.reason ?? target.supersededReason ?? null;
       return;
     }
+    case "resolve_all_alerts":
+      for (const x of s.redAlerts)
+        if (x.status === "open") {
+          x.status = "resolved";
+          x.resolvedAtUtc = now;
+        }
+      return;
     case "confirm_decision": {
       const target = s.decisions.find((x) => x.decisionId === a.decisionId);
       if (!target) throw Error("未知决策：" + a.decisionId);

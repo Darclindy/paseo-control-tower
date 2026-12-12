@@ -477,6 +477,7 @@ export const toolInputs = {
 };
 // User-only contract operations: reachable from the panel RPC, never exposed as agent tools.
 export const userOnlyOps = [
+  "resolve_all_alerts",
   "register_reviewer",
   "confirm_decision",
   "reject_decision",
@@ -509,6 +510,7 @@ export const actionSchema = z.discriminatedUnion("op", [
   }),
   z.object({ op: z.literal("restore_decision"), decisionId: str }),
   z.object({ op: z.literal("confirm_decision"), decisionId: str }),
+  z.object({ op: z.literal("resolve_all_alerts") }),
   z.object({
     op: z.literal("register_reviewer"),
     reviewer: z.object({

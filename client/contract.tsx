@@ -269,7 +269,13 @@ function ContractCard({
   busy,
   run,
   onEdit,
+  reviewers,
+  suggestedCommit,
+  onOpenAgent,
 }: {
+  reviewers: State["reviewers"];
+  suggestedCommit: string;
+  onOpenAgent?: (agentId: string) => void;
   contract: Contract;
   verdicts: Verdict[];
   colors: Colors;
@@ -278,6 +284,8 @@ function ContractCard({
   onEdit: (form: Form) => void;
 }) {
   const [showAll, setShowAll] = useState(false);
+  const [review, setReview] = useState<{ commit: string; provider: string } | null>(null);
+  const pending = reviewers.filter((r) => !r.verdictId);
   const f = contract.locked;
   const draft = contract.draft;
   const accent = contract.halted
@@ -411,6 +419,16 @@ function ContractCard({
             onPress={() => void run({ op: "resume_contract", track: contract.track }, "已恢复派单")}
           />
         )}
+        {f && !contract.halted && !review && (
+          <ActionButton
+            compact
+            icon="ScanSearch"
+            label="发起审查"
+            colors={colors}
+            disabled={busy}
+            onPress={() => setReview({ commit: suggestedCommit, provider: "" })}
+          />
+        )}
         {verdicts.length > 1 && (
           <ActionButton
             compact
@@ -421,6 +439,102 @@ function ContractCard({
           />
         )}
       </View>
+      {review && (
+        <View
+          style={{
+            borderColor: colors.border,
+            borderWidth: 1,
+            borderRadius: 8,
+            padding: 10,
+            gap: 8,
+          }}
+        >
+          <FormField
+            label="待审的提交或分支"
+            placeholder="提交号或分支名"
+            value={review.commit}
+            onChangeText={(commit) => setReview({ ...review, commit })}
+            colors={colors}
+          />
+          <FormField
+            label="审查模型（留空用设置里的默认审查模型）"
+            placeholder="例如 codex/gpt-5.4，须与执行者不同来源"
+            value={review.provider}
+            onChangeText={(provider) => setReview({ ...review, provider })}
+            colors={colors}
+          />
+          <Label
+            colors={colors}
+            text="任务书由总控台按这份契约生成，你和大管家都不用写。"
+          />
+          <View style={{ flexDirection: "row", gap: 8 }}>
+            <ActionButton
+              compact
+              label="派出审查者"
+              variant="primary"
+              colors={colors}
+              disabled={busy || !review.commit.trim()}
+              onPress={async () => {
+                const ok = await run(
+                  {
+                    op: "request_review",
+                    data: {
+                      track: contract.track,
+                      kind: "acceptance",
+                      commit: review.commit.trim(),
+                      ...(review.provider.trim()
+                        ? { provider: review.provider.trim() }
+                        : {}),
+                    },
+                  },
+                  "审查者已派出",
+                );
+                if (ok) setReview(null);
+              }}
+            />
+            <ActionButton
+              compact
+              label="取消"
+              variant="ghost"
+              colors={colors}
+              onPress={() => setReview(null)}
+            />
+          </View>
+        </View>
+      )}
+      {pending.map((r) => {
+        const minutes = Math.max(
+          0,
+          Math.round((Date.now() - Date.parse(r.createdAtUtc)) / 60000),
+        );
+        const late = minutes > 60;
+        return (
+          <View
+            key={r.agentId}
+            style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}
+          >
+            <Pill
+              label={late ? "审查超时未出结论" : "审查进行中"}
+              color={late ? colors.statusWarning : colors.accent}
+              backgroundColor={colors.surface0}
+              borderColor={late ? colors.statusWarning : colors.accent}
+            />
+            <Label
+              colors={colors}
+              text={`${r.provider || "未知模型"} · 对象 ${r.commit.slice(0, 12)} · 已 ${minutes} 分钟`}
+            />
+            {onOpenAgent && (
+              <ActionButton
+                compact
+                label="打开审查会话"
+                variant="ghost"
+                colors={colors}
+                onPress={() => onOpenAgent(r.agentId)}
+              />
+            )}
+          </View>
+        );
+      })}
       {shown.map((v) => (
         <VerdictView key={v.verdictId} v={v} colors={colors} />
       ))}
@@ -585,11 +699,13 @@ export function GovernanceSection({
   colors,
   busy,
   run,
+  onOpenAgent,
 }: {
   s: State;
   colors: Colors;
   busy: boolean;
   run: Run;
+  onOpenAgent?: (agentId: string) => void;
 }) {
   const [form, setForm] = useState<Form | null>(null);
   const [isNew, setIsNew] = useState(false);
@@ -669,6 +785,13 @@ export function GovernanceSection({
             key={c.track}
             contract={c}
             verdicts={s.verdicts.filter((v) => v.track === c.track)}
+            reviewers={s.reviewers.filter((r) => r.track === c.track)}
+            suggestedCommit={
+              s.workers
+                .filter((w) => w.track === c.track && w.deliveredCommit)
+                .at(-1)?.deliveredCommit ?? ""
+            }
+            onOpenAgent={onOpenAgent}
             colors={colors}
             busy={busy}
             run={run}

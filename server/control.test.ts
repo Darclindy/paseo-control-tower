@@ -1706,6 +1706,11 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
     invoke("ct_request_review", "chief", { ...review, provider: "codex", note: "x".repeat(301) }),
   );
   await invoke("ct_request_review", "chief", { ...review, provider: "codex/gpt" });
+  // The user can start a review from the panel without going through the Chief.
+  await rpc({ op: "request_review", data: { track: "t", commit: "def456", provider: "claude" } });
+  assert.equal(created.length, 2);
+  const pendingSeats = (await rpc({ op: "get_status", data: {} })).state.reviewers;
+  assert.deepEqual(pendingSeats.map((r: { verdictId: string | null }) => r.verdictId), [null, null]);
   const judge = created[0].agentId;
   // The brief is the contract plus the commit; the Chief's words are fenced off as a pointer.
   const briefText = sent.find((m) => m.to === judge)!.text;
@@ -1868,4 +1873,23 @@ test("health signals come from the plugin's own records", () => {
     data: { ...register.data, agentId: "w2", worktree: "tree/B", leases: ["x"], track: "side" },
   });
   assert.match(computeSignals(s).find((x) => x.key === "uncontracted")!.value, /2 单中 1 单/);
+});
+
+test("signals flag delivered-but-unjudged work and reviews that never report; old alerts clear in one go", () => {
+  const s = contracted();
+  act(s, { op: "lock_contract", track: "t" });
+  act(s, register);
+  act(s, { op: "close_worker", data: { workerId: s.workers[0].workerId, summary: "done" } });
+  let keys = computeSignals(s).map((x) => x.key);
+  assert.ok(keys.includes("unjudged:t"));
+  seat(s, "slow");
+  s.reviewers[0].createdAtUtc = new Date(Date.now() + 1000).toISOString();
+  keys = computeSignals(s).map((x) => x.key);
+  assert.equal(keys.includes("unjudged:t"), false);
+  assert.equal(keys.includes("review-stuck"), false);
+  assert.ok(computeSignals(s, Date.now() + 2 * 3600000).some((x) => x.key === "review-stuck"));
+  for (const summary of ["a", "b"])
+    act(s, { op: "manage_alert", data: { action: "open", severity: "warning", source: "x", summary } });
+  act(s, { op: "resolve_all_alerts" });
+  assert.equal(s.redAlerts.filter((x) => x.status === "open").length, 0);
 });
