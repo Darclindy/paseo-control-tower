@@ -61,6 +61,10 @@ function Editor({
     autoRename: initial.autoRename,
     autoPin: initial.autoPin,
     notifyChief: initial.notifyChief,
+    requireContract: initial.requireContract,
+    reviewerProviderMustDiffer: initial.reviewerProviderMustDiffer,
+    autoSyncMain: initial.autoSyncMain,
+    forceRemoteBase: initial.forceRemoteBase,
   });
   const [saving, setSaving] = useState(false);
 
@@ -82,6 +86,11 @@ function Editor({
       autoRename: values.autoRename,
       autoPin: values.autoPin,
       notifyChief: values.notifyChief,
+      requireContract: values.requireContract,
+      reviewerProviderMustDiffer: values.reviewerProviderMustDiffer,
+      failStreakHalt: initial.failStreakHalt,
+      autoSyncMain: values.autoSyncMain,
+      forceRemoteBase: values.forceRemoteBase,
     });
     if (!parsed.success) {
       toast.error(
@@ -220,6 +229,42 @@ function Editor({
                 }}
               />
             </SettingsRow>
+          </SettingsCard>
+        </SettingsSection>
+
+        <SettingsSection title="契约与审查">
+          <SettingsCard>
+            <SettingsSwitch
+              label="没有锁定的契约不能派单"
+              hint="关闭时：只有建了契约的轨道受约束，其余轨道照旧。开启后所有轨道都必须先由你锁定契约"
+              value={values.requireContract}
+              onValueChange={(v) => set({ ...values, requireContract: v })}
+            />
+            <SettingsSwitch
+              label="审查者与执行者必须来自不同模型"
+              hint="同一模型来源的会话给同轨道产出下的判决不被接受"
+              value={values.reviewerProviderMustDiffer}
+              onValueChange={(v) =>
+                set({ ...values, reviewerProviderMustDiffer: v })
+              }
+            />
+          </SettingsCard>
+        </SettingsSection>
+
+        <SettingsSection title="仓库卫生">
+          <SettingsCard>
+            <SettingsSwitch
+              label="主目录自动跟进远端主干"
+              hint="每 5 分钟拉取一次；仅当主目录在主干分支、没有未提交改动、没有未推送提交时才快进，否则只提示"
+              value={values.autoSyncMain}
+              onValueChange={(v) => set({ ...values, autoSyncMain: v })}
+            />
+            <SettingsSwitch
+              label="新工作树从远端主干切出"
+              hint="派单时写 main 会被改为 origin/main，避免从过期的本地主干开工"
+              value={values.forceRemoteBase}
+              onValueChange={(v) => set({ ...values, forceRemoteBase: v })}
+            />
           </SettingsCard>
         </SettingsSection>
 

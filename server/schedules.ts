@@ -94,7 +94,9 @@ export function formatScheduleAlert(opts: {
     opts.summary ? `摘要：${opts.summary}` : "",
     opts.error ? `错误：${opts.error}` : "",
     ...opts.findings.slice(0, maxFindings).map((f, i) => {
-      const parts = [`[${f.severity}/${f.category}] ${f.title}`];
+      // "New" is the plugin's ledger speaking, not the reporter's wording.
+      const age = f.repeat ? `已连续第 ${f.repeat + 1} 轮` : "新";
+      const parts = [`[${f.severity}/${f.category}·${age}] ${f.title}`];
       if (f.detail) parts.push(f.detail);
       if (f.suggestion) parts.push(`建议：${f.suggestion}`);
       return `${i + 1}. ${parts.join(" — ")}`;

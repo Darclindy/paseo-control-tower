@@ -19,6 +19,21 @@ import {
   formatScheduleAlert,
 } from "./schedules";
 import { Store } from "./store";
+import { execFileSync } from "node:child_process";
+import {
+  classifyReport,
+  dedupeFindings,
+  fingerprint,
+  isBlockingFinding,
+  lockBlockers,
+  worthWaking,
+} from "./governance";
+import {
+  canFastForward,
+  inspectRepo,
+  remoteBaseRef,
+  worktreeDelivery,
+} from "./repo";
 const cfg = configSchema.parse({});
 const register = {
   op: "register_worker",
@@ -222,7 +237,7 @@ test("registered hooks, native tools, dispatcher and handoff share workspace aut
     },
     ctx,
   );
-  assert.equal(open.tools.length, 10);
+  assert.equal(open.tools.length, 12);
   assert.match(open.appendSystemPrompt.join(" "), /只做决策/);
   const invoke = (name: string, agentId: string, data: unknown) =>
     open.tools
@@ -1275,8 +1290,8 @@ test("schedule tiers default to liveness, persist across merges, format tier-awa
     error: null,
   });
   assert.match(liveAlert, /活性巡检/);
-  assert.match(liveAlert, /4\. \[warning\/collab\] 发现项 4/);
-  assert.doesNotMatch(liveAlert, /5\. \[warning\/collab\] 发现项 5/);
+  assert.match(liveAlert, /4\. \[warning\/collab·新\] 发现项 4/);
+  assert.doesNotMatch(liveAlert, /5\. \[warning\/collab·新\] 发现项 5/);
 
   const metaAlert = formatScheduleAlert({
     name: "meta-audit-3d",
@@ -1288,7 +1303,7 @@ test("schedule tiers default to liveness, persist across merges, format tier-awa
     error: null,
   });
   assert.match(metaAlert, /协作体检/);
-  assert.match(metaAlert, /6\. \[warning\/collab\] 发现项 6/);
+  assert.match(metaAlert, /6\. \[warning\/collab·新\] 发现项 6/);
   assert.match(metaAlert, /请勿自辩或淡化/);
 
   const qualityAlert = formatScheduleAlert({
@@ -1310,4 +1325,461 @@ test("schedule tiers default to liveness, persist across merges, format tier-awa
   const occurrences = handoffText.split("UNIQUE_INFLIGHT_CONTEXT_NOTE").length - 1;
   assert.equal(occurrences, 1);
   assert.doesNotMatch(handoffText, /"handoffNotes":/);
+});
+
+// ---- Governance: intent contract, verdicts, repo hygiene ----
+const fields = {
+  goal: "让排序更贴近真实热度",
+  boundary: "线上 serving 人群，每 5 分钟一个周期",
+  evidence: [
+    { id: "E1", text: "top-30 的 3h 增长高于现网", noopFails: true },
+    { id: "E2", text: "安全拦截率不回退" },
+  ],
+  redLines: ["不得放宽安全阈值"],
+  tier: "high",
+};
+function contracted() {
+  const s = chief();
+  apply(s, actionSchema.parse({ op: "draft_contract", data: { track: "t", ...fields } }), cfg, {
+    callerAgentId: "a",
+  });
+  return s;
+}
+const passing = {
+  track: "t",
+  summary: "ok",
+  criteria: [
+    { evidenceId: "E1", result: "pass", measured: "481", baseline: "461" },
+    { evidenceId: "E2", result: "pass", measured: "0.31%" },
+  ],
+};
+function verdict(s: State, data: unknown, meta: Record<string, unknown> = {}) {
+  apply(s, actionSchema.parse({ op: "submit_verdict", data }), cfg, {
+    callerAgentId: "judge",
+    callerProvider: "codex",
+    workerProviders: ["gemini"],
+    ...meta,
+  });
+  return s.verdicts.at(-1)!;
+}
+
+test("a contract binds only after the user locks it, and needs evidence a no-op fails", () => {
+  const s = contracted();
+  assert.equal(s.contracts[0].locked, null);
+  assert.throws(() => act(s, register), /草稿/);
+  act(s, {
+    op: "edit_contract",
+    track: "t",
+    fields: { ...fields, evidence: [{ text: "跑通即可" }] },
+  });
+  assert.match(lockBlockers(s.contracts[0].draft).join(), /什么都不改/);
+  assert.throws(() => act(s, { op: "lock_contract", track: "t" }), /无法锁定/);
+  act(s, { op: "edit_contract", track: "t", fields });
+  act(s, { op: "lock_contract", track: "t" });
+  assert.equal(s.contracts[0].revision, 1);
+  assert.equal(s.contracts[0].draft, null);
+  act(s, register);
+  // A Chief draft after locking leaves the binding text untouched.
+  apply(
+    s,
+    actionSchema.parse({ op: "draft_contract", data: { track: "t", ...fields, goal: "能跑就行" } }),
+    cfg,
+  );
+  assert.equal(s.contracts[0].locked!.goal, fields.goal);
+  assert.match(instructions(s, "a"), /让排序更贴近真实热度/);
+  assert.doesNotMatch(instructions(s, "a"), /能跑就行/);
+});
+
+test("requireContract blocks dispatch on tracks with no contract; default stays open", () => {
+  const s = chief();
+  act(s, register);
+  const strict = chief();
+  assert.throws(
+    () =>
+      apply(strict, actionSchema.parse(register), configSchema.parse({ requireContract: true })),
+    /意图契约/,
+  );
+});
+
+test("the overall verdict is computed from evidence, not from the reviewer's wording", () => {
+  const s = contracted();
+  act(s, { op: "lock_contract", track: "t" });
+  assert.equal(verdict(s, passing).overall, "PASS");
+  // Missing do-nothing baseline on evidence that a no-op must fail.
+  const noBaseline = verdict(s, {
+    ...passing,
+    summary: "全绿",
+    criteria: [
+      { evidenceId: "E1", result: "pass", measured: "481" },
+      { evidenceId: "E2", result: "pass", measured: "0.31%" },
+    ],
+  });
+  assert.equal(noBaseline.overall, "INCOMPLETE");
+  assert.match(noBaseline.reasons.join(), /空对照/);
+  // An evidence item the reviewer skipped is never silently passed.
+  assert.equal(
+    verdict(s, { ...passing, criteria: [passing.criteria[0]] }).overall,
+    "INCOMPLETE",
+  );
+  const failed = verdict(s, {
+    ...passing,
+    summary: "23/24 全绿，形式 BLOCK",
+    criteria: [
+      { evidenceId: "E1", result: "fail", measured: "462", baseline: "461" },
+      passing.criteria[1],
+    ],
+  });
+  assert.equal(failed.overall, "FAIL");
+  assert.equal(failed.attempt, 4);
+  assert.equal(verdict(s, { ...passing, redLinesBroken: ["放宽了安全阈值"] }).overall, "FAIL");
+});
+
+test("only an independent reviewer can submit a verdict", () => {
+  const s = contracted();
+  act(s, { op: "lock_contract", track: "t" });
+  act(s, register);
+  assert.throws(() => verdict(s, passing, { callerAgentId: "a" }), /大管家不能/);
+  assert.throws(() => verdict(s, passing, { callerAgentId: "worker" }), /自己的产出/);
+  assert.throws(() => verdict(s, passing, { callerProvider: "gemini" }), /同一模型来源/);
+  assert.throws(() => verdict(s, { ...passing, track: "none" }), /没有已锁定/);
+  assert.equal(s.verdicts.length, 0);
+});
+
+test("two failed verdicts halt dispatch until the user reviews; relock is flagged post-fail", () => {
+  const s = contracted();
+  act(s, { op: "lock_contract", track: "t" });
+  const fail = {
+    ...passing,
+    criteria: [{ evidenceId: "E1", result: "fail", measured: "460", baseline: "461" }],
+  };
+  verdict(s, fail);
+  assert.equal(s.contracts[0].halted, false);
+  verdict(s, fail);
+  assert.equal(s.contracts[0].halted, true);
+  assert.throws(() => act(s, register), /连续 2 次未通过/);
+  assert.match(instructions(s, "a"), /派单暂停/);
+  // Moving the goalposts after failing is allowed only for the user, and stays visible.
+  act(s, { op: "edit_contract", track: "t", fields: { ...fields, goal: "放宽后的目标" } });
+  act(s, { op: "lock_contract", track: "t", reason: "复盘后调整" });
+  const c = s.contracts[0];
+  assert.equal(c.revision, 2);
+  assert.equal(c.postFailRevision, true);
+  assert.equal(c.halted, false);
+  assert.equal(c.history[0].afterFail, true);
+  act(s, register);
+  assert.equal(verdict(s, passing).postFailRevision, true);
+});
+
+test("findings block only when tied to a contract clause with a reachable path", () => {
+  assert.equal(isBlockingFinding("boundary", ""), false);
+  assert.equal(isBlockingFinding("boundary", "普通用户粘贴超长文本"), true);
+  assert.equal(isBlockingFinding("redline", ""), true);
+  assert.equal(isBlockingFinding("none", "任何人"), false);
+  assert.equal(isBlockingFinding(undefined, "x"), false);
+  const f = (threatens?: string, reach = "") => ({
+    id: "f",
+    severity: "warning" as const,
+    category: "general",
+    title: "t",
+    detail: "",
+    suggestion: "",
+    status: "open" as const,
+    threatens: threatens as never,
+    reach,
+  });
+  // No contract: reports behave exactly as before.
+  assert.equal(classifyReport(false, "WARNING", [f()]).verdict, "WARNING");
+  const downgraded = classifyReport(true, "CRITICAL", [f(), f("boundary")]);
+  assert.equal(downgraded.verdict, "WATCH");
+  assert.equal(downgraded.rawVerdict, "CRITICAL");
+  assert.equal(classifyReport(true, "WARNING", [f("goal", "线上全部流量")]).verdict, "WARNING");
+  const s = contracted();
+  act(s, { op: "lock_contract", track: "t" });
+  const v = verdict(s, {
+    ...passing,
+    findings: [
+      { title: "超长输入未截断", threatens: "none" },
+      { title: "线上人群与离线网格不一致", threatens: "claim", reach: "所有线上请求" },
+    ],
+  });
+  assert.equal(v.overall, "FAIL");
+  assert.deepEqual(v.findings.map((x) => x.blocking), [false, true]);
+});
+
+test("closing a worker requires its work to be committed", () => {
+  const s = chief();
+  act(s, register);
+  const close = (extra: object, meta: object) =>
+    apply(
+      s,
+      actionSchema.parse({
+        op: "close_worker",
+        data: { workerId: s.workers[0].workerId, summary: "done", ...extra },
+      }),
+      cfg,
+      meta,
+    );
+  assert.throws(() => close({}, { worktreeDirty: 5, worktreeHead: "abc" }), /未提交/);
+  assert.throws(() => close({ leaveUncommitted: true }, { worktreeDirty: 5 }), /reason/);
+  close({ leaveUncommitted: true, reason: "仅临时日志" }, { worktreeDirty: 5, worktreeHead: "abc" });
+  assert.equal(s.workers[0].status, "closed");
+  assert.equal(s.workers[0].uncommittedAtClose, 5);
+  assert.equal(s.workers[0].deliveredCommit, "abc");
+});
+
+test("repo hygiene: fast-forward only when provably safe, never over local work", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ct-repo-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sh = (cwd: string, ...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+      cwd,
+      stdio: "pipe",
+    })
+      .toString()
+      .trim();
+  const origin = join(dir, "origin.git"),
+    up = join(dir, "up"),
+    local = join(dir, "local");
+  sh(dir, "init", "--bare", "-b", "main", origin);
+  sh(dir, "clone", origin, up);
+  writeFileSync(join(up, "a.txt"), "1");
+  sh(up, "add", ".");
+  sh(up, "commit", "-m", "one");
+  sh(up, "push", "origin", "HEAD:main");
+  sh(dir, "clone", origin, local);
+  const advance = (n: string) => {
+    writeFileSync(join(up, "a.txt"), n);
+    sh(up, "commit", "-am", n);
+    sh(up, "push", "origin", "HEAD:main");
+  };
+  advance("2");
+  // Dirty main checkout: report, do not touch.
+  writeFileSync(join(local, "wip.txt"), "wip");
+  let r = (await inspectRepo(local, { fetch: true, autoSync: true }))!;
+  assert.deepEqual([r.behind, r.dirty, r.branch, r.defaultBranch], [1, 1, "main", "origin/main"]);
+  assert.equal(canFastForward(r), false);
+  rmSync(join(local, "wip.txt"));
+  // Clean and behind: caught up automatically.
+  r = (await inspectRepo(local, { fetch: true, autoSync: true }))!;
+  assert.equal(r.behind, 0);
+  assert.match(r.lastSyncResult, /已快进 1/);
+  assert.equal(sh(local, "rev-parse", "HEAD"), sh(up, "rev-parse", "HEAD"));
+  // Auto sync off, or local commits ahead: left alone.
+  advance("3");
+  r = (await inspectRepo(local, { fetch: true, autoSync: false }))!;
+  assert.equal(r.behind, 1);
+  writeFileSync(join(local, "b.txt"), "b");
+  sh(local, "add", ".");
+  sh(local, "commit", "-m", "local");
+  r = (await inspectRepo(local, { fetch: true, autoSync: true }))!;
+  assert.deepEqual([r.behind, r.ahead], [1, 1]);
+  // Worker worktree: uncommitted work is visible; the main checkout is not judged.
+  const wt = join(dir, "wt");
+  sh(local, "worktree", "add", "-b", "feat", wt, "origin/main");
+  assert.equal(await worktreeDelivery(local, local), null);
+  assert.equal((await worktreeDelivery(local, wt))!.dirty, 0);
+  writeFileSync(join(wt, "new.txt"), "x");
+  assert.equal((await worktreeDelivery(local, wt))!.dirty, 1);
+  assert.equal(await inspectRepo(join(dir, "missing"), { fetch: false, autoSync: true }), null);
+  assert.equal(remoteBaseRef("main", "origin/main"), "origin/main");
+  assert.equal(remoteBaseRef("refs/heads/main", "origin/main"), "refs/heads/main");
+  assert.equal(remoteBaseRef("feat/x", "origin/main"), "feat/x");
+  assert.equal(remoteBaseRef("main", ""), "main");
+});
+
+test("server: contract ops are user-only, verdicts reach the user verbatim, worktrees branch from origin", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "ct-gov-")),
+    previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const hooks = new Map<string, Function>(),
+    handlers = new Map<string, Function>();
+  const notes: { title: string }[] = [];
+  const stop = contribute({
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: cfg }) }),
+    addHook: (name: string, fn: Function) => hooks.set(name, fn),
+    handle: (contract: { name: string }, fn: Function) => handlers.set(contract.name, fn),
+    notifications: {
+      send: async (n: { title: string }) => {
+        notes.push(n);
+        return { status: "sent", notificationId: "n" };
+      },
+    },
+  } as unknown as PluginServerContext);
+  t.after(stop);
+  const sent: { to: string; text: string }[] = [],
+    cards: { to: string; item: { kind: string; data: { overall: string } } }[] = [];
+  const providers: Record<string, string> = { chief: "gemini", worker: "gemini", judge: "codex", twin: "gemini" };
+  const ctx = {
+    paseo: {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { provider: providers[id] ?? "test", model: "m" } }),
+          workspaceId: "w",
+          send: async (text: string) => {
+            sent.push({ to: id, text });
+          },
+          timeline: {
+            append: async (item: never) => {
+              cards.push({ to: id, item });
+              return { seq: 1, epoch: "e" };
+            },
+          },
+        }),
+      },
+      workspaces: {
+        ref: () => ({ refresh: async () => ({ workspaceDirectory: home }), agents: {} }),
+      },
+    },
+  };
+  const rpc = (action: unknown) =>
+    handlers.get("tower.control")!({ workspaceId: "w", action: actionSchema.parse(action) }, ctx);
+  await rpc({ op: "crown", agentId: "chief", label: "Chief" });
+  const open = await hooks.get("agent.open.before")!(
+    { request: { workspaceId: "w", agentId: "chief", purpose: "interactive", tools: [] } },
+    ctx,
+  );
+  const names = open.tools.map((x: { name: string }) => x.name);
+  for (const op of ["lock_contract", "edit_contract", "resume_contract", "delete_contract"])
+    assert.equal(names.includes("ct_" + op), false);
+  const invoke = (name: string, agentId: string, data: unknown) =>
+    open.tools
+      .find((tool: { name: string }) => tool.name === name)
+      .execute(data, { ...ctx, agent: { id: agentId, workspaceId: "w" } });
+  await assert.rejects(invoke("ct_draft_contract", "worker", { track: "t", ...fields }), /大管家/);
+  await invoke("ct_draft_contract", "chief", { track: "t", ...fields });
+  await assert.rejects(invoke("ct_register_worker", "chief", register.data), /草稿/);
+  await rpc({ op: "lock_contract", track: "t" });
+  assert.match(sent.at(-1)!.text, /用户已锁定/);
+  await invoke("ct_register_worker", "chief", register.data);
+  await assert.rejects(invoke("ct_submit_verdict", "chief", passing), /大管家不能/);
+  await assert.rejects(invoke("ct_submit_verdict", "twin", passing), /同一模型来源/);
+  await invoke("ct_submit_verdict", "judge", {
+    ...passing,
+    summary: "整体很成功",
+    criteria: [{ evidenceId: "E1", result: "fail", measured: "462", baseline: "461" }],
+  });
+  assert.deepEqual([cards[0].to, cards[0].item.kind, cards[0].item.data.overall], ["chief", "verdict", "FAIL"]);
+  assert.match(sent.at(-1)!.text, /判决原文[\s\S]*FAIL[\s\S]*E1 未达成/);
+  assert.match(notes[0].title, /FAIL/);
+  const base = hooks.get("worktree.create.before")!;
+  // Not a git repo: the request is left as the caller made it.
+  assert.equal(
+    await base({ request: { kind: "branch-off", repoRoot: home, baseRef: "main" } }),
+    undefined,
+  );
+  assert.equal(await base({ request: { kind: "checkout-branch", repoRoot: home } }), undefined);
+});
+
+test("a Chief tombstone is only a proposal unless a FAIL verdict or the user backs it", () => {
+  const s = contracted();
+  act(s, { op: "lock_contract", track: "t" });
+  const add = (data: object, caller?: string) =>
+    apply(
+      s,
+      actionSchema.parse({
+        op: "add_decision",
+        data: { verdict: "路线不可行", evidence: "e", ban: "禁止再试", ...data },
+      }),
+      cfg,
+      caller ? { callerAgentId: caller } : undefined,
+    );
+  add({ ban: "猜测" }, "a");
+  assert.equal(s.decisions[0].status, "proposed");
+  // A proposal is not shown to agents as a ban.
+  assert.doesNotMatch(JSON.stringify(brief(s)), /猜测/);
+  const pass = verdict(s, passing);
+  assert.throws(() => add({ ban: "x", verdictId: pass.verdictId }, "a"), /FAIL/);
+  const fail = verdict(s, {
+    ...passing,
+    criteria: [{ evidenceId: "E1", result: "fail", measured: "1", baseline: "2" }],
+  });
+  add({ ban: "有判决依据", verdictId: fail.verdictId }, "a");
+  assert.equal(s.decisions[1].status, "active");
+  assert.equal(s.decisions[1].basis, "verdict:" + fail.verdictId);
+  // The Chief cannot lift a ban that a verdict or the user established.
+  assert.throws(
+    () =>
+      apply(
+        s,
+        actionSchema.parse({
+          op: "supersede_decision",
+          data: { decisionId: s.decisions[1].decisionId },
+        }),
+        cfg,
+        { callerAgentId: "a" },
+      ),
+    /只能由用户/,
+  );
+  add({ ban: "用户写的" });
+  assert.equal(s.decisions[2].basis, "user");
+  act(s, { op: "confirm_decision", decisionId: s.decisions[0].decisionId });
+  assert.deepEqual([s.decisions[0].status, s.decisions[0].basis], ["active", "user"]);
+  add({ ban: "又一个猜测" }, "a");
+  act(s, { op: "reject_decision", decisionId: s.decisions[3].decisionId });
+  assert.equal(s.decisions.length, 3);
+});
+
+test("agents can no longer write free-text hypotheses; the user still can", () => {
+  const s = chief();
+  const h = { op: "manage_hypothesis", data: { action: "set", track: "t", key: "k", claim: "c", killCriteria: "x" } };
+  assert.throws(() => apply(s, actionSchema.parse(h), cfg, { callerAgentId: "a" }), /意图契约/);
+  act(s, h);
+  assert.equal(s.hypotheses.length, 1);
+});
+
+test("repeated patrol findings are recognised by the plugin, whatever the reporter calls them", () => {
+  assert.equal(
+    fingerprint({ category: "ops", title: "safety-shadow 穿透 12 条（本轮新增）" }),
+    fingerprint({ category: "ops", title: "Safety-Shadow 穿透 37 条(本轮新增)" }),
+  );
+  const f = [{ category: "ops", title: "safety-shadow 穿透 12 条" }];
+  let r = dedupeFindings(undefined, f, "run1", "t1");
+  assert.equal(r.findings[0].repeat, 0);
+  assert.equal(worthWaking(r.findings), true);
+  // Same run seen twice (tool report, then parsed output) is not a repeat.
+  assert.equal(dedupeFindings(r.seen, f, "run1", "t1").findings[0].repeat, 0);
+  r = dedupeFindings(r.seen, f, "run2", "t2");
+  assert.equal(r.findings[0].repeat, 1);
+  assert.equal(worthWaking(r.findings), false);
+  r = dedupeFindings(r.seen, f, "run3", "t3");
+  r = dedupeFindings(r.seen, f, "run4", "t4");
+  // Persisting for a fourth run escalates once, then goes quiet again.
+  assert.equal(r.findings[0].repeat, 3);
+  assert.equal(worthWaking(r.findings), true);
+  assert.equal(worthWaking(dedupeFindings(r.seen, f, "run5", "t5").findings), false);
+  assert.equal(
+    worthWaking(dedupeFindings(r.seen, [...f, { category: "ops", title: "磁盘将满" }], "run5", "t5").findings),
+    true,
+  );
+  // End to end through the model: the second report of the same thing is stamped.
+  const s = chief();
+  const report = () =>
+    apply(
+      s,
+      actionSchema.parse({
+        op: "submit_report",
+        data: { scheduleId: "p", verdict: "WARNING", summary: "s", findings: [{ title: "队列积压 40 条" }] },
+      }),
+      cfg,
+      { callerAgentId: "patrol" },
+    );
+  report();
+  report();
+  assert.equal(s.schedules[0].lastReport!.findings[0].repeat, 1);
+  assert.match(
+    formatScheduleAlert({
+      name: "p",
+      verdict: "WARNING",
+      summary: "",
+      findings: s.schedules[0].lastReport!.findings,
+      reportPath: null,
+      error: null,
+    }),
+    /已连续第 2 轮/,
+  );
 });

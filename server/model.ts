@@ -9,6 +9,16 @@ import {
   type State,
 } from "../shared/contracts";
 import { isIssueVerdict } from "./schedules";
+import {
+  assertDispatchAllowed,
+  classifyReport,
+  dedupeFindings,
+  contractOf,
+  contractText,
+  lockContract,
+  recordVerdict,
+  setDraft,
+} from "./governance";
 
 export function empty(workspaceId: string, defaults: string[] = []): State {
   return {
@@ -22,6 +32,9 @@ export function empty(workspaceId: string, defaults: string[] = []): State {
     hypotheses: [],
     workers: [],
     redAlerts: [],
+    contracts: [],
+    verdicts: [],
+    repo: null,
     decisions: [],
     schedules: [],
     auditFiles: [],
@@ -87,6 +100,11 @@ export function apply(
     scheduleRunId?: string;
     callerAgentId?: string;
     normalizedReportPath?: string | null;
+    callerProvider?: string | null;
+    workerProviders?: string[];
+    /** Uncommitted paths in the worker's own worktree, or null when not a separate git worktree. */
+    worktreeDirty?: number | null;
+    worktreeHead?: string | null;
   },
 ) {
   const now = new Date().toISOString();
@@ -124,6 +142,7 @@ export function apply(
       const d = inputs.register_worker.parse(a.data);
       if (s.chief && (overdue(s.chief) || s.chief.agentId === d.agentId))
         throw Error("大管家身份或水位禁止派单");
+      assertDispatchAllowed(s, d.track, cfg);
       const keys = [d.worktree, ...d.leases].map((v) => resource(v, s.root));
       if (keys.some((k) => !k || k === "." || k.split("/").includes("..")))
         throw Error("资源名无效");
@@ -158,13 +177,74 @@ export function apply(
       const d = inputs.close_worker.parse(a.data),
         w = s.workers.find((x) => x.workerId === d.workerId);
       if (!w) throw Error("未知 Worker");
-      if (w.status === "active")
+      if (w.status === "active") {
+        const dirty = meta?.worktreeDirty ?? 0;
+        // A dead session cannot commit any more; its lease must still be releasable.
+        const gone = Boolean(w.staleReason);
+        if (dirty > 0 && !gone && !d.leaveUncommitted)
+          throw Error(
+            `Worker 的工作目录还有 ${dirty} 处未提交改动（${w.worktree}）：交付物必须是一个提交。请先在该分支提交，再关闭；确属不需要保留的改动，可传 leaveUncommitted=true 并写明 reason（会在总控台留痕）`,
+          );
+        if (dirty > 0 && d.leaveUncommitted && !d.reason)
+          throw Error("leaveUncommitted 需要同时给出 reason");
         Object.assign(w, {
           status: "closed",
           endedAtUtc: now,
           summary: d.summary,
           staleReason: null,
+          deliveredCommit: meta?.worktreeHead ?? null,
+          uncommittedAtClose: dirty > 0 ? dirty : null,
+          uncommittedReason:
+            dirty > 0 ? (d.reason ?? (gone ? "会话已结束，无法提交" : "")) : null,
+          repoDirty: null,
         });
+      }
+      return;
+    }
+    case "draft_contract": {
+      const d = inputs.draft_contract.parse(a.data);
+      const { track, note, ...fields } = d;
+      setDraft(s, track, fields, meta?.callerAgentId ?? "user", note ?? "");
+      return;
+    }
+    case "edit_contract":
+      setDraft(s, a.track, a.fields, "user");
+      return;
+    case "lock_contract":
+      lockContract(s, a.track, now, a.reason ?? "");
+      return;
+    case "discard_draft": {
+      const c = contractOf(s, a.track);
+      if (!c) throw Error("未知契约轨道：" + a.track);
+      c.draft = null;
+      c.draftBy = null;
+      c.draftNote = "";
+      if (!c.locked) s.contracts = s.contracts.filter((x) => x !== c);
+      return;
+    }
+    case "resume_contract": {
+      const c = contractOf(s, a.track);
+      if (!c) throw Error("未知契约轨道：" + a.track);
+      c.halted = false;
+      c.failStreak = 0;
+      return;
+    }
+    case "delete_contract":
+      s.contracts = s.contracts.filter((x) => x.track !== a.track);
+      return;
+    case "submit_verdict": {
+      const d = inputs.submit_verdict.parse(a.data);
+      recordVerdict(
+        s,
+        d,
+        {
+          agentId: meta?.callerAgentId ?? null,
+          provider: meta?.callerProvider ?? null,
+          workerProviders: meta?.workerProviders ?? [],
+        },
+        cfg,
+        now,
+      );
       return;
     }
     case "manage_hypothesis": {
@@ -173,6 +253,10 @@ export function apply(
         (x) => x.track !== d.track || x.key !== d.key,
       );
       if (d.action === "set") {
+        if (meta?.callerAgentId)
+          throw Error(
+            "自由文本假设已停用：成功与证伪条件写在意图契约里。请用 ct_draft_contract 起草，由用户锁定",
+          );
         const { action, ...h } = d;
         s.hypotheses.push(h);
       }
@@ -237,18 +321,34 @@ export function apply(
         nextNum++;
         decisionId = `DEC-${nextNum}`;
       }
+      // A tombstone bans future work, so it binds only on proof: a FAIL verdict or the user.
+      const proof = d.verdictId
+        ? s.verdicts.find((v) => v.verdictId === d.verdictId)
+        : undefined;
+      if (d.verdictId && proof?.overall !== "FAIL")
+        throw Error(
+          "verdictId 必须指向一条结论为 FAIL 的判决；没有判决依据时请省略，墓碑将作为提议等待用户确认",
+        );
+      const basis = !meta?.callerAgentId
+        ? "user"
+        : proof
+          ? "verdict:" + proof.verdictId
+          : null;
       s.decisions.push({
         decisionId,
         track: d.track || "global",
         verdict: d.verdict,
         evidence: d.evidence,
         ban: d.ban,
-        status: "active",
+        status: basis ? "active" : "proposed",
         createdAtUtc: now,
         supersededBy: null,
         supersededAtUtc: null,
         supersededReason: null,
+        basis,
+        pendingSupersedes: basis ? undefined : d.supersedes,
       });
+      if (!basis) return;
       for (const oldId of d.supersedes) {
         const old = s.decisions.find((x) => x.decisionId === oldId);
         if (old && old.decisionId !== decisionId && old.status === "active") {
@@ -264,10 +364,41 @@ export function apply(
       const d = inputs.supersede_decision.parse(a.data);
       const target = s.decisions.find((x) => x.decisionId === d.decisionId);
       if (!target) throw Error("未知决策：" + d.decisionId);
+      if (meta?.callerAgentId && target.basis)
+        throw Error("这条墓碑由用户或判决确立，只能由用户在总控台归档");
+      if (target.status === "proposed") {
+        s.decisions = s.decisions.filter((x) => x !== target);
+        return;
+      }
       target.status = "superseded";
       target.supersededBy = d.supersededBy ?? target.supersededBy ?? null;
       target.supersededAtUtc = now;
       target.supersededReason = d.reason ?? target.supersededReason ?? null;
+      return;
+    }
+    case "confirm_decision": {
+      const target = s.decisions.find((x) => x.decisionId === a.decisionId);
+      if (!target) throw Error("未知决策：" + a.decisionId);
+      if (target.status !== "proposed") return;
+      target.status = "active";
+      target.basis = "user";
+      for (const oldId of target.pendingSupersedes ?? []) {
+        const old = s.decisions.find((x) => x.decisionId === oldId);
+        if (old && old !== target && old.status === "active") {
+          old.status = "superseded";
+          old.supersededBy = target.decisionId;
+          old.supersededAtUtc = now;
+          old.supersededReason = target.verdict;
+        }
+      }
+      target.pendingSupersedes = undefined;
+      return;
+    }
+    case "reject_decision": {
+      const target = s.decisions.find((x) => x.decisionId === a.decisionId);
+      if (!target) throw Error("未知决策：" + a.decisionId);
+      if (target.status === "proposed")
+        s.decisions = s.decisions.filter((x) => x !== target);
       return;
     }
     case "restore_decision": {
@@ -302,7 +433,17 @@ export function apply(
               detail: f.detail,
               suggestion: f.suggestion,
               status: f.status ?? "open",
+              threatens: f.threatens,
+              reach: f.reach,
             },
+      );
+      const known = s.schedules.find((x) => x.scheduleId === scheduleId);
+      const deduped = dedupeFindings(known?.seen, normalizedFindings, runId, now);
+      if (known) known.seen = deduped.seen;
+      const classified = classifyReport(
+        s.contracts.some((c) => c.locked),
+        d.verdict,
+        deduped.findings,
       );
       const report: ScheduleReport = {
         runId,
@@ -310,13 +451,14 @@ export function apply(
         status: "succeeded",
         startedAtUtc: now,
         endedAtUtc: now,
-        verdict: d.verdict,
+        verdict: classified.verdict,
+        rawVerdict: classified.rawVerdict,
         summary: d.summary,
-        findings: normalizedFindings,
+        findings: classified.findings,
         reportPath: meta?.normalizedReportPath ?? d.reportPath ?? null,
         error: null,
         source: "tool",
-        acked: !isIssueVerdict(d.verdict),
+        acked: !isIssueVerdict(classified.verdict),
       };
       const existing = s.schedules.find((x) => x.scheduleId === scheduleId);
       if (existing) {
@@ -337,6 +479,7 @@ export function apply(
           notifyPolicy: "on_issue",
           lastNotifiedRunId: null,
           lastReport: report,
+          seen: deduped.seen,
         });
       }
       return;
@@ -487,6 +630,7 @@ export function instructions(
       ...(tierHint ? [tierHint] : []),
       "- 完成检查后，请调用 ct_submit_report 提交结构化 JSON 结论（verdict、人话 summary、findings 对象数组 [{ severity, category, title, detail, suggestion }] 与可选 reportPath）。",
       "- findings 的 title / detail / suggestion 请用清晰人话写明“出了什么问题、影响是什么、建议怎么做”；总控台会直接渲染为可编辑卡片并自动通知当前现役大管家，无需手动查找大管家 ID 或读取旧控制文件。",
+      ...reviewScope(s),
       ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
     ].join("\n");
   }
@@ -509,10 +653,17 @@ export function instructions(
       "  5. 交代复杂度与测试盲区：汇报方案、实验通过或准备上线时，顺带说清这次比原来新增了什么复杂度，以及当前验证没覆盖哪些盲区。",
       "- 工具闭环：派发写权限/独占资源 Worker 后用 ct_register_worker 登记（或确认其自登记），完工/归档后及时 ct_close_worker；假设调整用 ct_manage_hypothesis；风险用 ct_manage_alert（可指定可读 alertId）并在解决后 resolve；长期避坑禁令或正式证伪结论用 ct_add_decision 写入墓碑（勿把临时阶段安排写进墓碑，新决策覆盖旧决策时传 supersedes 或用 ct_supersede_decision 归档旧墓碑防膨胀）；精读新审计后用 ct_ack_audit 核销。",
       "- 状态核对：在派单、决策、验收或换班前调用 ct_get_status 确认最新台账与水位（仅简单进度确认时不必重复调用）。",
+      "- 意图契约（由插件强制，不是建议）：目标、使用边界、成功证据、红线、档位由用户持有。你只能用 ct_draft_contract 起草或提出修订，锁定只能由用户在总控台完成；有契约的轨道在锁定前、或连续未通过被暂停时，ct_register_worker 会被拒绝。",
+      "- 判决不经你手：验收与审查结论由独立会话用 ct_submit_verdict 提交，插件会把原文直接展示给用户。你不能提交判决，也不要转述成与原文不同的结论；派审查时只给契约轨道名和待审提交，不要在派单里写你自己的结论、数字或“用户已同意”。",
+      "- 审查意见不自动变成任务：未关联契约条款的发现是观察项，已由插件归档，不要为它派单。",
+      "- 墓碑要有依据：ct_add_decision 带上 FAIL 判决的 verdictId 才立即生效；否则只是提议，由用户在总控台确认后才具约束力。未确认的提议不要当作禁令执行或转述。",
+      "- 交付物是提交：Worker 的工作目录有未提交改动时 ct_close_worker 会被拒绝，派单时就要求其提交到自己的分支。",
+      ...s.contracts.map(contractText),
+      repoLine(s),
       overdue(c)
         ? "⚠️ 已达换班硬水位（必须换班）：立即停止新派单，准备交接简报并提示用户换班。"
         : c.turns >= c.warnTurns
-          ? `⚠️ 接近换班预警水位（${c.turns}/${c.hardTurns} 轮），请规划收尾与换班。`
+          ? `⚠️ 接近换班预警水位（${c.turns}/${c.hardTurns} 轮），请规划收尾与换班。换班是你自己的事务：请用户拍板时不要提及轮次，也不要以此催促。`
           : "",
       ...s.auditFiles
         .filter((a) => a.unacked)
@@ -534,6 +685,8 @@ export function instructions(
     return [
       `你是本项目已登记的【Worker】（workerId=${worker.workerId}，独占租约：${worker.leases.join(", ")}）。`,
       "- 无需重复调用 ct_register_worker；任务完成或中止时调用 ct_close_worker 提交摘要并释放租约（若由大管家统一回收，请在回报中说明）。",
+      "- 交付物是提交：收尾前把改动提交到你自己的分支（不推送、不合并也可以），工作目录有未提交改动时租约无法正常关闭。你不能给自己的产出下判决。",
+      ...s.contracts.filter((x) => x.track === worker.track).map(contractText),
       "- Worker 汇报格式：Header 用 1–3 行写清状态、关键产物路径、核心验证或反证；Body 自由表达洞察，长日志写入磁盘产物。（若派单明确要求严格 JSON 等结构化格式，以派单要求为准。）",
       ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
     ].join("\n");
@@ -556,8 +709,37 @@ export function instructions(
     "- 只读任务（代码审稿、独立审计、巡检、纯问答）无需登记独占租约，直接执行即可。",
     "- 若你是被派发修改代码或占用独占资源的 Worker：先调用 ct_get_status 查看 self.worker；若大管家已为你预登记则直接复用，未登记再调用 ct_register_worker 锁定工作目录与独占资源。",
     "- Worker 汇报格式：Header 1–3 行写状态、产物路径、关键验证/反证；Body 自由表达，长日志落盘。（若派单要求严格 JSON 等特定格式，以派单为准。）",
+    ...(s.contracts.some((x) => x.locked)
+      ? [
+          "- 若你被派来做验收或审查：对照下列契约逐条检验，用 ct_submit_verdict 提交（每条成功证据给出 pass/fail/not_tested 与实测结果；标注「什么都不改时不成立」的证据必须同时给出空对照结果）。判决原文会由插件直接展示给用户。",
+          ...reviewScope(s),
+        ]
+      : []),
     ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
   ].join("\n");
+}
+
+/** What a reviewer may raise, derived from the locked contracts rather than from taste. */
+function reviewScope(s: State) {
+  const locked = s.contracts.filter((x) => x.locked);
+  if (!locked.length) return [];
+  return [
+    "- 审查范围由契约决定：每条发现必须填 threatens（goal=目标没达成 / claim=声称不属实 / boundary=契约写明的用户按写明的方式使用会出问题 / redline=触碰红线 / none=其他）与 reach（谁、以什么方式会走到）。",
+    "- 只有关联到契约条款且写得出 reach 的发现才算阻断（红线除外）；写不出“谁会走到”的情况请标 none，它会被记为观察项，不会变成任务。不要为了凑数量提发现，没有就如实报告没有。",
+    ...locked.map(contractText),
+  ];
+}
+
+function repoLine(s: State) {
+  const r = s.repo;
+  if (!r) return "";
+  const parts: string[] = [];
+  if (r.error) parts.push(`检查失败：${r.error}`);
+  if (r.behind) parts.push(`落后 ${r.defaultBranch} ${r.behind} 个提交`);
+  if (r.dirty) parts.push(`${r.dirty} 处未提交改动`);
+  if (r.ahead) parts.push(`领先 ${r.ahead} 个未推送提交`);
+  if (!parts.length) return "";
+  return `📦 主目录仓库状态（${r.branch || "未知分支"}）：${parts.join("，")}。主目录有未提交改动时插件不会自动同步，需要用户处理；读代码请以 ${r.defaultBranch || "origin/main"} 为准。`;
 }
 
 export function crownGreeting(
@@ -656,6 +838,9 @@ export function compactStatus(
       ...(userPreferences ? { userPreferences } : {}),
       auditPaths: effectiveAuditPaths,
       hypotheses: s.hypotheses,
+      contracts: s.contracts,
+      verdicts: s.verdicts,
+      repo: s.repo,
       workers: s.workers,
       redAlerts: s.redAlerts,
       schedules: s.schedules,
@@ -672,6 +857,38 @@ export function compactStatus(
     ...(userPreferences ? { userPreferences } : {}),
     auditPaths: effectiveAuditPaths,
     hypotheses: s.hypotheses,
+    contracts: s.contracts.map((c) => ({
+      track: c.track,
+      revision: c.revision,
+      locked: c.locked,
+      hasDraft: Boolean(c.draft),
+      postFailRevision: c.postFailRevision,
+      attempts: c.attempts,
+      failStreak: c.failStreak,
+      halted: c.halted,
+    })),
+    latestVerdicts: s.contracts
+      .map((c) => s.verdicts.filter((v) => v.track === c.track).at(-1))
+      .filter((v) => v !== undefined)
+      .map((v) => ({
+        track: v.track,
+        revision: v.revision,
+        attempt: v.attempt,
+        overall: v.overall,
+        reasons: v.reasons,
+        commit: v.subject.commit,
+        submittedAtUtc: v.submittedAtUtc,
+      })),
+    repo: s.repo,
+    uncommittedClosures: s.workers
+      .filter((w) => w.uncommittedAtClose)
+      .slice(-5)
+      .map((w) => ({
+        workerId: w.workerId,
+        worktree: w.worktree,
+        uncommitted: w.uncommittedAtClose,
+        reason: w.uncommittedReason ?? "",
+      })),
     activeWorkers,
     closedWorkersCount: s.workers.length - activeWorkers.length,
     openAlerts: s.redAlerts.filter((a) => a.status === "open"),
@@ -687,7 +904,11 @@ export function compactStatus(
     unackedAudits: s.auditFiles.filter((a) => a.unacked),
     trackedAuditsCount: s.auditFiles.length,
     decisionsCount: activeDecisions.length,
-    supersededDecisionsCount: s.decisions.length - activeDecisions.length,
+    supersededDecisionsCount: s.decisions.filter(
+      (d) => d.status === "superseded",
+    ).length,
+    proposedDecisionsCount: s.decisions.filter((d) => d.status === "proposed")
+      .length,
     decisions: activeDecisions.map((d) => ({
       decisionId: d.decisionId,
       track: d.track,
@@ -758,6 +979,20 @@ export function brief(
         previousChiefAgentId: prevId ?? null,
         projectDocs: docs,
         hypotheses: s.hypotheses,
+        contracts: s.contracts.map((c) => ({
+          track: c.track,
+          revision: c.revision,
+          locked: c.locked,
+          hasDraft: Boolean(c.draft),
+          postFailRevision: c.postFailRevision,
+          attempts: c.attempts,
+          failStreak: c.failStreak,
+          halted: c.halted,
+          lastVerdict:
+            s.verdicts.filter((v) => v.track === c.track).at(-1)?.overall ??
+            null,
+        })),
+        repo: s.repo,
         workers: activeWorkers,
         recentClosedWorkers,
         alerts: s.redAlerts.filter((a) => a.status === "open"),

@@ -41,6 +41,7 @@ import {
   SectionCard,
   type Colors,
 } from "./ui";
+import { GovernanceSection } from "./contract";
 
 function shortId(id: string) {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(id) ? id.slice(0, 8) : id;
@@ -1202,8 +1203,10 @@ export function TowerBoard({
       setFields({});
       setPromotingCtx(null);
       setFindingCtx(null);
+      return true;
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -1330,6 +1333,9 @@ export function TowerBoard({
               </Text>
             </View>
           </View>
+        )}
+        {chief && (
+          <GovernanceSection s={s} colors={c} busy={busy} run={run} />
         )}
 
         {/* 2. Active Workers & Leases */}
@@ -2091,6 +2097,76 @@ export function TowerBoard({
               colors={c}
             />
           )}
+          {s.decisions
+            .filter((d) => d.status === "proposed")
+            .map((d) => (
+              <ItemCard
+                key={d.decisionId}
+                colors={c}
+                accentColor={c.statusWarning}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <Pill
+                    label="大管家提议 · 未生效"
+                    color={c.statusWarning}
+                    backgroundColor={c.surface1}
+                    borderColor={c.statusWarning}
+                  />
+                  <Text
+                    style={{
+                      color: c.foreground,
+                      fontSize: 13,
+                      fontWeight: "600",
+                      flex: 1,
+                    }}
+                  >
+                    {d.verdict}
+                  </Text>
+                </View>
+                <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+                  依据：{d.evidence}
+                </Text>
+                <Text style={{ color: c.foreground, fontSize: 13 }}>
+                  禁令：{d.ban}
+                </Text>
+                <View style={{ flexDirection: "row", gap: 8 }}>
+                  <ActionButton
+                    compact
+                    icon="Check"
+                    label="确认生效"
+                    variant="primary"
+                    disabled={busy}
+                    colors={c}
+                    onPress={() =>
+                      void run(
+                        { op: "confirm_decision", decisionId: d.decisionId },
+                        "墓碑已生效",
+                      )
+                    }
+                  />
+                  <ActionButton
+                    compact
+                    label="驳回"
+                    variant="ghost"
+                    disabled={busy}
+                    colors={c}
+                    onPress={() =>
+                      void run(
+                        { op: "reject_decision", decisionId: d.decisionId },
+                        "提议已驳回",
+                      )
+                    }
+                  />
+                </View>
+              </ItemCard>
+            ))}
           {activeDecisions.map((d) => (
             <ItemCard key={d.decisionId} colors={c}>
               <View
@@ -2114,6 +2190,18 @@ export function TowerBoard({
                   <Pill
                     label={d.decisionId}
                     color={c.foregroundMuted}
+                    backgroundColor={c.surface1}
+                    borderColor={c.border}
+                  />
+                  <Pill
+                    label={
+                      d.basis === "user"
+                        ? "你确认"
+                        : d.basis
+                          ? "有判决依据"
+                          : "旧记录 · 无依据"
+                    }
+                    color={d.basis ? c.statusSuccess : c.statusWarning}
                     backgroundColor={c.surface1}
                     borderColor={c.border}
                   />
