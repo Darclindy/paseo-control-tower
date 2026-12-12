@@ -15,9 +15,25 @@ import {
   inputs,
   toolInputs,
   actionSchema,
+  userOnlyOps,
   type Action,
   type State,
 } from "./shared/contracts";
+import {
+  HANDOFF_ONLY_OPS,
+  contractOf,
+  dedupeFindings,
+  providerFamily,
+  reviewBrief,
+  verdictText,
+  worthWaking,
+} from "./server/governance";
+import {
+  defaultRemoteBranch,
+  inspectRepo,
+  remoteBaseRef,
+  worktreeDelivery,
+} from "./server/repo";
 import {
   apply,
   crown,
@@ -89,7 +105,18 @@ export default function contribute(server: PluginServerContext) {
         const nextList = details.map((d) => {
           const prev = prevMap.get(d.id);
           const merged = mergeScheduleRecord(d, prev, root);
+          merged.seen = prev?.seen;
           const rep = merged.lastReport;
+          if (rep?.runId && rep.runId !== prev?.lastReport?.runId) {
+            const deduped = dedupeFindings(
+              prev?.seen,
+              rep.findings,
+              rep.runId,
+              new Date(nowMs).toISOString(),
+            );
+            rep.findings = deduped.findings;
+            merged.seen = deduped.seen;
+          }
           if (rep?.runId && rep.runId !== merged.lastNotifiedRunId) {
             const endedMs = rep.endedAtUtc ? Date.parse(rep.endedAtUtc) : nowMs;
             const isHistoricalFirstDiscovery =
@@ -99,7 +126,9 @@ export default function contribute(server: PluginServerContext) {
               merged.lastNotifiedRunId = rep.runId;
             } else if (
               s.chief &&
-              shouldNotifyChief(merged.notifyPolicy, rep.verdict)
+              shouldNotifyChief(merged.notifyPolicy, rep.verdict) &&
+              // Nothing new and nothing newly persistent: stays in the panel only.
+              (!rep.findings.length || worthWaking(rep.findings))
             ) {
               merged.lastNotifiedRunId = rep.runId;
               notifications.push({
@@ -399,6 +428,116 @@ export default function contribute(server: PluginServerContext) {
       }
     }
 
+    if (caller && (userOnlyOps as readonly string[]).includes(a.op))
+      throw Error("此操作只能由用户在总控台完成");
+
+    if (a.op === "request_review") {
+      // The plugin, not the Chief, creates the reviewer and writes its brief.
+      const d = inputs.request_review.parse(a.data);
+      const current = store.read(scopeId);
+      if (caller && current.chief?.agentId !== caller)
+        throw Error("此操作需要现役大管家身份");
+      const c = contractOf(current, d.track);
+      if (!c?.locked)
+        throw Error(`轨道「${d.track}」没有已锁定的契约，无从审查`);
+      if (c.halted)
+        throw Error(`轨道「${d.track}」已暂停，等待用户复盘后才能继续验收`);
+      const provider = cfg.reviewerProvider || d.provider || "";
+      if (!provider)
+        throw Error(
+          "未指定审查者模型：请传 provider（如 codex/gpt-5.4），或由用户在总控台设置里填写默认审查模型",
+        );
+      if (cfg.reviewerProviderMustDiffer) {
+        const used = new Set<string>();
+        for (const w of current.workers
+          .filter((x) => x.track === d.track)
+          .slice(-8)) {
+          try {
+            const info = await paseo.agents.ref(w.agentId).refresh();
+            if (info?.agent.provider) used.add(providerFamily(info.agent.provider));
+          } catch {
+            // A vanished worker cannot be compared; the verdict-time check still applies.
+          }
+        }
+        if (used.has(providerFamily(provider)))
+          throw Error(
+            `审查者不能与该轨道执行者使用同一模型来源（${providerFamily(provider)}）：请换一个 provider`,
+          );
+      }
+      const agentId = randomUUID();
+      const title = `${d.kind === "challenge" ? "挑战" : "验收"} · ${d.track} · 第 ${c.revision} 版`;
+      store.update(scopeId, (s) =>
+        apply(
+          s,
+          {
+            op: "register_reviewer",
+            reviewer: {
+              agentId,
+              track: d.track,
+              kind: d.kind,
+              provider,
+              commit: d.commit,
+              noteLength: d.note?.length ?? 0,
+            },
+          },
+          cfg,
+        ),
+      );
+      try {
+        const reviewer = await paseo.workspaces
+          .ref(callerWorkspaceId)
+          .agents.create({ agentId, config: { provider }, title });
+        await reviewer.send(reviewBrief(c, d));
+      } catch (e) {
+        store.update(scopeId, (s) => {
+          s.reviewers = s.reviewers.filter((r) => r.agentId !== agentId);
+        });
+        throw e;
+      }
+      return {
+        state: store.read(scopeId),
+        brief: `已派出独立审查者「${title}」（${provider}）。任务书由总控台按契约生成，判决会直接展示给用户；无需再向它补充说明。`,
+      };
+    }
+
+    let callerProvider: string | null = null;
+    let workerProviders: string[] = [];
+    let worktreeDirty: number | null = null;
+    let worktreeHead: string | null = null;
+
+    if (a.op === "close_worker") {
+      const d = inputs.close_worker.parse(a.data);
+      const current = store.read(scopeId);
+      const w = current.workers.find((x) => x.workerId === d.workerId);
+      if (w?.status === "active") {
+        const delivery = await worktreeDelivery(
+          current.root || resolvedRoot,
+          w.worktree,
+        );
+        worktreeDirty = delivery?.dirty ?? null;
+        worktreeHead = delivery?.head ?? null;
+      }
+    }
+
+    if (a.op === "submit_verdict") {
+      const d = inputs.submit_verdict.parse(a.data);
+      const providerOf = async (agentId: string) => {
+        try {
+          return (await paseo.agents.ref(agentId).refresh())?.agent.provider ?? null;
+        } catch {
+          return null;
+        }
+      };
+      if (caller) callerProvider = await providerOf(caller);
+      const trackWorkers = store
+        .read(scopeId)
+        .workers.filter((w) => w.track === d.track)
+        .slice(-8);
+      workerProviders = (
+        await Promise.all(trackWorkers.map((w) => providerOf(w.agentId)))
+      ).filter((v): v is string => Boolean(v));
+    }
+
     let workerWorkspaceId: string | undefined;
     let workerStatus: string | null = null;
     let actionToApply: Action = a;
@@ -476,9 +615,21 @@ export default function contribute(server: PluginServerContext) {
       (s) => {
         if (
           caller &&
-          !["get_status", "prepare_handoff", "submit_report"].includes(
-            actionToApply.op,
-          ) &&
+          s.chief?.agentId === caller &&
+          s.chief.handoffRequired &&
+          !HANDOFF_ONLY_OPS.includes(actionToApply.op)
+        )
+          throw Error(
+            "已超过换班水位：现在只能查状态、关闭 Worker 和准备交接（ct_prepare_handoff）。请提示用户在总控台换班",
+          );
+        if (
+          caller &&
+          ![
+            "get_status",
+            "prepare_handoff",
+            "submit_report",
+            "submit_verdict",
+          ].includes(actionToApply.op) &&
           s.chief?.agentId !== caller
         ) {
           const ownClose =
@@ -517,10 +668,89 @@ export default function contribute(server: PluginServerContext) {
           scheduleRunId: schedMeta?.runId,
           callerAgentId: caller,
           normalizedReportPath,
+          callerProvider,
+          workerProviders,
+          worktreeDirty,
+          worktreeHead,
         });
       },
       cfg.deniedCommandPatterns,
     );
+
+    if (actionToApply.op === "submit_verdict") {
+      // The verdict reaches the user as the plugin rendered it, not as anyone retells it.
+      const v = state.verdicts.at(-1);
+      if (v) {
+        const text = verdictText(v);
+        const c = contractOf(state, v.track);
+        if (state.chief) {
+          const chiefRef = paseo.agents.ref(state.chief.agentId);
+          try {
+            await chiefRef.timeline.append({
+              type: "plugin",
+              id: v.verdictId,
+              kind: "verdict",
+              version: 1,
+              data: v,
+            });
+          } catch (e) {
+            console.warn("Control Tower verdict card", e);
+          }
+          try {
+            await chiefRef.send(
+              [
+                text,
+                "",
+                "以上判决原文已由总控台直接展示给用户。请基于原文向用户说明下一步，不要改写结论。",
+                c?.halted
+                  ? `该轨道已连续 ${c.failStreak} 次未通过，派单已暂停：请把原始目标和当前状态摆给用户，由用户决定是修订契约、继续还是放弃。`
+                  : "",
+              ]
+                .filter(Boolean)
+                .join("\n"),
+              { activeTurnBehavior: "queue" },
+            );
+          } catch (e) {
+            console.warn("Control Tower verdict notify chief", e);
+          }
+        }
+        try {
+          await server.notifications.send({
+            title: `判决 ${v.overall} · ${v.track}`,
+            body: v.reasons[0] ?? v.summary ?? "",
+            key: "verdict:" + v.verdictId,
+            ...(state.chief
+              ? { open: { type: "agent" as const, agentId: state.chief.agentId } }
+              : {}),
+          });
+        } catch (e) {
+          console.warn("Control Tower verdict notification", e);
+        }
+      }
+    }
+
+    if (
+      state.chief &&
+      (actionToApply.op === "lock_contract" ||
+        actionToApply.op === "resume_contract" ||
+        actionToApply.op === "edit_contract")
+    ) {
+      const c = contractOf(state, actionToApply.track);
+      const message =
+        actionToApply.op === "lock_contract"
+          ? `📜 用户已锁定轨道「${actionToApply.track}」的意图契约（第 ${c?.revision ?? "?"} 版）。请调用 ct_get_status 读取契约原文，后续派单与验收均以此为准。`
+          : actionToApply.op === "resume_contract"
+            ? `▶️ 用户已复盘并允许轨道「${actionToApply.track}」继续派单。`
+            : "";
+      if (message)
+        try {
+          await paseo.agents
+            .ref(state.chief.agentId)
+            .send(message, { activeTurnBehavior: "queue" });
+        } catch (e) {
+          console.warn("Control Tower contract notify chief", e);
+        }
+    }
 
     if (actionToApply.op === "crown") {
       if (newBinding)
@@ -569,9 +799,19 @@ export default function contribute(server: PluginServerContext) {
       const sid = d.scheduleId ?? schedMeta?.scheduleId ?? "manual-audit";
       const sched = state.schedules.find((x) => x.scheduleId === sid);
       const rep = sched?.lastReport;
+      const contractMode = state.contracts.some((c) => c.locked);
+      const blocking = rep?.findings.filter((f) => f.blocking) ?? [];
+      const effectiveVerdict = rep?.verdict ?? d.verdict;
+      // Under a contract, observations are archived and never wake the Chief.
+      const toSend = contractMode ? blocking : (rep?.findings ?? []);
       const shouldNotify =
-        d.notifyChief ??
-        (sched ? shouldNotifyChief(sched.notifyPolicy, d.verdict) : true);
+        (contractMode && !blocking.length) ||
+        (toSend.length > 0 && !worthWaking(toSend))
+          ? false
+          : (d.notifyChief ??
+            (sched
+              ? shouldNotifyChief(sched.notifyPolicy, effectiveVerdict)
+              : true));
       if (
         shouldNotify &&
         state.chief &&
@@ -590,9 +830,9 @@ export default function contribute(server: PluginServerContext) {
               formatScheduleAlert({
                 name: sched?.name || sid,
                 tier: sched?.tier,
-                verdict: d.verdict,
+                verdict: effectiveVerdict,
                 summary: d.summary,
-                findings: rep.findings,
+                findings: contractMode ? blocking : rep.findings,
                 reportPath: rep.reportPath,
                 error: null,
               }),
@@ -706,7 +946,13 @@ export default function contribute(server: PluginServerContext) {
           register_worker:
             "Register a write/exclusive-resource Worker (same project, including worktrees) and reserve exclusive leases. Read-only reviewers/auditors do NOT need to register.",
           close_worker:
-            "Record outcome summary and release the worker's exclusive resource leases.",
+            "Record outcome summary and release the worker's exclusive resource leases. Rejected while the worker's own worktree has uncommitted changes: the deliverable is a commit.",
+          draft_contract:
+            "Chief only. Draft or propose a revision of a track's intent contract (goal, usage boundary, success evidence, red lines, tier). Drafts are not binding: only the user can lock a contract in the Control Tower panel.",
+          request_review:
+            "Chief only. Ask Control Tower to dispatch an independent reviewer for a track with a locked contract. Give the commit under review; the plugin picks a different model family from the track's workers and writes the reviewer's brief from the contract. note (max 300 chars) may only point at where to look.",
+          submit_verdict:
+            "Only for the reviewer session Control Tower dispatched via ct_request_review. Submit the acceptance/challenge verdict against the locked contract: one entry per evidence id with pass/fail/not_tested, the measured result, and the do-nothing baseline where the evidence requires it. The plugin computes the overall verdict and shows it to the user verbatim.",
           manage_hypothesis:
             "Set or remove a primary track hypothesis and its falsification (kill) criteria.",
           manage_alert:
@@ -743,13 +989,9 @@ export default function contribute(server: PluginServerContext) {
             verbose,
             cfg.chiefPreferences,
           );
-          const prompt = instructions(result.state, ctx.agent.id, {
-            scheduleId: agentScheduleMeta.get(ctx.agent.id)?.scheduleId,
-            hostPreferences: cfg.chiefPreferences,
-          });
+          // Data only: the role text is already in the system prompt of every session.
           return {
-            text:
-              (prompt ? prompt + "\n" : "") + JSON.stringify(summary),
+            text: JSON.stringify(summary),
             structuredContent: { ...result, self: summary.self },
           };
         }
@@ -792,6 +1034,21 @@ export default function contribute(server: PluginServerContext) {
         ? [...(request.appendSystemPrompt ?? []), prompt]
         : request.appendSystemPrompt,
     };
+  });
+
+  server.addHook("worktree.create.before", async ({ request }) => {
+    // New work starts from the remote default branch, not from a possibly stale local one.
+    if (request.kind !== "branch-off") return;
+    try {
+      if (!(await config()).forceRemoteBase) return;
+      const base = remoteBaseRef(
+        request.baseRef,
+        await defaultRemoteBranch(request.repoRoot),
+      );
+      if (base !== request.baseRef) return { ...request, baseRef: base };
+    } catch (e) {
+      console.warn("Control Tower worktree base", e);
+    }
   });
 
   server.addHook("agent.turn.before", async ({ agent, turnId }, ctx) => {
@@ -890,9 +1147,9 @@ export default function contribute(server: PluginServerContext) {
         )
           continue;
 
-        if (s.chief && overdue(s.chief) && !s.chief.handoffRequired)
+        if (s.chief && overdue(s.chief) !== s.chief.handoffRequired)
           store.update(s.workspaceId, (x) => {
-            if (x.chief) x.chief.handoffRequired = true;
+            if (x.chief) x.chief.handoffRequired = overdue(x.chief);
           });
 
         const paseo = known.get(s.workspaceId);
@@ -950,6 +1207,30 @@ export default function contribute(server: PluginServerContext) {
         }
 
         if (!s.root) continue;
+        if (s.chief && scanTick % 10 === 1) {
+          try {
+            const repo = await inspectRepo(s.root, {
+              fetch: true,
+              autoSync: cfg.autoSyncMain,
+              previous: s.repo,
+            });
+            if (closed) return;
+            const dirtyByWorker = new Map<string, number | null>();
+            for (const w of s.workers.filter((x) => x.status === "active")) {
+              const d = await worktreeDelivery(s.root, w.worktree);
+              dirtyByWorker.set(w.workerId, d?.dirty ?? null);
+            }
+            if (closed) return;
+            store.update(s.workspaceId, (x) => {
+              x.repo = repo;
+              for (const w of x.workers)
+                if (dirtyByWorker.has(w.workerId))
+                  w.repoDirty = dirtyByWorker.get(w.workerId) ?? null;
+            });
+          } catch (e) {
+            console.warn("Control Tower repo hygiene", s.root, e);
+          }
+        }
         if (paseo && scanTick % 2 === 1) {
           await syncProjectSchedules(s.workspaceId, paseo, s.root);
           if (closed) return;
@@ -1010,7 +1291,7 @@ export default function contribute(server: PluginServerContext) {
 
   const timer = setInterval(() => void scan(), 30000);
   console.info(
-    "Control Tower ready: project-scoped RPC, schedule governance, lifecycle and 10 agent tools",
+    `Control Tower ready: project-scoped RPC, schedule governance, lifecycle, intent contracts, verdicts, repo hygiene and ${tools.length} agent tools`,
   );
   return () => {
     closed = true;

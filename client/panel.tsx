@@ -41,6 +41,7 @@ import {
   SectionCard,
   type Colors,
 } from "./ui";
+import { GovernanceSection, SignalsSection } from "./contract";
 
 function shortId(id: string) {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(id) ? id.slice(0, 8) : id;
@@ -289,7 +290,6 @@ function ChiefHeroCard({
       : "值班中";
 
   const turnRatio = chief.turns / Math.max(1, chief.hardTurns);
-  const ageRatio = hoursNum / Math.max(1, chief.maxAgeHours);
   const compactRatio = chief.compactCount / Math.max(1, chief.maxCompacts);
 
   const ratioColor = (r: number) =>
@@ -402,9 +402,9 @@ function ChiefHeroCard({
         <MetricTile
           label="值班时长"
           value={`${hours}h`}
-          sub={`上限 ${chief.maxAgeHours}h`}
-          ratio={ageRatio}
-          barColor={ratioColor(ageRatio)}
+          sub="仅供参考，不触发换班"
+          ratio={0}
+          barColor={colors.accent}
           colors={colors}
         />
         <MetricTile
@@ -436,20 +436,15 @@ function ChiefHeroCard({
             backgroundColor={colors.surface0}
             borderColor={colors.border}
           />
-          <Pill
-            icon="Compass"
-            label={`主假设 ${summary.hypotheses}`}
-            color={colors.foregroundMuted}
-            backgroundColor={colors.surface0}
-            borderColor={colors.border}
-          />
-          <Pill
-            icon="ShieldAlert"
-            label={`未闭环红牌 ${summary.alerts}`}
-            color={summary.alerts ? colors.statusDanger : colors.foregroundMuted}
-            backgroundColor={colors.surface0}
-            borderColor={summary.alerts ? colors.statusDanger : colors.border}
-          />
+          {summary.alerts > 0 && (
+            <Pill
+              icon="ShieldAlert"
+              label={`未闭环红牌 ${summary.alerts}`}
+              color={colors.statusDanger}
+              backgroundColor={colors.surface0}
+              borderColor={colors.statusDanger}
+            />
+          )}
           <Pill
             icon="Clock"
             label={
@@ -1202,8 +1197,10 @@ export function TowerBoard({
       setFields({});
       setPromotingCtx(null);
       setFindingCtx(null);
+      return true;
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -1331,6 +1328,10 @@ export function TowerBoard({
             </View>
           </View>
         )}
+        {chief && (
+          <GovernanceSection s={s} colors={c} busy={busy} run={run} />
+        )}
+        {chief && <SignalsSection s={s} colors={c} />}
 
         {/* 2. Active Workers & Leases */}
         <SectionCard
@@ -1432,22 +1433,16 @@ export function TowerBoard({
           )}
         </SectionCard>
 
-        {/* 3. Primary Hypotheses */}
+        {/* 3. Hypotheses (retired: shown only while old entries remain) */}
+        {s.hypotheses.length > 0 && (
+          <>
         <SectionCard
           icon="Compass"
-          title="当前主假设"
+          title="旧版主假设（已停用，可清理）"
           count={s.hypotheses.length}
           colors={c}
           action={
-            <ActionButton
-              icon="Plus"
-              label="新增 / 更新"
-              compact
-              variant="secondary"
-              disabled={busy}
-              onPress={() => openModal("hypothesis")}
-              colors={c}
-            />
+<View />
           }
         >
           {!s.hypotheses.length ? (
@@ -1570,8 +1565,12 @@ export function TowerBoard({
             </View>
           )}
         </SectionCard>
+          </>
+        )}
 
-        {/* 4. Unresolved Red Alerts */}
+        {/* 4. Red alerts (retired as an agent tool: shown only while any is open) */}
+        {openAlerts.length > 0 && (
+          <>
         <SectionCard
           icon="ShieldAlert"
           title="未闭环红牌"
@@ -1593,15 +1592,7 @@ export function TowerBoard({
                   colors={c}
                 />
               )}
-              <ActionButton
-                icon="Plus"
-                label="新增红牌"
-                compact
-                variant="secondary"
-                disabled={busy}
-                onPress={() => openModal("alert")}
-                colors={c}
-              />
+
             </View>
           }
         >
@@ -1720,6 +1711,8 @@ export function TowerBoard({
             </View>
           )}
         </SectionCard>
+          </>
+        )}
 
         {/* 5. Project Schedules & Patrol Findings */}
         <SectionCard
@@ -2091,6 +2084,76 @@ export function TowerBoard({
               colors={c}
             />
           )}
+          {s.decisions
+            .filter((d) => d.status === "proposed")
+            .map((d) => (
+              <ItemCard
+                key={d.decisionId}
+                colors={c}
+                accentColor={c.statusWarning}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <Pill
+                    label="大管家提议 · 未生效"
+                    color={c.statusWarning}
+                    backgroundColor={c.surface1}
+                    borderColor={c.statusWarning}
+                  />
+                  <Text
+                    style={{
+                      color: c.foreground,
+                      fontSize: 13,
+                      fontWeight: "600",
+                      flex: 1,
+                    }}
+                  >
+                    {d.verdict}
+                  </Text>
+                </View>
+                <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+                  依据：{d.evidence}
+                </Text>
+                <Text style={{ color: c.foreground, fontSize: 13 }}>
+                  禁令：{d.ban}
+                </Text>
+                <View style={{ flexDirection: "row", gap: 8 }}>
+                  <ActionButton
+                    compact
+                    icon="Check"
+                    label="确认生效"
+                    variant="primary"
+                    disabled={busy}
+                    colors={c}
+                    onPress={() =>
+                      void run(
+                        { op: "confirm_decision", decisionId: d.decisionId },
+                        "墓碑已生效",
+                      )
+                    }
+                  />
+                  <ActionButton
+                    compact
+                    label="驳回"
+                    variant="ghost"
+                    disabled={busy}
+                    colors={c}
+                    onPress={() =>
+                      void run(
+                        { op: "reject_decision", decisionId: d.decisionId },
+                        "提议已驳回",
+                      )
+                    }
+                  />
+                </View>
+              </ItemCard>
+            ))}
           {activeDecisions.map((d) => (
             <ItemCard key={d.decisionId} colors={c}>
               <View
@@ -2114,6 +2177,18 @@ export function TowerBoard({
                   <Pill
                     label={d.decisionId}
                     color={c.foregroundMuted}
+                    backgroundColor={c.surface1}
+                    borderColor={c.border}
+                  />
+                  <Pill
+                    label={
+                      d.basis === "user"
+                        ? "你确认"
+                        : d.basis
+                          ? "有判决依据"
+                          : "旧记录 · 无依据"
+                    }
+                    color={d.basis ? c.statusSuccess : c.statusWarning}
                     backgroundColor={c.surface1}
                     borderColor={c.border}
                   />

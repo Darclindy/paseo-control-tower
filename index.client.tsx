@@ -4,7 +4,8 @@ import { Panel, Badge } from "./client/panel";
 import { ChiefHubScreen, ChiefSidebarItem } from "./client/hub";
 import { SettingsPage } from "./client/settings";
 import { installPills } from "./client/pills";
-import { control } from "./shared/contracts";
+import { control, verdictSchema } from "./shared/contracts";
+import { VerdictTimelineItem } from "./client/contract";
 
 export default function contribute(client: PluginClientContext) {
   client.addScreen({
@@ -68,5 +69,19 @@ export default function contribute(client: PluginClientContext) {
       }
     },
   });
-  return installPills(client);
+  // Older apps have no plugin timeline rows; the verdict still reaches the panel and the chat text.
+  const stopVerdict =
+    typeof client.addTimelineRenderer === "function"
+      ? client.addTimelineRenderer({
+          kind: "verdict",
+          version: 1,
+          schema: verdictSchema,
+          Component: VerdictTimelineItem,
+        })
+      : () => {};
+  const stopPills = installPills(client);
+  return () => {
+    stopVerdict();
+    stopPills();
+  };
 }
