@@ -54,6 +54,7 @@ function Editor({
     maxAgeHours: String(initial.maxAgeHours),
     warnTurns: String(initial.warnTurns),
     hardTurns: String(initial.hardTurns),
+    failStreakHalt: String(initial.failStreakHalt),
     maxCompacts: String(initial.maxCompacts),
     chiefPreferences: initial.chiefPreferences,
     auditPaths: initial.auditPaths.join("\n"),
@@ -90,7 +91,7 @@ function Editor({
       notifyChief: values.notifyChief,
       requireContract: values.requireContract,
       reviewerProviderMustDiffer: values.reviewerProviderMustDiffer,
-      failStreakHalt: initial.failStreakHalt,
+      failStreakHalt: Math.max(1, Math.round(Number(values.failStreakHalt)) || 3),
       autoSyncMain: values.autoSyncMain,
       forceRemoteBase: values.forceRemoteBase,
       reviewerProvider: values.reviewerProvider.trim(),
@@ -249,6 +250,12 @@ function Editor({
               hint="关闭时：只有建了契约的轨道受约束，其余轨道照旧。开启后所有轨道都必须先由你锁定契约"
               value={values.requireContract}
               onValueChange={(v) => set({ ...values, requireContract: v })}
+            />
+            <SettingsInput
+              label="连续几次未通过后暂停派单"
+              hint="默认 3。达到次数后该轨道暂停，等你在契约卡片上点「原契约继续」或修订契约；不改契约也能继续"
+              initialValue={values.failStreakHalt}
+              onChangeText={(v) => set({ ...values, failStreakHalt: v })}
             />
             <SettingsSwitch
               label="审查者与执行者必须来自不同模型"

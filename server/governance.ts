@@ -203,7 +203,7 @@ export function assertDispatchAllowed(s: State, track: string, cfg: Config) {
   }
   if (c.halted)
     throw Error(
-      `轨道「${track}」已连续 ${c.failStreak} 次未通过验收，派单已暂停：需要用户在总控台复盘（修订并重新锁定契约，或点「继续」）`,
+      `轨道「${track}」已连续 ${c.failStreak} 次未通过验收，派单已暂停：需要用户在总控台的契约卡片上点「原契约继续」（不必修改契约），或修订后重新锁定`,
     );
   if (!c.locked)
     throw Error(

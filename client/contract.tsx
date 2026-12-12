@@ -284,6 +284,8 @@ function ContractCard({
   onEdit: (form: Form) => void;
 }) {
   const [showAll, setShowAll] = useState(false);
+  // Collapsed by default: on a phone the full text pushes the buttons and the verdict off screen.
+  const [open, setOpen] = useState(false);
   const [review, setReview] = useState<{ commit: string; provider: string } | null>(null);
   const pending = reviewers.filter((r) => !r.verdictId);
   const f = contract.locked;
@@ -339,7 +341,15 @@ function ContractCard({
           />
         )}
       </View>
-      {f && (
+      {f && !open && (
+        <Text
+          numberOfLines={2}
+          style={{ color: colors.foreground, fontSize: 13, lineHeight: 19 }}
+        >
+          {f.goal}
+        </Text>
+      )}
+      {f && open && (
         <View style={{ gap: 6 }}>
           <Label colors={colors} text="目标" />
           <Body colors={colors} text={f.goal} />
@@ -409,11 +419,22 @@ function ContractCard({
             onPress={() => void run({ op: "discard_draft", track: contract.track }, "草稿已丢弃")}
           />
         )}
+        {f && (
+          <ActionButton
+            compact
+            icon={open ? "ChevronUp" : "ChevronDown"}
+            label={open ? "收起契约" : `展开契约（证据 ${f.evidence.length} 条）`}
+            variant="ghost"
+            colors={colors}
+            onPress={() => setOpen(!open)}
+          />
+        )}
         {contract.halted && (
           <ActionButton
             compact
             icon="Play"
-            label="已复盘，原契约继续"
+            label="原契约继续（不用改）"
+            variant="primary"
             colors={colors}
             disabled={busy}
             onPress={() => void run({ op: "resume_contract", track: contract.track }, "已恢复派单")}

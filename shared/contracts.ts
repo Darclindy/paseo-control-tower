@@ -41,7 +41,7 @@ export const configSchema = z
     // Governance: who may define success, who may declare it, and repo hygiene.
     requireContract: z.boolean().default(false),
     reviewerProviderMustDiffer: z.boolean().default(true),
-    failStreakHalt: num.default(2),
+    failStreakHalt: num.default(3),
     autoSyncMain: z.boolean().default(true),
     forceRemoteBase: z.boolean().default(true),
     // provider or provider/model used for reviewers the plugin dispatches.

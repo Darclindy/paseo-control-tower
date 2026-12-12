@@ -1450,7 +1450,7 @@ test("only an independent reviewer can submit a verdict", () => {
   assert.match(instructions(s, "fresh"), /独立审查者[\s\S]*让排序更贴近真实热度/);
 });
 
-test("two failed verdicts halt dispatch until the user reviews; relock is flagged post-fail", () => {
+test("three failed verdicts in a row halt dispatch until the user reviews; relock is flagged post-fail", () => {
   const s = contracted();
   act(s, { op: "lock_contract", track: "t" });
   const fail = {
@@ -1458,10 +1458,11 @@ test("two failed verdicts halt dispatch until the user reviews; relock is flagge
     criteria: [{ evidenceId: "E1", result: "fail", measured: "460", baseline: "461" }],
   };
   verdict(s, fail);
+  verdict(s, fail);
   assert.equal(s.contracts[0].halted, false);
   verdict(s, fail);
   assert.equal(s.contracts[0].halted, true);
-  assert.throws(() => act(s, register), /连续 2 次未通过/);
+  assert.throws(() => act(s, register), /连续 3 次未通过/);
   assert.match(instructions(s, "a"), /派单暂停/);
   // Moving the goalposts after failing is allowed only for the user, and stays visible.
   act(s, { op: "edit_contract", track: "t", fields: { ...fields, goal: "放宽后的目标" } });
