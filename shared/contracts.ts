@@ -46,6 +46,8 @@ export const configSchema = z
     forceRemoteBase: z.boolean().default(true),
     // provider or provider/model used for reviewers the plugin dispatches.
     reviewerProvider: z.string().trim().default(""),
+    // "" = pick the provider's no-prompt mode, so a review never waits on the user.
+    reviewerModeId: z.string().trim().default(""),
   })
   .refine((v) => v.warnTurns <= v.hardTurns, "warnTurns 超过 hardTurns");
 export type Config = z.infer<typeof configSchema>;

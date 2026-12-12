@@ -66,6 +66,7 @@ function Editor({
     autoSyncMain: initial.autoSyncMain,
     forceRemoteBase: initial.forceRemoteBase,
     reviewerProvider: initial.reviewerProvider,
+    reviewerModeId: initial.reviewerModeId,
   });
   const [saving, setSaving] = useState(false);
 
@@ -93,6 +94,7 @@ function Editor({
       autoSyncMain: values.autoSyncMain,
       forceRemoteBase: values.forceRemoteBase,
       reviewerProvider: values.reviewerProvider.trim(),
+      reviewerModeId: values.reviewerModeId.trim(),
     });
     if (!parsed.success) {
       toast.error(
@@ -235,6 +237,12 @@ function Editor({
               hint="总控台派出审查者时使用，写法如 codex/gpt-5.4。留空则由大管家每次指定；须与执行者不同来源"
               initialValue={values.reviewerProvider}
               onChangeText={(v) => set({ ...values, reviewerProvider: v })}
+            />
+            <SettingsInput
+              label="审查者权限模式"
+              hint="留空则自动用该模型的免确认模式（Claude 为 bypassPermissions，其余为 full-access），审查全程不会停下来问你。想收紧可填 auto 等模式名"
+              initialValue={values.reviewerModeId}
+              onChangeText={(v) => set({ ...values, reviewerModeId: v })}
             />
             <SettingsSwitch
               label="没有锁定的契约不能派单"

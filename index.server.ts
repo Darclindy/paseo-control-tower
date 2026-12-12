@@ -24,6 +24,7 @@ import {
   contractOf,
   dedupeFindings,
   providerFamily,
+  unattendedMode,
   reviewBrief,
   verdictText,
   worthWaking,
@@ -486,7 +487,14 @@ export default function contribute(server: PluginServerContext) {
       try {
         const reviewer = await paseo.workspaces
           .ref(callerWorkspaceId)
-          .agents.create({ agentId, config: { provider }, title });
+          .agents.create({
+            agentId,
+            config: {
+              provider,
+              modeId: cfg.reviewerModeId || unattendedMode(provider),
+            },
+            title,
+          });
         await reviewer.send(reviewBrief(c, d));
       } catch (e) {
         store.update(scopeId, (s) => {

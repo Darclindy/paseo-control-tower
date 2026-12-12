@@ -1618,7 +1618,7 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   t.after(stop);
   const sent: { to: string; text: string }[] = [],
     cards: { to: string; item: { kind: string; data: { overall: string } } }[] = [];
-  const created: { agentId: string; provider: string }[] = [];
+  const created: { agentId: string; provider: string; modeId?: string }[] = [];
   const providers: Record<string, string> = { chief: "gemini", worker: "gemini", judge: "codex", twin: "gemini" };
   const ctx = {
     paseo: {
@@ -1641,8 +1641,8 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
         ref: () => ({
           refresh: async () => ({ workspaceDirectory: home }),
           agents: {
-            create: async ({ agentId, config }: { agentId: string; config: { provider: string } }) => {
-              created.push({ agentId, provider: config.provider });
+            create: async ({ agentId, config }: { agentId: string; config: { provider: string; modeId?: string } }) => {
+              created.push({ agentId, provider: config.provider, modeId: config.modeId });
               return {
                 id: agentId,
                 send: async (text: string) => {
@@ -1696,6 +1696,8 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   const pendingSeats = (await rpc({ op: "get_status", data: {} })).state.reviewers;
   assert.deepEqual(pendingSeats.map((r: { verdictId: string | null }) => r.verdictId), [null, null]);
   const judge = created[0].agentId;
+  // Reviewers run without permission prompts, in each provider's own mode.
+  assert.deepEqual(created.map((x) => x.modeId), ["full-access", "bypassPermissions"]);
   // The brief is the contract plus the commit; the Chief's words are fenced off as a pointer.
   const briefText = sent.find((m) => m.to === judge)!.text;
   assert.match(briefText, /abc123[\s\S]*让排序更贴近真实热度[\s\S]*目标本身达成了吗[\s\S]*仅作为去哪里看的线索/);

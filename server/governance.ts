@@ -277,6 +277,13 @@ export interface VerdictInput {
 }
 
 /** provider/model → provider, so "codex/gpt-x" and "codex" compare equal. */
+/** The permission mode in which a provider runs without stopping to ask. */
+export function unattendedMode(provider: string) {
+  return provider.split("/")[0].trim().toLowerCase() === "claude"
+    ? "bypassPermissions"
+    : "full-access";
+}
+
 export function providerFamily(p: string | null | undefined) {
   return (p ?? "").split("/")[0].trim().toLowerCase();
 }
