@@ -665,7 +665,8 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
     op: "prepare_handoff",
     data: { notes: "用户偏好大白话汇报，少堆术语" },
   });
-  assert.match(prepared.brief, /用户偏好大白话汇报/);
+  // The Chief's own notes are kept on record but not written into the brief.
+  assert.doesNotMatch(prepared.brief, /用户偏好大白话汇报/);
   assert.match(prepared.brief, /AGENTS\.md/);
   assert.match(prepared.brief, /health checks 100% green/);
 
@@ -674,6 +675,7 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
     op: "rotate",
     agentId: "chief_1",
     archivePrevious: true,
+    notes: "这是用户亲手写给下一任的话",
   });
   assert.equal(rotated.state.generation, 2);
   assert.equal(rotated.state.previousChiefAgentId, "chief_1");
@@ -692,7 +694,9 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
   const handoffMsg = sent.at(-1)!.text;
   assert.match(handoffMsg, /第 2 任大管家接班指引/);
   assert.match(handoffMsg, /AGENTS\.md/);
-  assert.match(handoffMsg, /用户偏好大白话汇报/);
+  // Only what the user typed at rotation is passed on.
+  assert.match(handoffMsg, /这是用户亲手写给下一任的话/);
+  assert.doesNotMatch(handoffMsg, /用户偏好大白话汇报/);
   assert.match(handoffMsg, /health checks 100% green/);
   assert.doesNotMatch(handoffMsg, /你是本项目的【大管家/);
 
@@ -878,7 +882,7 @@ test("schedule output parser, failed-run merge, and ct_submit_report chief routi
 
   // Active Chief automatically notified with plain-language structured findings!
   const notify = sent.find(
-    (m) => m.agentId === "chief_live" && m.text.includes("定时计划汇报"),
+    (m) => m.agentId === "chief_live" && m.text.includes("定时巡检汇报"),
   );
   assert.ok(notify);
   assert.match(notify!.text, /核心接口延迟略超 2\.5 秒红线/);
@@ -1268,13 +1272,13 @@ test("schedule tiers default to liveness, persist across merges, format tier-awa
   // Role instructions include complexity/blind-spot principle for Chief and tier hints for meta/quality
   const chiefInstr = instructions(s, "a");
   assert.match(chiefInstr, /复杂度与测试盲区/);
-  const metaInstr = instructions(s, "meta_runner", {
+  const patrolInstr = instructions(s, "meta_runner", {
     scheduleId: "sched_meta",
   });
-  assert.match(metaInstr, /独立外部监理/);
-  assert.match(metaInstr, /NO_MATERIAL_CHANGE/);
+  assert.match(patrolInstr, /定时巡检/);
+  assert.doesNotMatch(patrolInstr, /独立外部监理/);
 
-  // formatScheduleAlert differentiates headers, finding caps (4 vs 6), and footers
+  // One kind of patrol alert, whatever tier an old record carries.
   const sixFindings = Array.from({ length: 6 }, (_, i) => ({
     id: `f-${i + 1}`,
     severity: "warning" as const,
@@ -1284,43 +1288,20 @@ test("schedule tiers default to liveness, persist across merges, format tier-awa
     suggestion: "",
     status: "open" as const,
   }));
-  const liveAlert = formatScheduleAlert({
-    name: "health-2h",
-    tier: "liveness",
-    verdict: "WARNING",
-    summary: "延迟升高",
-    findings: sixFindings,
-    reportPath: null,
-    error: null,
-  });
-  assert.match(liveAlert, /活性巡检/);
-  assert.match(liveAlert, /4\. \[warning\/collab·新\] 发现项 4/);
-  assert.doesNotMatch(liveAlert, /5\. \[warning\/collab·新\] 发现项 5/);
-
-  const metaAlert = formatScheduleAlert({
-    name: "meta-audit-3d",
-    tier: "meta",
-    verdict: "WARNING",
-    summary: "连续返工",
-    findings: sixFindings,
-    reportPath: null,
-    error: null,
-  });
-  assert.match(metaAlert, /协作体检/);
-  assert.match(metaAlert, /6\. \[warning\/collab·新\] 发现项 6/);
-  assert.match(metaAlert, /请勿自辩或淡化/);
-
-  const qualityAlert = formatScheduleAlert({
-    name: "spotcheck",
-    tier: "quality",
-    verdict: "WATCH",
-    summary: "头部低质异常",
-    findings: sixFindings.slice(0, 2),
-    reportPath: null,
-    error: null,
-  });
-  assert.match(qualityAlert, /产出抽检/);
-  assert.match(qualityAlert, /请勿淡化或自行搁置/);
+  for (const tier of ["liveness", "meta", "quality"] as const) {
+    const alert = formatScheduleAlert({
+      name: "health-2h",
+      tier,
+      verdict: "WARNING",
+      summary: "延迟升高",
+      findings: sixFindings,
+      reportPath: null,
+      error: null,
+    });
+    assert.match(alert, /定时巡检汇报/);
+    assert.match(alert, /5\. \[warning\/collab·新\] 发现项 5/);
+    assert.doesNotMatch(alert, /6\. \[warning\/collab·新\] 发现项 6/);
+  }
 
   // brief() includes handoffNotes once in the prose header, not duplicated inside JSON
   const handoffText = brief(s, {
@@ -1329,6 +1310,9 @@ test("schedule tiers default to liveness, persist across merges, format tier-awa
   const occurrences = handoffText.split("UNIQUE_INFLIGHT_CONTEXT_NOTE").length - 1;
   assert.equal(occurrences, 1);
   assert.doesNotMatch(handoffText, /"handoffNotes":/);
+  // Notes the outgoing Chief stored for itself are not handed to the successor.
+  s.handoffNotes = "CHIEF_SELF_NOTE";
+  assert.doesNotMatch(brief(s), /CHIEF_SELF_NOTE/);
 });
 
 // ---- Governance: intent contract, verdicts, repo hygiene ----

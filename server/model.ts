@@ -638,16 +638,9 @@ export function instructions(
   if (opts?.scheduleId) {
     const sched = s.schedules.find((x) => x.scheduleId === opts.scheduleId);
     const label = sched?.name ? `${sched.name} (${opts.scheduleId})` : opts.scheduleId;
-    const tierHint =
-      sched?.tier === "meta"
-        ? "- 你处于独立外部监理视角，报告原文会直接呈现在大管家对话中；若近几天无实质提交或协作活动，直接提交 NO_MATERIAL_CHANGE 即可。"
-        : sched?.tier === "quality"
-          ? "- 你负责抽检真实业务/实盘产出，请基于具体头部或边缘样本给出客观结论，不要只报平均指标。"
-          : "";
     return [
       `你是本项目的【定时巡检/审计 Agent】（计划：${label}）。`,
       "- 你属于定时只读/巡检任务，无需调用 ct_register_worker 登记独占租约。",
-      ...(tierHint ? [tierHint] : []),
       "- 完成检查后，请调用 ct_submit_report 提交结构化 JSON 结论（verdict、人话 summary、findings 对象数组 [{ severity, category, title, detail, suggestion }] 与可选 reportPath）。",
       "- findings 的 title / detail / suggestion 请用清晰人话写明“出了什么问题、影响是什么、建议怎么做”；总控台会直接渲染为可编辑卡片并自动通知当前现役大管家，无需手动查找大管家 ID 或读取旧控制文件。",
       ...reviewScope(s),
@@ -952,7 +945,8 @@ export function brief(
       : (options ?? {});
   const prevId = opts.previousChiefAgentId ?? s.previousChiefAgentId ?? undefined;
   const docs = opts.projectDocs ?? [];
-  const notes = (opts.handoffNotes ?? s.handoffNotes ?? "").trim();
+  // The outgoing Chief's own notes are not passed on: the brief is built from recorded facts.
+  const notes = (opts.handoffNotes ?? "").trim();
   const activeWorkers = s.workers.filter((w) => w.status === "active");
   const recentClosedWorkers = s.workers
     .filter((w) => w.status === "closed")
@@ -977,7 +971,7 @@ export function brief(
   return [
     `交接简报（第 ${s.generation || 1} 任大管家接班指引）`,
     "接班后请按序执行：" + steps.map((st, idx) => `${idx + 1}) ${st}`).join("；") + "。",
-    ...(notes ? [`\n【前任 / 用户交接备注】\n${notes}`] : []),
+    ...(notes ? [`\n【用户给你的交接说明】\n${notes}`] : []),
     ...(activeWorkers.length
       ? [
           "⚠️ 注意：下列活跃 Worker 由前任大管家派发，其原始完工回调仍指向前任会话；插件后台巡检会在其状态变化时向你推送提醒，也建议接班后先用 get_agent_activity 核对最新进度。",

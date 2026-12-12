@@ -309,7 +309,7 @@ export default function contribute(server: PluginServerContext) {
         const prevGeneration = snapshot.generation || 1;
         const prevPriorChief = snapshot.previousChiefAgentId;
         const prevNotes = snapshot.handoffNotes;
-        const effectiveNotes = a.notes?.trim() || prevNotes || "";
+        const effectiveNotes = a.notes?.trim() || "";
         const state = store.update(scopeId, (s) => {
           if (s.chief?.agentId !== old.agentId) throw Error("大管家已变更");
           s.generation = nextGen;
@@ -853,7 +853,6 @@ export default function contribute(server: PluginServerContext) {
           ? brief(state, {
               previousChiefAgentId: state.chief?.agentId,
               projectDocs: detectProjectDocs(state.root || resolvedRoot),
-              handoffNotes: state.handoffNotes,
             })
           : undefined,
     };
@@ -964,7 +963,7 @@ export default function contribute(server: PluginServerContext) {
           supersede_decision:
             "Mark an outdated decision tombstone as superseded (keeps audit history intact while removing it from active context and handoff briefs).",
           prepare_handoff:
-            "Generate the structured handoff brief for rotating to a new Chief. Optionally pass concise notes for current in-flight context and next priorities only (persist long-term user preferences in project preferences rather than repeating them in handoff notes).",
+            "Generate the handoff brief for rotating to a new Chief. The brief is built by Control Tower from recorded facts (contracts, verdicts, active workers, repo state); notes you pass are kept for the record but are not sent to your successor.",
           submit_report:
             "Submit a structured JSON patrol/audit report (verdict, plain-language summary, findings: [{ severity, category, title, detail, suggestion }], optional reportPath) to Control Tower. Renders editable finding cards and routes alerts to the active Chief.",
         } as Record<string, string>
