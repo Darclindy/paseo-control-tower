@@ -54,6 +54,7 @@ function Editor({
     maxAgeHours: String(initial.maxAgeHours),
     warnTurns: String(initial.warnTurns),
     hardTurns: String(initial.hardTurns),
+    failStreakHalt: String(initial.failStreakHalt),
     maxCompacts: String(initial.maxCompacts),
     chiefPreferences: initial.chiefPreferences,
     auditPaths: initial.auditPaths.join("\n"),
@@ -66,6 +67,7 @@ function Editor({
     autoSyncMain: initial.autoSyncMain,
     forceRemoteBase: initial.forceRemoteBase,
     reviewerProvider: initial.reviewerProvider,
+    reviewerModeId: initial.reviewerModeId,
   });
   const [saving, setSaving] = useState(false);
 
@@ -89,10 +91,11 @@ function Editor({
       notifyChief: values.notifyChief,
       requireContract: values.requireContract,
       reviewerProviderMustDiffer: values.reviewerProviderMustDiffer,
-      failStreakHalt: initial.failStreakHalt,
+      failStreakHalt: Math.max(1, Math.round(Number(values.failStreakHalt)) || 3),
       autoSyncMain: values.autoSyncMain,
       forceRemoteBase: values.forceRemoteBase,
       reviewerProvider: values.reviewerProvider.trim(),
+      reviewerModeId: values.reviewerModeId.trim(),
     });
     if (!parsed.success) {
       toast.error(
@@ -236,11 +239,23 @@ function Editor({
               initialValue={values.reviewerProvider}
               onChangeText={(v) => set({ ...values, reviewerProvider: v })}
             />
+            <SettingsInput
+              label="审查者权限模式"
+              hint="留空则自动用该模型的免确认模式（Claude 为 bypassPermissions，其余为 full-access），审查全程不会停下来问你。想收紧可填 auto 等模式名"
+              initialValue={values.reviewerModeId}
+              onChangeText={(v) => set({ ...values, reviewerModeId: v })}
+            />
             <SettingsSwitch
               label="没有锁定的契约不能派单"
               hint="关闭时：只有建了契约的轨道受约束，其余轨道照旧。开启后所有轨道都必须先由你锁定契约"
               value={values.requireContract}
               onValueChange={(v) => set({ ...values, requireContract: v })}
+            />
+            <SettingsInput
+              label="连续几次未通过后暂停派单"
+              hint="默认 3。达到次数后该轨道暂停，等你在契约卡片上点「原契约继续」或修订契约；不改契约也能继续"
+              initialValue={values.failStreakHalt}
+              onChangeText={(v) => set({ ...values, failStreakHalt: v })}
             />
             <SettingsSwitch
               label="审查者与执行者必须来自不同模型"

@@ -97,46 +97,19 @@ function policyLabel(p: NotifyPolicy) {
       : "异常提醒大管家";
 }
 
-function tierMeta(tier: ScheduleTier | undefined, colors: Colors) {
-  if (tier === "meta")
-    return { label: "协作体检", color: colors.accent, icon: "Compass" as const };
-  if (tier === "quality")
-    return {
-      label: "产出抽检",
-      color: colors.statusWarning,
-      icon: "Search" as const,
-    };
-  return {
-    label: "活性巡检",
-    color: colors.foregroundMuted,
-    icon: "Activity" as const,
-  };
+function tierMeta(_tier: ScheduleTier | undefined, colors: Colors) {
+  return { label: "巡检", color: colors.foregroundMuted, icon: "Activity" as const };
 }
 
-const SCHEDULE_PRESETS: Record<
-  ScheduleTier,
-  { name: string; cron: string; notifyPolicy: NotifyPolicy; prompt: string }
-> = {
+const SCHEDULE_PRESETS: {
+  liveness: { name: string; cron: string; notifyPolicy: NotifyPolicy; prompt: string };
+} = {
   liveness: {
     name: "liveness-health-2h",
     cron: "0 */2 * * *",
     notifyPolicy: "on_issue",
     prompt:
       "执行本项目只读活性巡检（严禁修改任何代码、配置或线上资源）：核对核心服务存活、错误率/5xx、关键接口延迟与数据新鲜度（请按本项目补充具体检查端点或日志命令）。若因认证过期等观测工具故障导致无法采样，请在 findings 中单独标明工具/凭据异常，避免与业务故障混淆。完成后调用 ct_submit_report。",
-  },
-  quality: {
-    name: "output-quality-spotcheck",
-    cron: "0 10,18 * * *",
-    notifyPolicy: "on_issue",
-    prompt:
-      "以挑刺的真实用户与对抗视角，只读抽检本项目最新一批真实产出（【请补充本项目的只读样本拉取命令或接口】）。不要只报平均指标——直接肉眼查看头部与边缘切片，重点排查：头部有没有不该出现的低质/重复/异常垄断项、与近期基线相比有无反常漂移、最容易被用户吐槽或钻空子的点是什么。附上具体样本证据并调用 ct_submit_report。",
-  },
-  meta: {
-    name: "meta-collab-audit-3d",
-    cron: "0 11 */3 * *",
-    notifyPolicy: "on_issue",
-    prompt:
-      "以零上下文独立外部监理视角，只读复盘本项目最近 3 天的协作历史与仓库状态：调用 ct_get_status(verbose=true)、list_agents 并抽查近期大管家关键轮次，同时查看 git log、git status 与 git worktree list。若近 3 天无实质提交或协作活动，直接上报 NO_MATERIAL_CHANGE。否则不留情面地指出最值得警惕的 2–4 个问题（重点留意：是否出现连续返工或补丁叠补丁、关键复杂度或测试盲区是否被淡化、现有巡检是否存在盲区、是否存在僵尸 worktree 或长期未同步的脏工作区），最后调用 ct_submit_report。",
   },
 };
 
@@ -653,9 +626,6 @@ function ScheduleCard({
   onAck,
   onOpenReport,
   onOpenAgent,
-  onAddFinding,
-  onEditFinding,
-  onPromoteFinding,
   onSetFindingStatus,
   onDeleteFinding,
 }: {
@@ -669,9 +639,6 @@ function ScheduleCard({
   onAck: () => void;
   onOpenReport?: (path: string) => void;
   onOpenAgent?: (agentId: string) => void;
-  onAddFinding: () => void;
-  onEditFinding: (f: ScheduleFinding) => void;
-  onPromoteFinding: (f: ScheduleFinding) => void;
   onSetFindingStatus: (findingId: string, status: FindingStatus) => void;
   onDeleteFinding: (findingId: string) => void;
 }) {
@@ -868,15 +835,6 @@ function ScheduleCard({
               >
                 {`结构化巡检发现（${rep.findings.length} · ${rep.source === "tool" ? "JSON 上报" : "自动解析"}）`}
               </Text>
-              <ActionButton
-                icon="Plus"
-                label="添加发现"
-                compact
-                variant="ghost"
-                disabled={busy}
-                onPress={onAddFinding}
-                colors={colors}
-              />
             </View>
 
             {rep.findings.map((f) => {
@@ -1001,26 +959,8 @@ function ScheduleCard({
                       justifyContent: "flex-end",
                     }}
                   >
-                    <ActionButton
-                      icon="Pencil"
-                      label="编辑"
-                      compact
-                      variant="ghost"
-                      disabled={busy}
-                      onPress={() => onEditFinding(f)}
-                      colors={colors}
-                    />
                     {f.status === "open" && (
                       <>
-                        <ActionButton
-                          icon="ShieldAlert"
-                          label="转红牌"
-                          compact
-                          variant="secondary"
-                          disabled={busy}
-                          onPress={() => onPromoteFinding(f)}
-                          colors={colors}
-                        />
                         <ActionButton
                           icon="Check"
                           label="已解决"
@@ -1128,15 +1068,13 @@ function ScheduleCard({
 
 type ModalKind =
   | ""
-  | "hypothesis"
-  | "alert"
   | "decision"
   | "supersede"
   | "auditPaths"
   | "preferences"
   | "rotate"
   | "schedule"
-  | "finding";
+  ;
 
 export function TowerBoard({
   workspaceId,
@@ -1162,27 +1100,13 @@ export function TowerBoard({
   const [busy, setBusy] = useState(false);
   const [modal, setModal] = useState<ModalKind>("");
   const [fields, setFields] = useState<Record<string, string>>({});
-  const [alertSeverity, setAlertSeverity] = useState<"critical" | "warning">(
-    "critical",
-  );
   const [schedulePolicy, setSchedulePolicy] = useState<NotifyPolicy>("on_issue");
   const [scheduleTier, setScheduleTier] = useState<ScheduleTier>("liveness");
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(
     null,
   );
-  const [findingCtx, setFindingCtx] = useState<{
-    scheduleId: string;
-    findingId: string | null;
-  } | null>(null);
-  const [findingSeverity, setFindingSeverity] =
-    useState<FindingSeverity>("warning");
-  const [promotingCtx, setPromotingCtx] = useState<{
-    scheduleId: string;
-    findingId: string;
-  } | null>(null);
   const [archivePrevChief, setArchivePrevChief] = useState(false);
   const [showClosedWorkers, setShowClosedWorkers] = useState(false);
-  const [showResolvedAlerts, setShowResolvedAlerts] = useState(false);
   const [showSupersededDecisions, setShowSupersededDecisions] = useState(false);
   const [supersedingId, setSupersedingId] = useState<string | null>(null);
 
@@ -1195,8 +1119,6 @@ export function TowerBoard({
       toast.show(successMsg, { variant: "success" });
       setModal("");
       setFields({});
-      setPromotingCtx(null);
-      setFindingCtx(null);
       return true;
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
@@ -1207,9 +1129,7 @@ export function TowerBoard({
   }
 
   function openModal(kind: ModalKind, initial: Record<string, string> = {}) {
-    setPromotingCtx(null);
     setFields(initial);
-    setAlertSeverity("critical");
     setModal(kind);
   }
 
@@ -1229,7 +1149,6 @@ export function TowerBoard({
   const activeWorkers = s.workers.filter((w) => w.status === "active");
   const closedWorkers = s.workers.filter((w) => w.status === "closed");
   const openAlerts = s.redAlerts.filter((a) => a.status === "open");
-  const resolvedAlerts = s.redAlerts.filter((a) => a.status === "resolved");
   const activeDecisions = s.decisions.filter((d) => d.status === "active");
   const supersededDecisions = s.decisions.filter(
     (d) => d.status === "superseded",
@@ -1273,7 +1192,7 @@ export function TowerBoard({
             }
             onRotate={() => {
               setArchivePrevChief(false);
-              openModal("rotate", { notes: s.handoffNotes || "" });
+              openModal("rotate", { notes: "" });
             }}
             onResign={() =>
               void run({ op: "off", agentId: chief.agentId }, "大管家已卸任")
@@ -1329,7 +1248,17 @@ export function TowerBoard({
           </View>
         )}
         {chief && (
-          <GovernanceSection s={s} colors={c} busy={busy} run={run} />
+          <GovernanceSection
+            s={s}
+            colors={c}
+            busy={busy}
+            run={run}
+            onOpenAgent={
+              navigation
+                ? (agentId) => navigation.openAgent({ agentId })
+                : undefined
+            }
+          />
         )}
         {chief && <SignalsSection s={s} colors={c} />}
 
@@ -1433,285 +1362,32 @@ export function TowerBoard({
           )}
         </SectionCard>
 
-        {/* 3. Hypotheses (retired: shown only while old entries remain) */}
-        {s.hypotheses.length > 0 && (
-          <>
-        <SectionCard
-          icon="Compass"
-          title="旧版主假设（已停用，可清理）"
-          count={s.hypotheses.length}
-          colors={c}
-          action={
-<View />
-          }
-        >
-          {!s.hypotheses.length ? (
-            <EmptyBox
-              text="暂无主假设"
-              hint="为每条核心赛道登记主假设与明确的证伪条件，防止研发偏航。"
-              colors={c}
-            />
-          ) : (
-            <View
-              style={{
-                flexDirection: layout.compact ? "column" : "row",
-                flexWrap: "wrap",
-                gap: 10,
-              }}
-            >
-              {s.hypotheses.map((h) => (
-                <ItemCard
-                  key={JSON.stringify([h.track, h.key])}
-                  colors={c}
-                  accentColor={c.accent}
-                  style={layout.compact ? undefined : { flex: 1, minWidth: 300 }}
-                >
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                    }}
-                  >
-                    <Pill
-                      label={`${h.track} / ${h.key}`}
-                      color={c.accent}
-                      backgroundColor={c.surface1}
-                      borderColor={c.border}
-                    />
-                    <View style={{ flexDirection: "row", gap: 4 }}>
-                      <ActionButton
-                        icon="Pencil"
-                        label="编辑"
-                        compact
-                        variant="ghost"
-                        disabled={busy}
-                        onPress={() =>
-                          openModal("hypothesis", {
-                            track: h.track,
-                            key: h.key,
-                            claim: h.claim,
-                            killCriteria: h.killCriteria,
-                          })
-                        }
-                        colors={c}
-                      />
-                      <ActionButton
-                        icon="Trash2"
-                        label="移除"
-                        compact
-                        variant="danger"
-                        disabled={busy}
-                        onPress={() =>
-                          void run(
-                            {
-                              op: "manage_hypothesis",
-                              data: {
-                                action: "remove",
-                                track: h.track,
-                                key: h.key,
-                              },
-                            },
-                            "已移除主假设",
-                          )
-                        }
-                        colors={c}
-                      />
-                    </View>
-                  </View>
-
-                  <Text
-                    style={{
-                      color: c.foreground,
-                      fontSize: 13,
-                      lineHeight: 20,
-                    }}
-                  >
-                    {h.claim}
-                  </Text>
-
-                  <View
-                    style={{
-                      backgroundColor: c.surface1,
-                      borderColor: c.border,
-                      borderWidth: 1,
-                      borderRadius: 8,
-                      padding: 10,
-                      gap: 4,
-                    }}
-                  >
-                    <Text
-                      style={{
-                        color: c.statusWarning,
-                        fontSize: 11,
-                        fontWeight: "700",
-                      }}
-                    >
-                      证伪条件（Kill Criteria）
-                    </Text>
-                    <Text
-                      style={{
-                        color: c.foregroundMuted,
-                        fontSize: 12,
-                        lineHeight: 18,
-                      }}
-                    >
-                      {h.killCriteria}
-                    </Text>
-                  </View>
-                </ItemCard>
-              ))}
-            </View>
-          )}
-        </SectionCard>
-          </>
-        )}
-
-        {/* 4. Red alerts (retired as an agent tool: shown only while any is open) */}
+        {/* 3. Legacy red alerts: the feature is retired; what is left can be cleared in one go. */}
         {openAlerts.length > 0 && (
-          <>
-        <SectionCard
-          icon="ShieldAlert"
-          title="未闭环红牌"
-          count={openAlerts.length}
-          colors={c}
-          action={
-            <View style={{ flexDirection: "row", gap: 8 }}>
-              {resolvedAlerts.length > 0 && (
-                <ActionButton
-                  icon={showResolvedAlerts ? "ChevronUp" : "CheckCircle2"}
-                  label={
-                    showResolvedAlerts
-                      ? "收起已解决"
-                      : `已解决 (${resolvedAlerts.length})`
-                  }
-                  compact
-                  variant="secondary"
-                  onPress={() => setShowResolvedAlerts(!showResolvedAlerts)}
-                  colors={c}
-                />
-              )}
-
+          <ItemCard colors={c} accentColor={c.statusWarning}>
+            <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>
+              旧版红牌 {openAlerts.length} 条未闭环（该功能已停用）
+            </Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+              {openAlerts
+                .slice(0, 5)
+                .map((a) => a.summary)
+                .join("；")}
+              {openAlerts.length > 5 ? " …" : ""}
+            </Text>
+            <View style={{ flexDirection: "row" }}>
+              <ActionButton
+                compact
+                icon="Check"
+                label="全部标记为已解决"
+                disabled={busy}
+                colors={c}
+                onPress={() =>
+                  void run({ op: "resolve_all_alerts" }, "旧红牌已全部归档")
+                }
+              />
             </View>
-          }
-        >
-          {!openAlerts.length && (
-            <EmptyBox text="当前无未闭环红牌，系统运行正常。" colors={c} />
-          )}
-          {openAlerts.map((a) => {
-            const isCritical = a.severity === "critical";
-            const tone = isCritical ? c.statusDanger : c.statusWarning;
-            return (
-              <ItemCard key={a.alertId} colors={c} accentColor={tone}>
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 6,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <Pill
-                      icon={isCritical ? "AlertOctagon" : "AlertTriangle"}
-                      label={isCritical ? "严重" : "警告"}
-                      color={tone}
-                      backgroundColor={c.surface1}
-                      borderColor={tone}
-                    />
-                    <Pill
-                      label={a.source}
-                      color={c.foreground}
-                      backgroundColor={c.surface1}
-                      borderColor={c.border}
-                    />
-                    <Pill
-                      label={shortId(a.alertId)}
-                      color={c.foregroundMuted}
-                      backgroundColor={c.surface1}
-                      borderColor={c.border}
-                    />
-                    <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-                      {`${formatAge(a.openedAtUtc)}前`}
-                    </Text>
-                  </View>
-
-                  <ActionButton
-                    icon="Check"
-                    label="标记已解决"
-                    compact
-                    variant="secondary"
-                    disabled={busy}
-                    onPress={() =>
-                      void run(
-                        {
-                          op: "manage_alert",
-                          data: { action: "resolve", alertId: a.alertId },
-                        },
-                        "红牌已标记解决",
-                      )
-                    }
-                    colors={c}
-                  />
-                </View>
-
-                <Text
-                  style={{
-                    color: c.foreground,
-                    fontSize: 13,
-                    lineHeight: 20,
-                  }}
-                >
-                  {a.summary}
-                </Text>
-              </ItemCard>
-            );
-          })}
-          {showResolvedAlerts && resolvedAlerts.length > 0 && (
-            <View style={{ gap: 8, marginTop: 4 }}>
-              <Text
-                style={{
-                  color: c.foregroundMuted,
-                  fontSize: 12,
-                  fontWeight: "600",
-                }}
-              >
-                最近已解决红牌
-              </Text>
-              {resolvedAlerts
-                .slice()
-                .reverse()
-                .slice(0, 8)
-                .map((a) => (
-                  <View
-                    key={a.alertId}
-                    style={{
-                      backgroundColor: c.surface0,
-                      borderColor: c.border,
-                      borderWidth: 1,
-                      borderRadius: 8,
-                      padding: 10,
-                      gap: 3,
-                    }}
-                  >
-                    <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-                      {`✅ [${shortId(a.alertId)}] ${a.source} · ${a.summary}`}
-                    </Text>
-                  </View>
-                ))}
-            </View>
-          )}
-        </SectionCard>
-          </>
+          </ItemCard>
         )}
 
         {/* 5. Project Schedules & Patrol Findings */}
@@ -1828,32 +1504,6 @@ export function TowerBoard({
                   ? (agentId) => navigation.openAgent({ agentId })
                   : undefined
               }
-              onAddFinding={() => {
-                setFindingCtx({ scheduleId: sc.scheduleId, findingId: null });
-                setFindingSeverity("warning");
-                openModal("finding", { category: "ops" });
-              }}
-              onEditFinding={(f) => {
-                setFindingCtx({ scheduleId: sc.scheduleId, findingId: f.id });
-                setFindingSeverity(f.severity);
-                openModal("finding", {
-                  category: f.category,
-                  title: f.title,
-                  detail: f.detail,
-                  suggestion: f.suggestion,
-                });
-              }}
-              onPromoteFinding={(f) => {
-                setPromotingCtx({ scheduleId: sc.scheduleId, findingId: f.id });
-                setFields({
-                  source: sc.name || sc.scheduleId,
-                  summary: f.detail ? `${f.title}：${f.detail}` : f.title,
-                });
-                setAlertSeverity(
-                  f.severity === "critical" ? "critical" : "warning",
-                );
-                setModal("alert");
-              }}
               onSetFindingStatus={(findingId, status) =>
                 void run(
                   {
@@ -1889,7 +1539,9 @@ export function TowerBoard({
           ))}
         </SectionCard>
 
-        {/* 6. External Audit Reports */}
+        {/* 6. External audit reports: only for projects that actually track report files */}
+        {(s.auditPaths.length > 0 || s.auditFiles.length > 0) && (
+          <>
         <SectionCard
           icon="ClipboardCheck"
           title="外部审计报告"
@@ -2040,6 +1692,8 @@ export function TowerBoard({
             );
           })}
         </SectionCard>
+          </>
+        )}
 
         {/* 7. Immutable Decisions (Tombstones) */}
         <SectionCard
@@ -2368,8 +2022,9 @@ export function TowerBoard({
           )}
         </SectionCard>
 
-        {/* 8. User Preferences & Dispatch Biases (Two-Tier) */}
-        <SectionCard
+        {/* 8. Preferences: shown once something is configured (global ones live in plugin settings) */}
+        {(Boolean(hostPreferences) || Boolean(s.projectPreferences)) && (
+          <SectionCard
           icon="SlidersHorizontal"
           title="大管家偏好与派单倾向"
           colors={c}
@@ -2481,6 +2136,7 @@ export function TowerBoard({
             </View>
           )}
         </SectionCard>
+        )}
 
         {/* Footer Scope Bar */}
         <View
@@ -2506,212 +2162,7 @@ export function TowerBoard({
       </View>
 
       {/* Modals */}
-      <Modal
-        title="新增 / 更新主假设"
-        open={modal === "hypothesis"}
-        onOpenChange={(open) => !open && setModal("")}
-      >
-        <Modal.Content>
-          <FormField
-            label="赛道（Track）"
-            placeholder="例如 backend / frontend / ops"
-            value={fields.track ?? ""}
-            onChangeText={(v) => setFields({ ...fields, track: v })}
-            colors={c}
-          />
-          <FormField
-            label="标识（Key）"
-            placeholder="例如 core-primary"
-            value={fields.key ?? ""}
-            onChangeText={(v) => setFields({ ...fields, key: v })}
-            colors={c}
-          />
-          <FormField
-            label="核心假设"
-            placeholder="简明陈述当前押注的核心假设"
-            multiline
-            value={fields.claim ?? ""}
-            onChangeText={(v) => setFields({ ...fields, claim: v })}
-            colors={c}
-          />
-          <FormField
-            label="证伪条件（Kill Criteria）"
-            placeholder="满足什么量化/实证条件即正式证伪并冻结"
-            multiline
-            value={fields.killCriteria ?? ""}
-            onChangeText={(v) => setFields({ ...fields, killCriteria: v })}
-            colors={c}
-          />
-          <View
-            style={{
-              flexDirection: "row",
-              justifyContent: "flex-end",
-              gap: 8,
-              marginTop: 6,
-            }}
-          >
-            <ActionButton
-              label="取消"
-              variant="secondary"
-              onPress={() => setModal("")}
-              colors={c}
-            />
-            <ActionButton
-              icon="Check"
-              label="保存假设"
-              variant="primary"
-              disabled={busy}
-              onPress={() =>
-                void run({
-                  op: "manage_hypothesis",
-                  data: {
-                    action: "set",
-                    track: fields.track,
-                    key: fields.key,
-                    claim: fields.claim,
-                    killCriteria: fields.killCriteria,
-                  },
-                })
-              }
-              colors={c}
-            />
-          </View>
-        </Modal.Content>
-      </Modal>
 
-      <Modal
-        title="新增红牌告警"
-        open={modal === "alert"}
-        onOpenChange={(open) => !open && setModal("")}
-      >
-        <Modal.Content>
-          <View style={{ gap: 6 }}>
-            <Text
-              style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}
-            >
-              严重等级
-            </Text>
-            <View style={{ flexDirection: "row", gap: 8 }}>
-              {(
-                [
-                  ["critical", "严重（Critical）", c.statusDanger],
-                  ["warning", "警告（Warning）", c.statusWarning],
-                ] as const
-              ).map(([sev, label, tone]) => {
-                const selected = alertSeverity === sev;
-                return (
-                  <Pressable
-                    key={sev}
-                    accessibilityRole="button"
-                    onPress={() => setAlertSeverity(sev)}
-                    style={{
-                      flex: 1,
-                      paddingVertical: 8,
-                      paddingHorizontal: 12,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: selected ? tone : c.border,
-                      backgroundColor: selected ? c.surface2 : c.surface0,
-                      alignItems: "center",
-                    }}
-                  >
-                    <Text
-                      style={{
-                        color: selected ? tone : c.foregroundMuted,
-                        fontSize: 13,
-                        fontWeight: selected ? "700" : "500",
-                      }}
-                    >
-                      {label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
-          <FormField
-            label="红牌编号（可选）"
-            placeholder="例如 ALERT-API-LATENCY，留空自动生成"
-            value={fields.alertId ?? ""}
-            onChangeText={(v) => setFields({ ...fields, alertId: v })}
-            colors={c}
-          />
-          <FormField
-            label="来源"
-            placeholder="例如 audit-daily / ops / manual"
-            value={fields.source ?? ""}
-            onChangeText={(v) => setFields({ ...fields, source: v })}
-            colors={c}
-          />
-          <FormField
-            label="问题描述"
-            placeholder="清晰描述阻塞风险与必须满足的闭环条件"
-            multiline
-            value={fields.summary ?? ""}
-            onChangeText={(v) => setFields({ ...fields, summary: v })}
-            colors={c}
-          />
-          <View
-            style={{
-              flexDirection: "row",
-              justifyContent: "flex-end",
-              gap: 8,
-              marginTop: 6,
-            }}
-          >
-            <ActionButton
-              label="取消"
-              variant="secondary"
-              onPress={() => setModal("")}
-              colors={c}
-            />
-            <ActionButton
-              icon="ShieldAlert"
-              label={promotingCtx ? "确认转为红牌" : "提交红牌"}
-              variant="primary"
-              disabled={busy}
-              onPress={() => {
-                if (promotingCtx) {
-                  void run(
-                    {
-                      op: "manage_schedule",
-                      data: {
-                        action: "promote_finding",
-                        scheduleId: promotingCtx.scheduleId,
-                        findingId: promotingCtx.findingId,
-                        severity: alertSeverity,
-                        ...(fields.alertId?.trim()
-                          ? { alertId: fields.alertId.trim() }
-                          : {}),
-                        source: fields.source,
-                        summary: fields.summary,
-                      },
-                    },
-                    "已转为红牌并关联追踪",
-                  );
-                } else {
-                  void run(
-                    {
-                      op: "manage_alert",
-                      data: {
-                        action: "open",
-                        severity: alertSeverity,
-                        ...(fields.alertId?.trim()
-                          ? { alertId: fields.alertId.trim() }
-                          : {}),
-                        source: fields.source,
-                        summary: fields.summary,
-                      },
-                    },
-                    "已开出红牌",
-                  );
-                }
-              }}
-              colors={c}
-            />
-          </View>
-        </Modal.Content>
-      </Modal>
 
       <Modal
         title="记录不可推翻决策（墓碑）"
@@ -2926,7 +2377,7 @@ export function TowerBoard({
             新任大管家将自动继承当前模型/思考档位与权限模式，获取全量台账、最近已收官 Worker 摘要，并引导先精读项目规范文档（如 AGENTS.md）。
           </Text>
           <FormField
-            label="交接备注（可选，会随简报置顶传给新大管家）"
+            label="你给下一任的话（可选；上一任自己写的备注不会传下去）"
             placeholder="例如：汇报请用大白话少堆术语；已口头授权某项发版；优先关注某赛道…"
             multiline
             value={fields.notes ?? ""}
@@ -3011,74 +2462,6 @@ export function TowerBoard({
       >
         <Modal.Content>
           <View style={{ gap: 6 }}>
-            <Text
-              style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}
-            >
-              巡检层级
-            </Text>
-            <View style={{ flexDirection: "row", gap: 6 }}>
-              {(
-                [
-                  ["liveness", "活性巡检"],
-                  ["quality", "产出抽检"],
-                  ["meta", "协作体检"],
-                ] as const
-              ).map(([tier, label]) => {
-                const selected = scheduleTier === tier;
-                return (
-                  <Pressable
-                    key={tier}
-                    accessibilityRole="button"
-                    onPress={() => {
-                      setScheduleTier(tier);
-                      if (!editingScheduleId) {
-                        const preset = SCHEDULE_PRESETS[tier];
-                        const isPresetPrompt =
-                          !fields.prompt?.trim() ||
-                          Object.values(SCHEDULE_PRESETS).some(
-                            (p) => p.prompt === fields.prompt,
-                          );
-                        const isPresetName =
-                          !fields.name?.trim() ||
-                          Object.values(SCHEDULE_PRESETS).some(
-                            (p) => p.name === fields.name,
-                          );
-                        setSchedulePolicy(preset.notifyPolicy);
-                        setFields({
-                          ...fields,
-                          name: isPresetName ? preset.name : fields.name,
-                          cron: preset.cron,
-                          timezone: fields.timezone || "Asia/Shanghai",
-                          prompt: isPresetPrompt
-                            ? preset.prompt
-                            : fields.prompt,
-                        });
-                      }
-                    }}
-                    style={{
-                      flex: 1,
-                      paddingVertical: 7,
-                      paddingHorizontal: 8,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: selected ? c.accent : c.border,
-                      backgroundColor: selected ? c.surface2 : c.surface0,
-                      alignItems: "center",
-                    }}
-                  >
-                    <Text
-                      style={{
-                        color: selected ? c.accent : c.foregroundMuted,
-                        fontSize: 12,
-                        fontWeight: selected ? "700" : "500",
-                      }}
-                    >
-                      {label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
             <View
               style={{
                 flexDirection: "row",
@@ -3095,11 +2478,7 @@ export function TowerBoard({
                   flex: 1,
                 }}
               >
-                {scheduleTier === "meta"
-                  ? "外部监理视角：建议执行模型选择与大管家不同的模型家族，避免同源盲区"
-                  : scheduleTier === "quality"
-                    ? "肉眼抽检真实产出头部与边缘样本，报告原文会直接呈现在大管家对话中"
-                    : "高频盯系统存活、延迟与错误率，发现异常自动路由大管家处置"}
+                只读巡检；发现由总控台按历史去重后再通知大管家
               </Text>
               {!editingScheduleId && (
                 <ActionButton
@@ -3108,7 +2487,7 @@ export function TowerBoard({
                   compact
                   variant="secondary"
                   onPress={() => {
-                    const preset = SCHEDULE_PRESETS[scheduleTier];
+                    const preset = SCHEDULE_PRESETS.liveness;
                     setSchedulePolicy(preset.notifyPolicy);
                     setFields({
                       ...fields,
@@ -3270,134 +2649,7 @@ export function TowerBoard({
           </View>
         </Modal.Content>
       </Modal>
-      <Modal
-        title={findingCtx?.findingId ? "编辑巡检发现卡片" : "添加巡检发现卡片"}
-        open={modal === "finding" && Boolean(findingCtx)}
-        onOpenChange={(open) => !open && setModal("")}
-      >
-        <Modal.Content>
-          <View style={{ gap: 6 }}>
-            <Text
-              style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}
-            >
-              严重级别
-            </Text>
-            <View style={{ flexDirection: "row", gap: 6 }}>
-              {(
-                [
-                  ["critical", "严重", c.statusDanger],
-                  ["warning", "警告", c.statusWarning],
-                  ["info", "提示", c.accent],
-                ] as const
-              ).map(([sev, label, tone]) => {
-                const selected = findingSeverity === sev;
-                return (
-                  <Pressable
-                    key={sev}
-                    accessibilityRole="button"
-                    onPress={() => setFindingSeverity(sev)}
-                    style={{
-                      flex: 1,
-                      paddingVertical: 7,
-                      paddingHorizontal: 8,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: selected ? tone : c.border,
-                      backgroundColor: selected ? c.surface2 : c.surface0,
-                      alignItems: "center",
-                    }}
-                  >
-                    <Text
-                      style={{
-                        color: selected ? tone : c.foregroundMuted,
-                        fontSize: 12,
-                        fontWeight: selected ? "700" : "500",
-                      }}
-                    >
-                      {label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
-          <FormField
-            label="分类标签"
-            placeholder="例如 ops / strategy / data / general"
-            value={fields.category ?? ""}
-            onChangeText={(v) => setFields({ ...fields, category: v })}
-            colors={c}
-          />
-          <FormField
-            label="问题标题（人话概括）"
-            placeholder="例如：每日定时备份任务执行失败"
-            value={fields.title ?? ""}
-            onChangeText={(v) => setFields({ ...fields, title: v })}
-            colors={c}
-          />
-          <FormField
-            label="详细说明（背景与影响）"
-            placeholder="例如：最新加密备份仍停留在昨天，已超 24 小时"
-            multiline
-            value={fields.detail ?? ""}
-            onChangeText={(v) => setFields({ ...fields, detail: v })}
-            colors={c}
-          />
-          <FormField
-            label="建议动作"
-            placeholder="例如：在终端手动执行备份脚本排查报错原因"
-            multiline
-            value={fields.suggestion ?? ""}
-            onChangeText={(v) => setFields({ ...fields, suggestion: v })}
-            colors={c}
-          />
-          <View
-            style={{
-              flexDirection: "row",
-              justifyContent: "flex-end",
-              gap: 8,
-              marginTop: 6,
-            }}
-          >
-            <ActionButton
-              label="取消"
-              variant="secondary"
-              onPress={() => setModal("")}
-              colors={c}
-            />
-            <ActionButton
-              icon="Check"
-              label="保存发现"
-              variant="primary"
-              disabled={busy || !findingCtx}
-              onPress={() => {
-                if (!findingCtx) return;
-                void run(
-                  {
-                    op: "manage_schedule",
-                    data: {
-                      action: "upsert_finding",
-                      scheduleId: findingCtx.scheduleId,
-                      finding: {
-                        ...(findingCtx.findingId
-                          ? { id: findingCtx.findingId }
-                          : {}),
-                        severity: findingSeverity,
-                        category: fields.category?.trim() || "general",
-                        title: fields.title,
-                        detail: fields.detail ?? "",
-                        suggestion: fields.suggestion ?? "",
-                      },
-                    },
-                  },
-                  "巡检发现已保存",
-                );
-              }}
-              colors={c}
-            />
-          </View>
-        </Modal.Content>
-      </Modal>
+
       <Modal
         title="配置本项目大管家偏好"
         open={modal === "preferences"}

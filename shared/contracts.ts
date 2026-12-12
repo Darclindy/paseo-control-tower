@@ -41,11 +41,13 @@ export const configSchema = z
     // Governance: who may define success, who may declare it, and repo hygiene.
     requireContract: z.boolean().default(false),
     reviewerProviderMustDiffer: z.boolean().default(true),
-    failStreakHalt: num.default(2),
+    failStreakHalt: num.default(3),
     autoSyncMain: z.boolean().default(true),
     forceRemoteBase: z.boolean().default(true),
     // provider or provider/model used for reviewers the plugin dispatches.
     reviewerProvider: z.string().trim().default(""),
+    // "" = pick the provider's no-prompt mode, so a review never waits on the user.
+    reviewerModeId: z.string().trim().default(""),
   })
   .refine((v) => v.warnTurns <= v.hardTurns, "warnTurns 超过 hardTurns");
 export type Config = z.infer<typeof configSchema>;
@@ -477,6 +479,7 @@ export const toolInputs = {
 };
 // User-only contract operations: reachable from the panel RPC, never exposed as agent tools.
 export const userOnlyOps = [
+  "resolve_all_alerts",
   "register_reviewer",
   "confirm_decision",
   "reject_decision",
@@ -509,6 +512,7 @@ export const actionSchema = z.discriminatedUnion("op", [
   }),
   z.object({ op: z.literal("restore_decision"), decisionId: str }),
   z.object({ op: z.literal("confirm_decision"), decisionId: str }),
+  z.object({ op: z.literal("resolve_all_alerts") }),
   z.object({
     op: z.literal("register_reviewer"),
     reviewer: z.object({

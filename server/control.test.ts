@@ -665,7 +665,8 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
     op: "prepare_handoff",
     data: { notes: "用户偏好大白话汇报，少堆术语" },
   });
-  assert.match(prepared.brief, /用户偏好大白话汇报/);
+  // The Chief's own notes are kept on record but not written into the brief.
+  assert.doesNotMatch(prepared.brief, /用户偏好大白话汇报/);
   assert.match(prepared.brief, /AGENTS\.md/);
   assert.match(prepared.brief, /health checks 100% green/);
 
@@ -674,6 +675,7 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
     op: "rotate",
     agentId: "chief_1",
     archivePrevious: true,
+    notes: "这是用户亲手写给下一任的话",
   });
   assert.equal(rotated.state.generation, 2);
   assert.equal(rotated.state.previousChiefAgentId, "chief_1");
@@ -692,7 +694,9 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
   const handoffMsg = sent.at(-1)!.text;
   assert.match(handoffMsg, /第 2 任大管家接班指引/);
   assert.match(handoffMsg, /AGENTS\.md/);
-  assert.match(handoffMsg, /用户偏好大白话汇报/);
+  // Only what the user typed at rotation is passed on.
+  assert.match(handoffMsg, /这是用户亲手写给下一任的话/);
+  assert.doesNotMatch(handoffMsg, /用户偏好大白话汇报/);
   assert.match(handoffMsg, /health checks 100% green/);
   assert.doesNotMatch(handoffMsg, /你是本项目的【大管家/);
 
@@ -878,7 +882,7 @@ test("schedule output parser, failed-run merge, and ct_submit_report chief routi
 
   // Active Chief automatically notified with plain-language structured findings!
   const notify = sent.find(
-    (m) => m.agentId === "chief_live" && m.text.includes("定时计划汇报"),
+    (m) => m.agentId === "chief_live" && m.text.includes("定时巡检汇报"),
   );
   assert.ok(notify);
   assert.match(notify!.text, /核心接口延迟略超 2\.5 秒红线/);
@@ -1268,13 +1272,13 @@ test("schedule tiers default to liveness, persist across merges, format tier-awa
   // Role instructions include complexity/blind-spot principle for Chief and tier hints for meta/quality
   const chiefInstr = instructions(s, "a");
   assert.match(chiefInstr, /复杂度与测试盲区/);
-  const metaInstr = instructions(s, "meta_runner", {
+  const patrolInstr = instructions(s, "meta_runner", {
     scheduleId: "sched_meta",
   });
-  assert.match(metaInstr, /独立外部监理/);
-  assert.match(metaInstr, /NO_MATERIAL_CHANGE/);
+  assert.match(patrolInstr, /定时巡检/);
+  assert.doesNotMatch(patrolInstr, /独立外部监理/);
 
-  // formatScheduleAlert differentiates headers, finding caps (4 vs 6), and footers
+  // One kind of patrol alert, whatever tier an old record carries.
   const sixFindings = Array.from({ length: 6 }, (_, i) => ({
     id: `f-${i + 1}`,
     severity: "warning" as const,
@@ -1284,43 +1288,20 @@ test("schedule tiers default to liveness, persist across merges, format tier-awa
     suggestion: "",
     status: "open" as const,
   }));
-  const liveAlert = formatScheduleAlert({
-    name: "health-2h",
-    tier: "liveness",
-    verdict: "WARNING",
-    summary: "延迟升高",
-    findings: sixFindings,
-    reportPath: null,
-    error: null,
-  });
-  assert.match(liveAlert, /活性巡检/);
-  assert.match(liveAlert, /4\. \[warning\/collab·新\] 发现项 4/);
-  assert.doesNotMatch(liveAlert, /5\. \[warning\/collab·新\] 发现项 5/);
-
-  const metaAlert = formatScheduleAlert({
-    name: "meta-audit-3d",
-    tier: "meta",
-    verdict: "WARNING",
-    summary: "连续返工",
-    findings: sixFindings,
-    reportPath: null,
-    error: null,
-  });
-  assert.match(metaAlert, /协作体检/);
-  assert.match(metaAlert, /6\. \[warning\/collab·新\] 发现项 6/);
-  assert.match(metaAlert, /请勿自辩或淡化/);
-
-  const qualityAlert = formatScheduleAlert({
-    name: "spotcheck",
-    tier: "quality",
-    verdict: "WATCH",
-    summary: "头部低质异常",
-    findings: sixFindings.slice(0, 2),
-    reportPath: null,
-    error: null,
-  });
-  assert.match(qualityAlert, /产出抽检/);
-  assert.match(qualityAlert, /请勿淡化或自行搁置/);
+  for (const tier of ["liveness", "meta", "quality"] as const) {
+    const alert = formatScheduleAlert({
+      name: "health-2h",
+      tier,
+      verdict: "WARNING",
+      summary: "延迟升高",
+      findings: sixFindings,
+      reportPath: null,
+      error: null,
+    });
+    assert.match(alert, /定时巡检汇报/);
+    assert.match(alert, /5\. \[warning\/collab·新\] 发现项 5/);
+    assert.doesNotMatch(alert, /6\. \[warning\/collab·新\] 发现项 6/);
+  }
 
   // brief() includes handoffNotes once in the prose header, not duplicated inside JSON
   const handoffText = brief(s, {
@@ -1329,6 +1310,9 @@ test("schedule tiers default to liveness, persist across merges, format tier-awa
   const occurrences = handoffText.split("UNIQUE_INFLIGHT_CONTEXT_NOTE").length - 1;
   assert.equal(occurrences, 1);
   assert.doesNotMatch(handoffText, /"handoffNotes":/);
+  // Notes the outgoing Chief stored for itself are not handed to the successor.
+  s.handoffNotes = "CHIEF_SELF_NOTE";
+  assert.doesNotMatch(brief(s), /CHIEF_SELF_NOTE/);
 });
 
 // ---- Governance: intent contract, verdicts, repo hygiene ----
@@ -1466,7 +1450,7 @@ test("only an independent reviewer can submit a verdict", () => {
   assert.match(instructions(s, "fresh"), /独立审查者[\s\S]*让排序更贴近真实热度/);
 });
 
-test("two failed verdicts halt dispatch until the user reviews; relock is flagged post-fail", () => {
+test("three failed verdicts in a row halt dispatch until the user reviews; relock is flagged post-fail", () => {
   const s = contracted();
   act(s, { op: "lock_contract", track: "t" });
   const fail = {
@@ -1474,10 +1458,11 @@ test("two failed verdicts halt dispatch until the user reviews; relock is flagge
     criteria: [{ evidenceId: "E1", result: "fail", measured: "460", baseline: "461" }],
   };
   verdict(s, fail);
+  verdict(s, fail);
   assert.equal(s.contracts[0].halted, false);
   verdict(s, fail);
   assert.equal(s.contracts[0].halted, true);
-  assert.throws(() => act(s, register), /连续 2 次未通过/);
+  assert.throws(() => act(s, register), /连续 3 次未通过/);
   assert.match(instructions(s, "a"), /派单暂停/);
   // Moving the goalposts after failing is allowed only for the user, and stays visible.
   act(s, { op: "edit_contract", track: "t", fields: { ...fields, goal: "放宽后的目标" } });
@@ -1634,7 +1619,7 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   t.after(stop);
   const sent: { to: string; text: string }[] = [],
     cards: { to: string; item: { kind: string; data: { overall: string } } }[] = [];
-  const created: { agentId: string; provider: string }[] = [];
+  const created: { agentId: string; provider: string; modeId?: string }[] = [];
   const providers: Record<string, string> = { chief: "gemini", worker: "gemini", judge: "codex", twin: "gemini" };
   const ctx = {
     paseo: {
@@ -1657,8 +1642,8 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
         ref: () => ({
           refresh: async () => ({ workspaceDirectory: home }),
           agents: {
-            create: async ({ agentId, config }: { agentId: string; config: { provider: string } }) => {
-              created.push({ agentId, provider: config.provider });
+            create: async ({ agentId, config }: { agentId: string; config: { provider: string; modeId?: string } }) => {
+              created.push({ agentId, provider: config.provider, modeId: config.modeId });
               return {
                 id: agentId,
                 send: async (text: string) => {
@@ -1688,9 +1673,12 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
       .find((tool: { name: string }) => tool.name === name)
       .execute(data, { ...ctx, agent: { id: agentId, workspaceId: "w" } });
   await assert.rejects(invoke("ct_draft_contract", "worker", { track: "t", ...fields }), /大管家/);
-  await invoke("ct_draft_contract", "chief", { track: "t", ...fields });
+  // Drafting hands the Chief the full text to paste; only the user's /lock makes it binding.
+  const drafted = await invoke("ct_draft_contract", "chief", { track: "t", ...fields });
+  assert.match(drafted.text, /原样贴给用户[\s\S]*契约草稿 · t[\s\S]*让排序更贴近真实热度[\s\S]*E1：[\s\S]*\/lock/);
   await assert.rejects(invoke("ct_register_worker", "chief", register.data), /草稿/);
   await rpc({ op: "lock_contract", track: "t" });
+  await assert.rejects(rpc({ op: "lock_contract", track: "t" }), /没有待生效的草稿/);
   assert.match(sent.at(-1)!.text, /用户已锁定/);
   await invoke("ct_register_worker", "chief", register.data);
   await assert.rejects(invoke("ct_submit_verdict", "chief", passing), /大管家不能/);
@@ -1706,7 +1694,14 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
     invoke("ct_request_review", "chief", { ...review, provider: "codex", note: "x".repeat(301) }),
   );
   await invoke("ct_request_review", "chief", { ...review, provider: "codex/gpt" });
+  // The user can start a review from the panel without going through the Chief.
+  await rpc({ op: "request_review", data: { track: "t", commit: "def456", provider: "claude" } });
+  assert.equal(created.length, 2);
+  const pendingSeats = (await rpc({ op: "get_status", data: {} })).state.reviewers;
+  assert.deepEqual(pendingSeats.map((r: { verdictId: string | null }) => r.verdictId), [null, null]);
   const judge = created[0].agentId;
+  // Reviewers run without permission prompts, in each provider's own mode.
+  assert.deepEqual(created.map((x) => x.modeId), ["full-access", "bypassPermissions"]);
   // The brief is the contract plus the commit; the Chief's words are fenced off as a pointer.
   const briefText = sent.find((m) => m.to === judge)!.text;
   assert.match(briefText, /abc123[\s\S]*让排序更贴近真实热度[\s\S]*目标本身达成了吗[\s\S]*仅作为去哪里看的线索/);
@@ -1868,4 +1863,23 @@ test("health signals come from the plugin's own records", () => {
     data: { ...register.data, agentId: "w2", worktree: "tree/B", leases: ["x"], track: "side" },
   });
   assert.match(computeSignals(s).find((x) => x.key === "uncontracted")!.value, /2 单中 1 单/);
+});
+
+test("signals flag delivered-but-unjudged work and reviews that never report; old alerts clear in one go", () => {
+  const s = contracted();
+  act(s, { op: "lock_contract", track: "t" });
+  act(s, register);
+  act(s, { op: "close_worker", data: { workerId: s.workers[0].workerId, summary: "done" } });
+  let keys = computeSignals(s).map((x) => x.key);
+  assert.ok(keys.includes("unjudged:t"));
+  seat(s, "slow");
+  s.reviewers[0].createdAtUtc = new Date(Date.now() + 1000).toISOString();
+  keys = computeSignals(s).map((x) => x.key);
+  assert.equal(keys.includes("unjudged:t"), false);
+  assert.equal(keys.includes("review-stuck"), false);
+  assert.ok(computeSignals(s, Date.now() + 2 * 3600000).some((x) => x.key === "review-stuck"));
+  for (const summary of ["a", "b"])
+    act(s, { op: "manage_alert", data: { action: "open", severity: "warning", source: "x", summary } });
+  act(s, { op: "resolve_all_alerts" });
+  assert.equal(s.redAlerts.filter((x) => x.status === "open").length, 0);
 });

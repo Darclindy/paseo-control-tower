@@ -22,8 +22,10 @@ import {
 import {
   HANDOFF_ONLY_OPS,
   contractOf,
+  draftText,
   dedupeFindings,
   providerFamily,
+  unattendedMode,
   reviewBrief,
   verdictText,
   worthWaking,
@@ -309,7 +311,7 @@ export default function contribute(server: PluginServerContext) {
         const prevGeneration = snapshot.generation || 1;
         const prevPriorChief = snapshot.previousChiefAgentId;
         const prevNotes = snapshot.handoffNotes;
-        const effectiveNotes = a.notes?.trim() || prevNotes || "";
+        const effectiveNotes = a.notes?.trim() || "";
         const state = store.update(scopeId, (s) => {
           if (s.chief?.agentId !== old.agentId) throw Error("大管家已变更");
           s.generation = nextGen;
@@ -486,7 +488,14 @@ export default function contribute(server: PluginServerContext) {
       try {
         const reviewer = await paseo.workspaces
           .ref(callerWorkspaceId)
-          .agents.create({ agentId, config: { provider }, title });
+          .agents.create({
+            agentId,
+            config: {
+              provider,
+              modeId: cfg.reviewerModeId || unattendedMode(provider),
+            },
+            title,
+          });
         await reviewer.send(reviewBrief(c, d));
       } catch (e) {
         store.update(scopeId, (s) => {
@@ -853,10 +862,23 @@ export default function contribute(server: PluginServerContext) {
           ? brief(state, {
               previousChiefAgentId: state.chief?.agentId,
               projectDocs: detectProjectDocs(state.root || resolvedRoot),
-              handoffNotes: state.handoffNotes,
             })
-          : undefined,
+          : actionToApply.op === "draft_contract" && caller
+            ? draftReply(state, actionToApply.data)
+            : undefined,
     };
+  }
+
+  /** What the Chief gets back from drafting: the text to show the user, as the plugin laid it out. */
+  function draftReply(state: State, data: unknown) {
+    const c = contractOf(state, String((data as { track?: string }).track ?? ""));
+    if (!c?.draft) return undefined;
+    return [
+      "草稿已保存，尚未生效。请把下面两条分隔线之间的内容原样贴给用户，不要改写、省略或加评价；贴完就停下等用户确认。",
+      "-----",
+      draftText(c),
+      "-----",
+    ].join("\n");
   }
 
   server.handle(control, ({ workspaceId, action }, ctx) =>
@@ -948,7 +970,7 @@ export default function contribute(server: PluginServerContext) {
           close_worker:
             "Record outcome summary and release the worker's exclusive resource leases. Rejected while the worker's own worktree has uncommitted changes: the deliverable is a commit.",
           draft_contract:
-            "Chief only. Draft or propose a revision of a track's intent contract (goal, usage boundary, success evidence, red lines, tier). Drafts are not binding: only the user can lock a contract in the Control Tower panel.",
+            "Chief only. Draft or propose a revision of a track's intent contract (goal, usage boundary, success evidence, red lines, tier). Drafts are not binding and you cannot make one effective. The tool returns the full draft laid out for reading: paste it to the user verbatim in your reply. The user makes it effective by typing /lock; do not ask them to open the panel.",
           request_review:
             "Chief only. Ask Control Tower to dispatch an independent reviewer for a track with a locked contract. Give the commit under review; the plugin picks a different model family from the track's workers and writes the reviewer's brief from the contract. note (max 300 chars) may only point at where to look.",
           submit_verdict:
@@ -964,7 +986,7 @@ export default function contribute(server: PluginServerContext) {
           supersede_decision:
             "Mark an outdated decision tombstone as superseded (keeps audit history intact while removing it from active context and handoff briefs).",
           prepare_handoff:
-            "Generate the structured handoff brief for rotating to a new Chief. Optionally pass concise notes for current in-flight context and next priorities only (persist long-term user preferences in project preferences rather than repeating them in handoff notes).",
+            "Generate the handoff brief for rotating to a new Chief. The brief is built by Control Tower from recorded facts (contracts, verdicts, active workers, repo state); notes you pass are kept for the record but are not sent to your successor.",
           submit_report:
             "Submit a structured JSON patrol/audit report (verdict, plain-language summary, findings: [{ severity, category, title, detail, suggestion }], optional reportPath) to Control Tower. Renders editable finding cards and routes alerts to the active Chief.",
         } as Record<string, string>

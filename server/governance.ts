@@ -166,6 +166,8 @@ export function lockContract(
 ) {
   const c = contractOf(s, track);
   if (!c) throw Error("未知契约轨道：" + track);
+  if (!c.draft)
+    throw Error("这条轨道没有待生效的草稿（可能已经生效，或已被丢弃）");
   const blockers = lockBlockers(c.draft);
   if (blockers.length) throw Error("契约无法锁定：" + blockers.join("；"));
   const afterFail = c.failStreak > 0;
@@ -203,7 +205,7 @@ export function assertDispatchAllowed(s: State, track: string, cfg: Config) {
   }
   if (c.halted)
     throw Error(
-      `轨道「${track}」已连续 ${c.failStreak} 次未通过验收，派单已暂停：需要用户在总控台复盘（修订并重新锁定契约，或点「继续」）`,
+      `轨道「${track}」已连续 ${c.failStreak} 次未通过验收，派单已暂停：需要用户在总控台的契约卡片上点「原契约继续」（不必修改契约），或修订后重新锁定`,
     );
   if (!c.locked)
     throw Error(
@@ -277,6 +279,13 @@ export interface VerdictInput {
 }
 
 /** provider/model → provider, so "codex/gpt-x" and "codex" compare equal. */
+/** The permission mode in which a provider runs without stopping to ask. */
+export function unattendedMode(provider: string) {
+  return provider.split("/")[0].trim().toLowerCase() === "claude"
+    ? "bypassPermissions"
+    : "full-access";
+}
+
 export function providerFamily(p: string | null | undefined) {
   return (p ?? "").split("/")[0].trim().toLowerCase();
 }
@@ -454,6 +463,42 @@ export function contractText(c: Contract) {
     c.halted
       ? `状态：已连续 ${c.failStreak} 次未通过，派单暂停，等待用户复盘`
       : `状态：已验收 ${c.attempts} 次，当前连续未通过 ${c.failStreak} 次`,
+  ].join("\n");
+}
+
+/** The draft as the user should read it in the conversation; changes against the locked version are marked. */
+export function draftText(c: Contract) {
+  const d = c.draft;
+  if (!d) return "";
+  const prev = c.locked;
+  const mark = (changed: boolean) => (prev && changed ? "【改】" : "");
+  const had = new Set((prev?.evidence ?? []).map((e) => e.text));
+  const hadLines = new Set(prev?.redLines ?? []);
+  const removed = (prev?.evidence ?? []).filter(
+    (e) => !d.evidence.some((x) => x.text === e.text),
+  );
+  return [
+    `**契约草稿 · ${c.track}**${prev ? `（拟替换第 ${c.revision} 版，尚未生效）` : "（尚未生效）"}`,
+    "",
+    `**目标** ${mark(prev?.goal !== d.goal)}${d.goal}`,
+    "",
+    `**使用边界** ${mark(prev?.boundary !== d.boundary)}${d.boundary}`,
+    "",
+    "**成功证据**",
+    ...d.evidence.map(
+      (e) =>
+        `- ${mark(!had.has(e.text))}${e.id}：${e.text}${e.noopFails ? "（什么都不改时不成立）" : ""}`,
+    ),
+    ...removed.map((e) => `- 【删】~~${e.text}~~`),
+    "",
+    "**红线**",
+    ...(d.redLines.length
+      ? d.redLines.map((r) => `- ${mark(!hadLines.has(r))}${r}`)
+      : ["- 未列"]),
+    "",
+    `**档位** ${mark(prev?.tier !== d.tier)}${TIER_LABEL[d.tier]}`,
+    "",
+    "确认无误请输入 `/lock` 让它生效；要改哪里直接说。",
   ].join("\n");
 }
 

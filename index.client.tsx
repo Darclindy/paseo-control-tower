@@ -69,6 +69,37 @@ export default function contribute(client: PluginClientContext) {
       }
     },
   });
+  client.addSlashCommand({
+    name: "lock",
+    argumentHint: "[轨道]",
+    context: "workspace",
+    description: "让大管家起草的契约生效（只有你能执行）",
+    async onSubmit({ args, workspace, rpc }) {
+      const { state } = await rpc(control, {
+        workspaceId: workspace.id,
+        action: { op: "get_status", data: {} },
+      });
+      const drafts = state.contracts.filter((c) => c.draft);
+      const wanted = (args ?? "").trim();
+      const target = wanted
+        ? drafts.find((c) => c.track === wanted)
+        : drafts.length === 1
+          ? drafts[0]
+          : undefined;
+      if (!target)
+        throw Error(
+          !drafts.length
+            ? "没有待生效的契约草稿"
+            : wanted
+              ? `没有名为「${wanted}」的待生效草稿；现有：${drafts.map((c) => c.track).join("、")}`
+              : `有多份草稿，请写明轨道：/lock ${drafts.map((c) => c.track).join(" 或 /lock ")}`,
+        );
+      await rpc(control, {
+        workspaceId: workspace.id,
+        action: { op: "lock_contract", track: target.track },
+      });
+    },
+  });
   // Older apps have no plugin timeline rows; the verdict still reaches the panel and the chat text.
   const stopVerdict =
     typeof client.addTimelineRenderer === "function"
