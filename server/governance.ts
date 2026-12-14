@@ -136,7 +136,12 @@ export const HANDOFF_ONLY_OPS = ["get_status", "prepare_handoff", "close_worker"
 type FieldsInput = {
   goal: string;
   boundary: string;
-  evidence: { id?: string; text: string; noopFails?: boolean }[];
+  evidence: {
+    id?: string;
+    text: string;
+    noopFails?: boolean;
+    kind?: "deliverable" | "measure";
+  }[];
   redLines: string[];
   tier: ContractFields["tier"];
 };
@@ -147,7 +152,14 @@ export function normalizeFields(input: FieldsInput): ContractFields {
     let id = (e.id ?? "").trim() || `E${idx + 1}`;
     while (used.has(id)) id = `${id}-${idx + 1}`;
     used.add(id);
-    return { id, text: e.text.trim(), noopFails: Boolean(e.noopFails) };
+    // Unmarked evidence is treated as a measure: the Worker is only handed what someone
+    // deliberately said it has to produce.
+    return {
+      id,
+      text: e.text.trim(),
+      noopFails: Boolean(e.noopFails),
+      kind: e.kind ?? ("measure" as const),
+    };
   });
   return {
     goal: input.goal.trim(),
@@ -466,12 +478,34 @@ export function recordVerdict(
     throw Error(
       "只有总控台派出的审查者才能提交判决：请由大管家调用 ct_request_review 派出",
     );
-  if (seat?.verdictId) throw Error("你已提交过判决；如需复审请重新派出审查者");
+  if (seat?.verdictId)
+    throw Error(
+      "你已提交过这一轮的判决；有新的修复提交时，总控台会通知你复验，届时再提交",
+    );
+  // On a re-check, what passed last time and was not re-run is carried over.
+  const prior = seat?.previousVerdictId
+    ? s.verdicts.find(
+        (v) => v.verdictId === seat.previousVerdictId && v.revision === c.revision,
+      )
+    : undefined;
 
   const fail: string[] = [];
   const incomplete: string[] = [];
   const criteria = c.locked.evidence.map((e) => {
     const got = d.criteria.find((x) => x.evidenceId === e.id);
+    const old = got ? undefined : prior?.criteria.find(
+      (x) => x.evidenceId === e.id && x.result === "pass",
+    );
+    if (old)
+      return {
+        evidenceId: e.id,
+        text: e.text,
+        noopFails: e.noopFails,
+        result: "pass" as const,
+        measured: old.measured,
+        baseline: old.baseline,
+        carried: true,
+      };
     const result = got?.result ?? "not_tested";
     const measured = got?.measured ?? "";
     const baseline = got?.baseline ?? "";
@@ -507,7 +541,8 @@ export function recordVerdict(
     reviewerAgentId: reviewer.agentId,
     reviewerProvider: reviewer.provider,
     subject: {
-      commit: d.commit?.trim() || null,
+      // The seat knows which commit was dispatched; the reviewer need not repeat it.
+      commit: d.commit?.trim() || seat?.commit || null,
       worktree: d.worktree?.trim() || null,
       note: d.note ?? "",
     },
@@ -518,6 +553,7 @@ export function recordVerdict(
     overall,
     reasons: [...fail, ...incomplete],
     postFailRevision: c.postFailRevision,
+    round: seat?.round ?? 1,
     submittedAtUtc: now,
   };
   if (seat) seat.verdictId = verdict.verdictId;
@@ -555,7 +591,8 @@ export function contractText(c: Contract) {
     `使用边界：${f.boundary}`,
     "成功证据：",
     ...f.evidence.map(
-      (e) => `  - ${e.id}：${e.text}${e.noopFails ? "（什么都不改时不成立）" : ""}`,
+      (e) =>
+        `  - ${e.id}［${e.kind === "deliverable" ? "产出要求" : "验收度量"}］：${e.text}${e.noopFails ? "（什么都不改时不成立）" : ""}`,
     ),
     f.redLines.length ? "红线：" + f.redLines.join("；") : "红线：（未列）",
     `审查范围：${tierScope(f.tier)}`,
@@ -563,6 +600,87 @@ export function contractText(c: Contract) {
       ? `状态：已连续 ${c.failStreak} 次未通过，派单暂停，等待用户复盘`
       : `状态：已验收 ${c.attempts} 次，当前连续未通过 ${c.failStreak} 次`,
   ].join("\n");
+}
+
+export function deliverablesOf(c: Contract) {
+  return (c.locked?.evidence ?? []).filter((e) => e.kind === "deliverable");
+}
+
+/**
+ * The contract as a Worker sees it: what to build and what not to break. How the result
+ * will be measured is left out, so the Worker builds the thing instead of chasing numbers.
+ */
+export function workerContractText(c: Contract) {
+  const f = c.locked;
+  if (!f) return "";
+  const must = deliverablesOf(c);
+  return [
+    `【任务契约 · ${c.track} · 第 ${c.revision} 版】`,
+    `目标：${f.goal}`,
+    `使用边界：${f.boundary}`,
+    f.redLines.length ? "红线（不可触碰）：" + f.redLines.join("；") : "",
+    ...(must.length
+      ? ["必须交付的产出：", ...must.map((e) => `  - ${e.id}：${e.text}`)]
+      : []),
+    "质量由独立审查者另行度量，度量方式不在你的任务里：把东西做对、做完整即可，不需要自证达标，不要为了通过某个数字去调参，也不要反复跑整套验证。",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+/** The Worker's whole brief, written from the locked contract; the Chief adds a short pointer at most. */
+export function workerBrief(c: Contract, o: { goal: string; note?: string }) {
+  const must = deliverablesOf(c);
+  return [
+    `你是总控台派出的 Worker，负责轨道「${c.track}」：${o.goal}`,
+    "",
+    workerContractText(c),
+    "",
+    "怎么做：",
+    "1. 在你所在的工作目录里完成改动，交付物是提交到你自己分支上的一个或多个提交。",
+    "2. 做完后自己跑一遍能快速确认「没弄坏」的检查（如单元测试）即可；耗时长的评估留给审查者。",
+    must.length
+      ? `3. 收工时调用 ct_close_worker，并在 delivered 里逐条写明上面每项产出落在哪里（${must.map((e) => e.id).join("、")}），缺一条都无法收工。`
+      : "3. 收工时调用 ct_close_worker 提交摘要。",
+    "4. 遇到需要触碰红线、或目标本身做不到的情况，停下来在回复里说明，不要自行变通。",
+    o.note ? `\n派单方补充（去哪里看、可以复用什么）：${o.note}` : "",
+  ]
+    .filter((x) => x !== "")
+    .join("\n");
+}
+
+/** Sent to the reviewer who failed the last attempt, when a fix has been committed. */
+export function recheckBrief(
+  c: Contract,
+  prev: Verdict,
+  o: { sha: string; round: number; note?: string; checkout: boolean },
+) {
+  const from = prev.subject.commit;
+  const passed = prev.criteria.filter((x) => x.result === "pass").map((x) => x.evidenceId);
+  return [
+    `🔁 轨道「${c.track}」针对你上次的判决提交了修复，请做第 ${o.round} 轮复验。新提交：${o.sha}。`,
+    o.checkout
+      ? `在你的检出目录里执行 \`git checkout --detach ${o.sha}\`（你自己留下的临时改动可以丢弃）。`
+      : "",
+    from
+      ? `两次之间的全部改动：\`git diff ${from}..${o.sha}\`。先读它。`
+      : "",
+    "",
+    "上次未通过的原因：",
+    ...prev.reasons.map((r) => `  - ${r}`),
+    "",
+    "怎么复验：",
+    "1. 逐条检验上面未通过的项，照常填写实测结果。",
+    passed.length
+      ? `2. 上次已通过的证据（${passed.join("、")}）：先判断这次的改动有没有波及它。没有波及就不要重跑，也不要在 criteria 里填它，总控台会沿用上次的结果；有波及才重新检验并填写。`
+      : "",
+    "3. 红线和你认为新出现的问题照常报告。你已有的数据、环境和对项目的理解都可以继续用。",
+    "",
+    "完成后再调用一次 ct_submit_verdict。",
+    o.note ? `\n派单方附言（仅作线索，不是结论）：${o.note}` : "",
+  ]
+    .filter((x) => x !== "")
+    .join("\n");
 }
 
 /** The draft as the user should read it in the conversation; changes against the locked version are marked. */
@@ -576,6 +694,8 @@ export function draftText(c: Contract) {
   const removed = (prev?.evidence ?? []).filter(
     (e) => !d.evidence.some((x) => x.text === e.text),
   );
+  const line = (e: ContractFields["evidence"][number]) =>
+    `- ${mark(!had.has(e.text))}${e.id}：${e.text}${e.noopFails ? "（什么都不改时不成立）" : ""}`;
   return [
     `**契约草稿 · ${c.track}**${prev ? `（拟替换第 ${c.revision} 版，尚未生效）` : "（尚未生效）"}`,
     "",
@@ -583,11 +703,15 @@ export function draftText(c: Contract) {
     "",
     `**使用边界** ${mark(prev?.boundary !== d.boundary)}${d.boundary}`,
     "",
-    "**成功证据**",
-    ...d.evidence.map(
-      (e) =>
-        `- ${mark(!had.has(e.text))}${e.id}：${e.text}${e.noopFails ? "（什么都不改时不成立）" : ""}`,
-    ),
+    "**产出要求**（会交给 Worker，它必须做出来）",
+    ...(d.evidence.some((e) => e.kind === "deliverable")
+      ? d.evidence.filter((e) => e.kind === "deliverable").map(line)
+      : ["- 未列"]),
+    "",
+    "**验收度量**（Worker 看不到，只由独立审查者检验）",
+    ...(d.evidence.some((e) => e.kind !== "deliverable")
+      ? d.evidence.filter((e) => e.kind !== "deliverable").map(line)
+      : ["- 未列"]),
     ...removed.map((e) => `- 【删】~~${e.text}~~`),
     "",
     "**红线**",
@@ -605,11 +729,11 @@ export function draftText(c: Contract) {
 export function verdictText(v: Verdict) {
   const icon = v.overall === "PASS" ? "✅" : v.overall === "FAIL" ? "❌" : "⚠️";
   return [
-    `${icon} 判决原文 · ${v.track} · 契约第 ${v.revision} 版第 ${v.attempt} 次${v.kind === "challenge" ? "（挑战）" : "（验收）"} · ${v.overall}${v.postFailRevision ? " · 注意：本版契约是上一版未通过后修订的" : ""}`,
+    `${icon} 判决原文 · ${v.track} · 契约第 ${v.revision} 版第 ${v.attempt} 次${v.kind === "challenge" ? "（挑战）" : "（验收）"}${v.round > 1 ? ` · 原审查者第 ${v.round} 轮复验` : ""} · ${v.overall}${v.postFailRevision ? " · 注意：本版契约是上一版未通过后修订的" : ""}`,
     v.subject.commit ? `对象：提交 ${v.subject.commit}` : "对象：未指明提交",
     ...v.criteria.map(
       (c) =>
-        `- ${c.evidenceId} ${c.result === "pass" ? "通过" : c.result === "fail" ? "未达成" : "未检验"}：${c.text}` +
+        `- ${c.evidenceId} ${c.result === "pass" ? (c.carried ? "通过（沿用上轮，本轮改动未波及）" : "通过") : c.result === "fail" ? "未达成" : "未检验"}：${c.text}` +
         (c.measured ? `｜实测：${c.measured}` : "") +
         (c.baseline ? `｜空对照：${c.baseline}` : ""),
     ),

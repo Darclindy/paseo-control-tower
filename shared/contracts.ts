@@ -83,9 +83,16 @@ const hypothesis = z.object({
 // ---- Intent contract: owned by the user, read-only for every agent. ----
 export const tierSchema = z.enum(["low", "mid", "high"]);
 export type Tier = z.infer<typeof tierSchema>;
+// deliverable: something the work must produce; the Worker is told and answers for it.
+// measure: how quality is judged; only the independent reviewer checks it, and the Worker
+// is not shown it, so it cannot work towards the number.
+export const evidenceKindSchema = z.enum(["deliverable", "measure"]);
+export type EvidenceKind = z.infer<typeof evidenceKindSchema>;
 const evidenceItem = z.object({
   id: str,
   text: str,
+  // Contracts from before the split keep their old behaviour: the Worker sees everything.
+  kind: evidenceKindSchema.default("deliverable"),
   // True when doing nothing (the current baseline) must NOT satisfy this item.
   noopFails: z.boolean().default(false),
 });
@@ -106,6 +113,7 @@ const contractFieldsInput = z.object({
         id: str.optional(),
         text: str.max(1000),
         noopFails: z.boolean().optional(),
+        kind: evidenceKindSchema.optional(),
       }),
     )
     .max(20),
@@ -180,6 +188,8 @@ export const verdictSchema = z.object({
       result: z.enum(["pass", "fail", "not_tested"]),
       measured: z.string().default(""),
       baseline: z.string().default(""),
+      // Passed in the previous round and not re-run in this one.
+      carried: z.boolean().optional(),
     }),
   ),
   redLinesBroken: z.array(z.string()).default([]),
@@ -190,6 +200,8 @@ export const verdictSchema = z.object({
   overall: verdictOverallSchema,
   reasons: z.array(z.string()).default([]),
   postFailRevision: z.boolean().default(false),
+  // 1 for a first review; higher when the same reviewer re-checked a fix.
+  round: z.number().int().positive().default(1),
   submittedAtUtc: str,
 });
 export type Verdict = z.infer<typeof verdictSchema>;
@@ -474,6 +486,23 @@ export const inputs = {
     // Escape hatch that leaves a visible mark: close although work is uncommitted.
     leaveUncommitted: z.boolean().optional(),
     reason: z.string().trim().max(500).optional(),
+    // On a contracted track: where each deliverable of the contract ended up.
+    delivered: z
+      .array(z.object({ evidenceId: str, where: str.max(300) }))
+      .max(20)
+      .optional(),
+  }),
+  dispatch_worker: z.object({
+    track: str,
+    // One line for the ledger; the brief itself is written by the plugin from the contract.
+    goal: str.max(200),
+    // The workspace (usually a fresh worktree workspace) the Worker is created in.
+    workspaceId: str,
+    provider: str,
+    leases: z.array(str).min(1),
+    // Where to start or what to reuse. Not a place to restate the contract.
+    note: z.string().trim().max(500).optional(),
+    modeId: z.string().trim().optional(),
   }),
   draft_contract: contractFieldsInput.extend({
     track: str,
@@ -551,6 +580,22 @@ export const inputs = {
 const { manage_hypothesis: _h, manage_alert: _a, ...agentInputs } = inputs;
 export const toolInputs = {
   ...agentInputs,
+  // An agent drafting a contract has to say, for every item, whether the Worker must
+  // produce it or the reviewer measures it.
+  draft_contract: contractFieldsInput.extend({
+    track: str,
+    note: z.string().trim().max(1000).optional(),
+    evidence: z
+      .array(
+        z.object({
+          id: str.optional(),
+          text: str.max(1000),
+          noopFails: z.boolean().optional(),
+          kind: evidenceKindSchema,
+        }),
+      )
+      .max(20),
+  }),
   submit_report: z.object({
     scheduleId: str.optional(),
     verdict: z.enum([
@@ -632,6 +677,8 @@ export const actionSchema = z.discriminatedUnion("op", [
       commit: z.string(),
       noteLength: z.number().int().nonnegative(),
       worktree: z.string().nullable().optional(),
+      previousVerdictId: z.string().nullable().optional(),
+      round: z.number().int().positive().optional(),
     }),
   }),
   z.object({ op: z.literal("reject_decision"), decisionId: str }),
@@ -765,6 +812,11 @@ export const stateSchema = z.object({
       staleReason: z.string().nullable().optional(),
       lastObservedStatus: z.string().nullable().optional(),
       deliveredCommit: z.string().nullable().optional(),
+      // Created and briefed by the plugin from the contract (ct_dispatch_worker).
+      briefed: z.boolean().optional(),
+      delivered: z
+        .array(z.object({ evidenceId: z.string(), where: z.string() }))
+        .optional(),
       uncommittedAtClose: z.number().int().nullable().optional(),
       uncommittedReason: z.string().nullable().optional(),
       // Size of what was delivered, against where the branch left the default branch.
@@ -796,6 +848,9 @@ export const stateSchema = z.object({
         verdictId: z.string().nullable().default(null),
         // The reviewer's own checkout of the commit under review; removed once it is done.
         worktree: z.string().nullable().default(null),
+        // Set when this seat is a re-check of a fix by the reviewer who failed the last one.
+        previousVerdictId: z.string().nullable().default(null),
+        round: z.number().int().positive().default(1),
       }),
     )
     .default([]),

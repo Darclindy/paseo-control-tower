@@ -28,6 +28,8 @@ import {
   dedupeFindings,
   insightText,
   providerFamily,
+  recheckBrief,
+  workerBrief,
   reviewerMode,
   reviewBrief,
   verdictText,
@@ -40,6 +42,7 @@ import {
   inspectRepo,
   remoteBaseRef,
   removeReviewCheckout,
+  resolveCommit,
   reviewCheckout,
   worktreeDelivery,
 } from "./server/repo";
@@ -95,6 +98,8 @@ export default function contribute(server: PluginServerContext) {
   // their seat, not their directory, says which project they belong to.
   const reviewsDir = join(home, "plugin-data", "paseo-control-tower-reviews");
   const reviewerScope = new Map<string, string>();
+  // First review plus two re-checks; after that a fresh pair of eyes.
+  const MAX_REVIEW_ROUNDS = 3;
   function seatScope(agentId: string) {
     const hit = reviewerScope.get(agentId);
     if (hit) return hit;
@@ -544,6 +549,64 @@ export default function contribute(server: PluginServerContext) {
     if (a.op === "decide_insight" && a.decision === "adopt" && !store.read(scopeId).chief)
       throw Error("当前没有在任的大管家可以接手：请先启用大管家，或先把这条洞见留着");
 
+    if (caller && a.op === "register_worker") {
+      const d = inputs.register_worker.parse(a.data);
+      const c = contractOf(store.read(scopeId), d.track);
+      if (c?.locked && !c.archivedAtUtc)
+        throw Error(
+          `轨道「${d.track}」有已锁定的契约：这条轨道的 Worker 由总控台派出并下发任务书，请由大管家调用 ct_dispatch_worker（提供工作区、模型和一句目标即可）`,
+        );
+    }
+
+    if (a.op === "dispatch_worker") {
+      // On a contracted track the plugin creates the Worker and writes its brief from the contract.
+      const d = inputs.dispatch_worker.parse(a.data);
+      const current = store.read(scopeId);
+      if (caller && current.chief?.agentId !== caller)
+        throw Error("此操作需要现役大管家身份");
+      const c = contractOf(current, d.track);
+      if (!c?.locked || c.archivedAtUtc)
+        throw Error(
+          `轨道「${d.track}」没有生效中的契约：日常需求请直接创建会话派单，不需要这个工具`,
+        );
+      const target = await resolveScope(d.workspaceId, paseo, cfg.deniedCommandPatterns);
+      if (target.scopeId !== scopeId) throw Error("目标工作区不属于当前项目");
+      const ws = await paseo.workspaces.ref(d.workspaceId).refresh();
+      const worktree = ws?.workspaceDirectory || "";
+      if (!worktree) throw Error("找不到目标工作区的目录：请先创建工作区，再把它的 ID 传进来");
+      const agentId = randomUUID();
+      store.update(scopeId, (s) => {
+        apply(
+          s,
+          {
+            op: "register_worker",
+            data: { agentId, track: d.track, goal: d.goal, worktree, leases: d.leases },
+          },
+          cfg,
+          { workerWorkspaceId: d.workspaceId, workerStatus: "running" },
+        );
+        const w = s.workers.find((x) => x.agentId === agentId && x.status === "active");
+        if (w) w.briefed = true;
+      });
+      try {
+        const worker = await paseo.workspaces.ref(d.workspaceId).agents.create({
+          agentId,
+          config: { provider: d.provider, ...(d.modeId ? { modeId: d.modeId } : {}) },
+          title: `Worker · ${d.track} · ${d.goal.slice(0, 40)}`,
+        });
+        await worker.send(workerBrief(c, d));
+      } catch (e) {
+        store.update(scopeId, (s) => {
+          s.workers = s.workers.filter((w) => w.agentId !== agentId);
+        });
+        throw e;
+      }
+      return {
+        state: store.read(scopeId),
+        brief: `已派出 Worker（${d.provider}，agentId=${agentId}）。任务书由总控台按契约生成：目标、边界、红线和必须交付的产出；验收度量没有给它。它状态变化时你会收到通知，无需再向它复述契约。`,
+      };
+    }
+
     if (a.op === "request_review") {
       // The plugin, not the Chief, creates the reviewer and writes its brief.
       const d = inputs.request_review.parse(a.data);
@@ -559,6 +622,80 @@ export default function contribute(server: PluginServerContext) {
         );
       if (c.halted)
         throw Error(`轨道「${d.track}」已暂停，等待用户复盘后才能继续验收`);
+      // A fix after a failed verdict goes back to the reviewer who failed it: it already has
+      // the data, the environment and the understanding, and only re-checks what did not pass.
+      const last = current.verdicts
+        .filter((v) => v.track === d.track && v.revision === c.revision)
+        .at(-1);
+      const prevSeat =
+        last && last.overall !== "PASS" && last.kind === d.kind
+          ? current.reviewers.find((r) => r.verdictId === last.verdictId)
+          : undefined;
+      if (last && prevSeat && prevSeat.round < MAX_REVIEW_ROUNDS) {
+        let alive = false;
+        try {
+          const info = await paseo.agents.ref(prevSeat.agentId).refresh();
+          alive =
+            Boolean(info) &&
+            !info!.agent.archivedAt &&
+            info!.agent.status !== "closed" &&
+            info!.agent.status !== "error" &&
+            (!prevSeat.worktree || existsSync(prevSeat.worktree));
+        } catch {
+          alive = false;
+        }
+        if (alive) {
+          const rootDir = current.root || resolvedRoot;
+          const sha = (await resolveCommit(rootDir, d.commit)) || d.commit;
+          if (last.subject.commit && sha === last.subject.commit)
+            throw Error(
+              `提交 ${sha.slice(0, 12)} 就是上次未通过的那一个：请先让 Worker 提交修复，再申请复验`,
+            );
+          const round = prevSeat.round + 1;
+          store.update(scopeId, (s) =>
+            apply(
+              s,
+              {
+                op: "register_reviewer",
+                reviewer: {
+                  agentId: prevSeat.agentId,
+                  track: d.track,
+                  kind: d.kind,
+                  provider: prevSeat.provider,
+                  commit: sha,
+                  noteLength: d.note?.length ?? 0,
+                  worktree: prevSeat.worktree,
+                  previousVerdictId: last.verdictId,
+                  round,
+                },
+              },
+              cfg,
+            ),
+          );
+          try {
+            await paseo.agents.ref(prevSeat.agentId).send(
+              recheckBrief(c, last, {
+                sha,
+                round,
+                note: d.note,
+                checkout: Boolean(prevSeat.worktree),
+              }),
+              { activeTurnBehavior: "queue" },
+            );
+          } catch (e) {
+            store.update(scopeId, (s) => {
+              s.reviewers = s.reviewers.filter(
+                (r) => !(r.agentId === prevSeat.agentId && !r.verdictId),
+              );
+            });
+            throw e;
+          }
+          return {
+            state: store.read(scopeId),
+            brief: `已交回原审查者做第 ${round} 轮复验（${prevSeat.provider}）：它只检验上次没过的部分，并确认修复没有波及已通过的项。判决会直接展示给用户。`,
+          };
+        }
+      }
       const provider = cfg.reviewerProvider || d.provider || "";
       if (!provider)
         throw Error(
@@ -1220,11 +1357,13 @@ export default function contribute(server: PluginServerContext) {
           register_worker:
             "Register a write/exclusive-resource Worker (same project, including worktrees) and reserve exclusive leases. Read-only reviewers/auditors do NOT need to register.",
           close_worker:
-            "Record outcome summary and release the worker's exclusive resource leases. Rejected while the worker's own worktree has uncommitted changes: the deliverable is a commit.",
+            "Record outcome summary and release the worker's exclusive resource leases. Rejected while the worker's own worktree has uncommitted changes: the deliverable is a commit. A Worker dispatched by Control Tower must list, in delivered, where each deliverable of its contract ended up.",
           draft_contract:
             "Chief only. Draft or propose a revision of a track's intent contract (goal, usage boundary, success evidence, red lines, tier). Drafts are not binding and you cannot make one effective. The tool returns the full draft laid out for reading: paste it to the user verbatim in your reply. The user makes it effective by typing /lock; do not ask them to open the panel.",
+          dispatch_worker:
+            "Chief only, for a track with a locked contract. Control Tower creates the Worker in the workspace you name and writes its brief from the contract (goal, boundary, red lines, deliverables; the acceptance measures are withheld). Give a one-line goal, the workspaceId, the provider and leases; note (max 500 chars) may only point at where to look or what to reuse. Do not restate the contract.",
           request_review:
-            "Chief only. Ask Control Tower to dispatch an independent reviewer for a track with a locked contract. Give the commit under review; the plugin picks a different model family from the track's workers and writes the reviewer's brief from the contract. note (max 300 chars) may only point at where to look.",
+            "Chief only. Ask Control Tower to dispatch an independent reviewer for a track with a locked contract. Give the commit under review; the plugin picks a different model family from the track's workers and writes the reviewer's brief from the contract. note (max 300 chars) may only point at where to look. After a failed verdict, call it again with the fix commit: the same reviewer re-checks only what did not pass.",
           submit_verdict:
             "Only for the reviewer session Control Tower dispatched via ct_request_review. Submit the acceptance/challenge verdict against the locked contract: one entry per evidence id with pass/fail/not_tested, the measured result, and the do-nothing baseline where the evidence requires it. The plugin computes the overall verdict and shows it to the user verbatim.",
           manage_hypothesis:
@@ -1558,15 +1697,29 @@ export default function contribute(server: PluginServerContext) {
           const settledAt = r.verdictId
             ? s.verdicts.find((v) => v.verdictId === r.verdictId)?.submittedAtUtc
             : null;
-          const done = r.verdictId
-            ? Date.now() - Date.parse(settledAt ?? r.createdAtUtc) > 10 * 60000
-            : Date.now() - Date.parse(r.createdAtUtc) > 24 * 3600000;
-          if (!done || !r.worktree!.startsWith(reviewsDir)) continue;
+          // Kept for a day while the track is still failing: the same reviewer re-checks the
+          // fix there, with the data and environment it already has.
+          const contract = s.contracts.find((x) => x.track === r.track);
+          const open =
+            contract &&
+            !contract.archivedAtUtc &&
+            s.verdicts.filter((v) => v.track === r.track).at(-1)?.overall !== "PASS";
+          const age = Date.now() - Date.parse(settledAt ?? r.createdAtUtc);
+          const done =
+            r.verdictId && !open ? age > 10 * 60000 : age > 24 * 3600000;
+          // A later seat on the same checkout (a re-check in progress) keeps it alive.
+          const newer = s.reviewers.some(
+            (x) =>
+              x.worktree === r.worktree &&
+              x !== r &&
+              Date.parse(x.createdAtUtc) > Date.parse(r.createdAtUtc),
+          );
+          if (!done || newer || !r.worktree!.startsWith(reviewsDir)) continue;
           try {
             await removeReviewCheckout(s.root, r.worktree!);
             store.update(s.workspaceId, (x) => {
-              const seat = x.reviewers.find((v) => v.agentId === r.agentId);
-              if (seat) seat.worktree = null;
+              for (const seat of x.reviewers)
+                if (seat.worktree === r.worktree) seat.worktree = null;
             });
           } catch (e) {
             console.warn("Control Tower review checkout cleanup", r.worktree, e);

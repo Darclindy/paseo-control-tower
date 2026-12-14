@@ -25,7 +25,14 @@ import {
 // the verdicts measured against it, and the repository status the harness maintains.
 
 type Run = (action: Action, successMsg?: string) => Promise<boolean>;
-type EvidenceRow = { id?: string; text: string; noopFails: boolean };
+type EvidenceRow = {
+  id?: string;
+  text: string;
+  noopFails: boolean;
+  kind?: "deliverable" | "measure";
+};
+const kindLabel = (k?: "deliverable" | "measure") =>
+  k === "deliverable" ? "产出要求" : "验收度量";
 type Form = {
   track: string;
   goal: string;
@@ -60,7 +67,12 @@ function fromForm(form: Form) {
     boundary: form.boundary,
     evidence: form.evidence
       .filter((e) => e.text.trim())
-      .map((e) => ({ id: e.id, text: e.text.trim(), noopFails: e.noopFails })),
+      .map((e) => ({
+        id: e.id,
+        text: e.text.trim(),
+        noopFails: e.noopFails,
+        kind: e.kind ?? ("measure" as const),
+      })),
     redLines: form.redLines
       .split("\n")
       .map((r) => r.trim())
@@ -360,7 +372,7 @@ function ContractCard({
             <Body
               key={e.id}
               colors={colors}
-              text={`${e.id}  ${e.text}${e.noopFails ? "  （什么都不改时不成立）" : ""}`}
+              text={`${e.id} ［${kindLabel(e.kind)}］ ${e.text}${e.noopFails ? "  （什么都不改时不成立）" : ""}`}
             />
           ))}
           <Label colors={colors} text="红线" />
@@ -390,7 +402,7 @@ function ContractCard({
             <Body
               key={e.id}
               colors={colors}
-              text={`${e.id}  ${e.text}${e.noopFails ? "  （什么都不改时不成立）" : ""}`}
+              text={`${e.id} ［${kindLabel(e.kind)}］ ${e.text}${e.noopFails ? "  （什么都不改时不成立）" : ""}`}
             />
           ))}
           <Body
@@ -643,7 +655,15 @@ function ContractEditor({
               onChangeText={(text) => setEvidence(i, { text })}
               colors={colors}
             />
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 16 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 16, flexWrap: "wrap" }}>
+              <Check
+                on={e.kind === "deliverable"}
+                label="产出要求（交给 Worker；不勾则只由审查者度量）"
+                onPress={() =>
+                  setEvidence(i, { kind: e.kind === "deliverable" ? "measure" : "deliverable" })
+                }
+                colors={colors}
+              />
               <Check
                 on={e.noopFails}
                 label="什么都不改时，这条不成立"
