@@ -4,9 +4,10 @@ import contribute from "../index.server";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import {
   configSchema,
+  contractSchema,
   actionSchema,
   scheduleRecordSchema,
   type State,
@@ -47,7 +48,14 @@ import {
   worktreeDelivery,
 } from "./repo";
 import { existsSync, readFileSync } from "node:fs";
-import { reviewBrief, reviewerMode } from "./governance";
+import {
+  contractText,
+  recheckBrief,
+  reviewBrief,
+  reviewerMode,
+  workerBrief,
+  workerContractText,
+} from "./governance";
 const cfg = configSchema.parse({});
 const register = {
   op: "register_worker",
@@ -274,7 +282,7 @@ test("registered hooks, native tools, dispatcher and handoff share workspace aut
     },
     ctx,
   );
-  assert.equal(open.tools.length, 11);
+  assert.equal(open.tools.length, 12);
   assert.match(open.appendSystemPrompt.join(" "), /只做决策/);
   const invoke = (name: string, agentId: string, data: unknown) =>
     open.tools
@@ -1760,7 +1768,27 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   await rpc({ op: "lock_contract", track: "t" });
   await assert.rejects(rpc({ op: "lock_contract", track: "t" }), /没有待生效的草稿/);
   assert.match(sent.at(-1)!.text, /用户已锁定/);
-  await invoke("ct_register_worker", "chief", register.data);
+  // On a contracted track the plugin creates the Worker and writes its brief; nobody registers one by hand.
+  await assert.rejects(invoke("ct_register_worker", "chief", register.data), /ct_dispatch_worker/);
+  await assert.rejects(invoke("ct_register_worker", "worker", register.data), /ct_dispatch_worker/);
+  const order = { track: "t", goal: "重做排序", workspaceId: "w", provider: "gemini/pro", leases: ["DB/Orders"] };
+  await assert.rejects(invoke("ct_dispatch_worker", "worker", order), /大管家/);
+  await assert.rejects(invoke("ct_dispatch_worker", "chief", { ...order, track: "nope" }), /没有生效中的契约/);
+  await assert.rejects(invoke("ct_dispatch_worker", "chief", { ...order, note: "x".repeat(501) }));
+  const dispatched = await invoke("ct_dispatch_worker", "chief", { ...order, note: "从 ranking/ 目录看起" });
+  assert.match(dispatched.text, /任务书由总控台按契约生成/);
+  const workerId = created[0].agentId;
+  providers[workerId] = "gemini";
+  const workerBriefText = sent.find((m) => m.to === workerId)!.text;
+  assert.match(workerBriefText, /重做排序[\s\S]*让排序更贴近真实热度[\s\S]*不得放宽安全阈值[\s\S]*从 ranking\/ 目录看起/);
+  // The acceptance measures are the reviewer's business and are not handed to the Worker.
+  assert.doesNotMatch(workerBriefText, /top-30 的 3h 增长/);
+  let board = (await rpc({ op: "get_status", data: {} })).state as State;
+  assert.deepEqual(
+    board.workers.map((w) => [w.agentId, w.briefed, w.status]),
+    [[workerId, true, "active"]],
+  );
+  created.length = 0;
   await assert.rejects(invoke("ct_submit_verdict", "chief", passing), /大管家不能/);
   await assert.rejects(invoke("ct_submit_verdict", "judge", passing), /只有总控台派出/);
   const review = { track: "t", commit: "abc123", note: "看 experiments/ 目录" };
@@ -1793,6 +1821,31 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   assert.deepEqual([cards[0].to, cards[0].item.kind, cards[0].item.data.overall], ["chief", "verdict", "FAIL"]);
   assert.match(sent.at(-1)!.text, /判决原文[\s\S]*FAIL[\s\S]*E1 未达成/);
   assert.match(notes[0].title, /FAIL/);
+  // The fix goes back to the reviewer who failed it: no new session, only what did not pass.
+  await assert.rejects(
+    invoke("ct_request_review", "chief", { track: "t", commit: "abc123" }),
+    /就是上次未通过的那一个/,
+  );
+  const before = created.length;
+  const again = await invoke("ct_request_review", "chief", { track: "t", commit: "fix789" });
+  assert.equal(created.length, before);
+  assert.match(again.text, /交回原审查者做第 2 轮复验/);
+  assert.equal(sent.at(-1)!.to, judge);
+  assert.match(sent.at(-1)!.text, /第 2 轮复验[\s\S]*fix789[\s\S]*git diff abc123\.\.fix789[\s\S]*E1 未达成/);
+  await invoke("ct_submit_verdict", judge, {
+    track: "t",
+    summary: "修复有效",
+    criteria: [
+      { evidenceId: "E1", result: "pass", measured: "481", baseline: "461" },
+      { evidenceId: "E2", result: "pass", measured: "0.31%" },
+    ],
+  });
+  board = (await rpc({ op: "get_status", data: {} })).state as State;
+  assert.deepEqual(
+    [board.verdicts.at(-1)!.overall, board.verdicts.at(-1)!.round, board.verdicts.at(-1)!.subject.commit],
+    ["PASS", 2, "fix789"],
+  );
+  assert.match(sent.at(-1)!.text, /原审查者第 2 轮复验[\s\S]*PASS/);
   const base = hooks.get("worktree.create.before")!;
   // Not a git repo: the request is left as the caller made it.
   assert.equal(
@@ -1964,7 +2017,8 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   await rpc({ op: "manage_sentinel", data: { action: "delete", sentinelId: "soft" } });
   // A close gate keeps the lease open until the worker's own directory passes.
   const active = st.workers.find((w) => w.status === "active")!;
-  mkdirSync(join(home, active.worktree), { recursive: true });
+  const activeDir = isAbsolute(active.worktree) ? active.worktree : join(home, active.worktree);
+  mkdirSync(activeDir, { recursive: true });
   await rpc({
     op: "manage_sentinel",
     data: {
@@ -1978,7 +2032,7 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   assert.equal(st.workers.find((w) => w.workerId === active.workerId)!.status, "active");
   // A failed gate is the worker's to fix; it does not raise a red alert on its own.
   assert.equal(st.redAlerts.filter((x) => x.status === "open" && x.source.includes("测试必须通过")).length, 0);
-  writeFileSync(join(home, active.worktree, "passed.txt"), "ok");
+  writeFileSync(join(activeDir, "passed.txt"), "ok");
   await invoke("ct_close_worker", active.agentId, close);
   st = (await rpc({ op: "get_status", data: {} })).state as State;
   assert.equal(st.workers.find((w) => w.workerId === active.workerId)!.status, "closed");
@@ -2339,4 +2393,116 @@ test("reviewer mode: blank or 'unattended' means no prompts, 'default' leaves it
   assert.equal(reviewerMode("unattended", "claude/opus"), "bypassPermissions");
   assert.equal(reviewerMode("default", "codex"), undefined);
   assert.equal(reviewerMode("auto", "codex"), "auto");
+});
+
+test("a Worker is shown what to build, not how it will be measured", () => {
+  const s = chief();
+  act(s, { op: "start_contract", requirement: "把空出的三个月用起来" });
+  const data = {
+    track: "r",
+    goal: "把空出的三个月纳入训练",
+    boundary: "线上评分服务",
+    evidence: [
+      { id: "D1", text: "置信区间写入 metrics_summary.json", kind: "deliverable" },
+      { id: "M1", text: "全量区分度不低于 0.885", noopFails: true },
+    ],
+    redLines: ["90 天隔离不能动"],
+  };
+  apply(s, actionSchema.parse({ op: "draft_contract", data }), cfg, { callerAgentId: "a" });
+  const c = s.contracts[0];
+  // Unmarked evidence is a measure: nothing reaches the Worker by default.
+  assert.deepEqual(c.draft!.evidence.map((e) => e.kind), ["deliverable", "measure"]);
+  act(s, { op: "lock_contract", track: "r" });
+  const forWorker = workerContractText(c);
+  assert.match(forWorker, /把空出的三个月纳入训练[\s\S]*90 天隔离不能动[\s\S]*D1：置信区间写入/);
+  assert.doesNotMatch(forWorker, /0\.885/);
+  assert.match(forWorker, /不需要自证达标/);
+  assert.match(workerBrief(c, { goal: "扩充训练集" }), /delivered 里逐条写明[\s\S]*D1/);
+  // The Chief and the reviewer still see everything, with each item labelled.
+  assert.match(contractText(c), /D1［产出要求］[\s\S]*M1［验收度量］：全量区分度不低于 0\.885/);
+  // A briefed Worker's system prompt carries the short version too.
+  act(s, { op: "register_worker", data: { ...register.data, agentId: "w1", track: "r" } });
+  const w = s.workers[0];
+  w.briefed = true;
+  assert.doesNotMatch(instructions(s, "w1"), /0\.885/);
+  assert.match(instructions(s, "w1"), /D1：置信区间写入/);
+  // It cannot close while a deliverable is unaccounted for: this is what catches a dropped output.
+  const close = (extra: object) =>
+    act(s, { op: "close_worker", data: { workerId: w.workerId, summary: "done", ...extra } });
+  assert.throws(() => close({}), /还不能收工[\s\S]*D1/);
+  assert.throws(() => close({ delivered: [{ evidenceId: "M1", where: "x" }] }), /D1/);
+  close({ delivered: [{ evidenceId: "D1", where: "metrics_summary.json 的 ci95 字段" }] });
+  assert.equal(w.status, "closed");
+  assert.equal(w.delivered![0].evidenceId, "D1");
+  // Contracts written before the split keep handing everything to the Worker.
+  const legacy = contractSchema.parse({
+    track: "old",
+    revision: 1,
+    locked: { goal: "g", boundary: "b", evidence: [{ id: "E1", text: "旧证据" }] },
+  });
+  assert.match(workerContractText(legacy), /E1：旧证据/);
+});
+
+test("a re-check by the same reviewer carries over what passed and re-judges what did not", () => {
+  const s = contracted();
+  act(s, { op: "lock_contract", track: "t" });
+  const first = verdict(s, {
+    ...passing,
+    commit: "aaa",
+    criteria: [
+      { evidenceId: "E1", result: "pass", measured: "481", baseline: "461" },
+      { evidenceId: "E2", result: "fail", measured: "回退到 0.9%" },
+    ],
+  });
+  assert.equal(first.overall, "FAIL");
+  assert.throws(
+    () => apply(s, actionSchema.parse({ op: "submit_verdict", data: passing }), cfg, { callerAgentId: "judge" }),
+    /总控台会通知你复验/,
+  );
+  const text = recheckBrief(s.contracts[0], first, { sha: "bbb", round: 2, checkout: true });
+  assert.match(text, /git checkout --detach bbb[\s\S]*git diff aaa\.\.bbb[\s\S]*E2 未达成[\s\S]*上次已通过的证据（E1）[\s\S]*不要重跑/);
+  act(s, {
+    op: "register_reviewer",
+    reviewer: {
+      agentId: "judge",
+      track: "t",
+      kind: "acceptance",
+      provider: "codex",
+      commit: "bbb",
+      noteLength: 0,
+      previousVerdictId: first.verdictId,
+      round: 2,
+    },
+  });
+  // Only the failed item is re-judged; E1 is left out and carried over.
+  apply(
+    s,
+    actionSchema.parse({
+      op: "submit_verdict",
+      data: { track: "t", summary: "已修复", criteria: [{ evidenceId: "E2", result: "pass", measured: "0.30%" }] },
+    }),
+    cfg,
+    { callerAgentId: "judge", callerProvider: "codex", workerProviders: ["gemini"] },
+  );
+  const second = s.verdicts.at(-1)!;
+  assert.deepEqual(
+    [second.overall, second.round, second.subject.commit, second.criteria.map((c) => Boolean(c.carried))],
+    ["PASS", 2, "bbb", [true, false]],
+  );
+  assert.equal(second.criteria[0].measured, "481");
+  // What failed last time is never carried: leaving it out is "not tested".
+  act(s, { op: "unarchive_contract", track: "t" });
+  const s2 = contracted();
+  act(s2, { op: "lock_contract", track: "t" });
+  const f2 = verdict(s2, { ...passing, criteria: [{ evidenceId: "E1", result: "fail", measured: "1", baseline: "2" }] });
+  act(s2, {
+    op: "register_reviewer",
+    reviewer: { agentId: "judge", track: "t", kind: "acceptance", provider: "codex", commit: "c", noteLength: 0, previousVerdictId: f2.verdictId, round: 2 },
+  });
+  apply(s2, actionSchema.parse({ op: "submit_verdict", data: { track: "t", summary: "x", criteria: [] } }), cfg, {
+    callerAgentId: "judge",
+    callerProvider: "codex",
+    workerProviders: ["gemini"],
+  });
+  assert.equal(s2.verdicts.at(-1)!.overall, "INCOMPLETE");
 });

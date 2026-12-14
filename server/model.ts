@@ -16,7 +16,9 @@ import {
   dedupeFindings,
   contractOf,
   contractText,
+  deliverablesOf,
   liveContracts,
+  workerContractText,
   lockContract,
   recordVerdict,
   setDraft,
@@ -192,6 +194,18 @@ export function apply(
           throw Error(
             `Worker 的工作目录还有 ${dirty} 处未提交改动（${w.worktree}）：交付物必须是一个提交。请先在该分支提交，再关闭；确属不需要保留的改动，可传 leaveUncommitted=true 并写明 reason（会在总控台留痕）`,
           );
+        // A briefed Worker answers for the contract's deliverables, one by one: this is what
+        // catches an output that was planned and then quietly never landed.
+        const contract = liveContracts(s).find((c) => c.track === w.track);
+        const must = w.briefed && contract ? deliverablesOf(contract) : [];
+        const missing = must.filter(
+          (e) => !d.delivered?.some((x) => x.evidenceId === e.id),
+        );
+        if (missing.length && !gone && !d.leaveUncommitted)
+          throw Error(
+            `还不能收工：契约要求的产出里有 ${missing.length} 项没有说明落在哪里——${missing.map((e) => `${e.id}（${e.text.slice(0, 60)}）`).join("；")}。请在 delivered 里逐条写明文件或位置；确实没做出来的，先做完再收工`,
+          );
+        if (d.delivered?.length) w.delivered = d.delivered;
         if (dirty > 0 && d.leaveUncommitted && !d.reason)
           throw Error("leaveUncommitted 需要同时给出 reason");
         Object.assign(w, {
@@ -267,6 +281,8 @@ export function apply(
       s.reviewers.push({
         ...a.reviewer,
         worktree: a.reviewer.worktree ?? null,
+        previousVerdictId: a.reviewer.previousVerdictId ?? null,
+        round: a.reviewer.round ?? 1,
         revision: c.revision,
         createdAtUtc: now,
         verdictId: null,
@@ -275,6 +291,7 @@ export function apply(
       return;
     }
     case "request_review":
+    case "dispatch_worker":
       // Creating the session is the server's job; nothing to record here.
       return;
     case "submit_verdict": {
@@ -924,6 +941,8 @@ export function instructions(
       "  5. 交代复杂度与测试盲区：汇报方案、实验通过或准备上线时，顺带说清这次比原来新增了什么复杂度，以及当前验证没覆盖哪些盲区。",
       "- 日常需求默认直接办：拆解后派 Worker 去做，交付物是提交，做完向用户说明结果。不要为日常需求起草契约，也不要为此等用户确认。",
       "- 契约流程只由用户发起：用户输入 /contract 并说明需求后，你才用 ct_draft_contract 起草。工具会返回排好版的契约全文，你必须把它原样贴给用户（不改写、不省略、不加评价），由用户输入 /lock 确认生效（你不能代为生效）；验收用 ct_request_review 派出独立审查者，判决原文由总控台直接给用户，你不转述成别的结论。已有契约的轨道验收未通过时，修订稿仍由你起草。",
+      "- 起草契约时，每条成功证据都要标 kind：deliverable（产出要求：必须做出来的东西，例如某个文件里要有某项输出）或 measure（验收度量：阈值、对照、压测这类评判质量的方式）。Worker 只会看到产出要求，度量只由独立审查者检验。证据宁少勿多，一条只说一件事；用户原话里没有的阈值，先问用户再写。",
+      "- 有锁定契约的轨道，用 ct_dispatch_worker 派单：任务书由总控台按契约生成，你只提供一句目标、要用的工作区和模型，以及至多 500 字的线索（去哪里看、可以复用什么），不要复述契约，也不要把验收度量告诉 Worker。验收未通过后，把修复提交再交给 ct_request_review，总控台会让原审查者只复验没过的部分。",
       "- 如果你判断某个日常需求其实风险高、范围大或难以回退（数据迁移、对外接口、删除数据、上线发布等），向用户说明理由并建议改用 /contract；可回退的部分照常推进，不可回退的操作等用户答复后再做。",
       "- 流程由总控台强制，不必背规则：工具不允许时会直接拒绝并说明原因，照报错处理即可。",
       s.contractRequest
@@ -966,7 +985,9 @@ export function instructions(
       `你是本项目已登记的【Worker】（workerId=${worker.workerId}，独占租约：${worker.leases.join(", ")}）。`,
       "- 无需重复调用 ct_register_worker；任务完成或中止时调用 ct_close_worker 提交摘要并释放租约（若由大管家统一回收，请在回报中说明）。",
       "- 交付物是提交：收尾前把改动提交到你自己的分支（不推送、不合并也可以），工作目录有未提交改动时租约无法正常关闭。你不能给自己的产出下判决。",
-      ...liveContracts(s).filter((x) => x.track === worker.track).map(contractText),
+      ...liveContracts(s)
+        .filter((x) => x.track === worker.track && x.locked)
+        .map(workerContractText),
       "- Worker 汇报格式：Header 用 1–3 行写清状态、关键产物路径、核心验证或反证；Body 自由表达洞察，长日志写入磁盘产物。（若派单明确要求严格 JSON 等结构化格式，以派单要求为准。）",
       ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
     ].join("\n");

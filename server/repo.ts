@@ -208,6 +208,17 @@ export async function worktreeDelivery(root: string, worktree: string) {
   }
 }
 
+/** Full SHA of a commit-ish in the project's repository, or "" when there is none. */
+export async function resolveCommit(root: string, commit: string) {
+  const ref = commit.trim();
+  if (!root || !existsSync(root) || !ref || ref.startsWith("-")) return "";
+  try {
+    return await git(root, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+  } catch {
+    return "";
+  }
+}
+
 /**
  * A detached checkout of the commit under review, for the reviewer alone: it cannot
  * touch anyone's working directory, and what it judges is exactly that commit.
