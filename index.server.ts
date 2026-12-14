@@ -89,6 +89,35 @@ export default function contribute(server: PluginServerContext) {
     { agentId: string; workspaceId: string; title: string }
   >();
   const known = new Map<string, PluginHandlerContext["paseo"]>();
+  const sendingClose = new Set<string>();
+  async function notifyClose(scope: string, id: string, paseo: PluginHandlerContext["paseo"]) {
+    if (sendingClose.has(id)) return;
+    sendingClose.add(id);
+    try {
+      // A concurrent close, retry or Chief rotation may have changed the ledger.
+      const current = store.read(scope);
+      const w = current.workers.find((x) => x.workerId === id);
+      if (!w?.closeNoticePending || !current.chief) return;
+      const text = [
+        `🔔 Worker 收工 [${w.track}] ${w.outcome ?? "completed"}（workerId=${id}，agentId=${w.agentId}）`,
+        `任务：${w.goal.slice(0, 300)}`,
+        w.deliveredCommit && `工作区 HEAD：${w.deliveredCommit}`,
+        w.uncommittedAtClose && `未提交改动：${w.uncommittedAtClose} 处`,
+        ...(w.delivered ?? []).map((d) => `${d.evidenceId}：${d.where}`),
+        `Worker 摘要：${w.summary.slice(0, 1200)}`,
+        "租约已释放。请核对交付和未解决项，再按任务约定继续。收工不代表验收通过。",
+      ].filter(Boolean).join("\n");
+      await paseo.agents.ref(current.chief.agentId).send(text, { activeTurnBehavior: "queue" });
+      store.update(scope, (s) => {
+        const worker = s.workers.find((x) => x.workerId === id);
+        if (worker) delete worker.closeNoticePending;
+      });
+    } catch (e) {
+      console.warn("Control Tower Worker close notification pending", id, e);
+    } finally {
+      sendingClose.delete(id);
+    }
+  }
   const workspaceToScope = new Map<string, string>();
   const scopeRoot = new Map<string, string>();
   const agentScheduleMeta = new Map<
@@ -1281,6 +1310,7 @@ export default function contribute(server: PluginServerContext) {
       // Unreviewed work is fine while it is small; past that the user should know it happened.
       const id = inputs.close_worker.parse(actionToApply.data).workerId;
       const w = state.workers.find((x) => x.workerId === id);
+      if (w?.closeNoticePending) await notifyClose(scopeId, id, paseo);
       if (
         w?.unreviewed &&
         ((w.changedFiles ?? 0) > cfg.largeChangeFiles ||
@@ -1749,6 +1779,10 @@ export default function contribute(server: PluginServerContext) {
 
         // Worker liveness & completion transition watcher (routes updates to current Chief even after rotation).
         if (paseo) {
+          for (const w of s.workers.filter((x) => x.closeNoticePending)) {
+            if (closed) return;
+            await notifyClose(s.workspaceId, w.workerId, paseo);
+          }
           for (const w of s.workers.filter((x) => x.status === "active")) {
             if (closed) return;
             try {
@@ -1784,7 +1818,11 @@ export default function contribute(server: PluginServerContext) {
                     target.lastObservedStatus = currentStatus;
                   }
                 });
-                if (transitionedFromRunning && updated.chief) {
+                // refresh() can race a self-close that already queued its own receipt.
+                if (
+                  transitionedFromRunning && updated.chief &&
+                  updated.workers.some((x) => x.workerId === w.workerId && x.status === "active")
+                ) {
                   await paseo.agents
                     .ref(updated.chief.agentId)
                     .send(

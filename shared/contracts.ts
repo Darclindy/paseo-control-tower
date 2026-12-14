@@ -815,6 +815,7 @@ export const stateSchema = z.object({
       summary: z.string(),
       staleReason: z.string().nullable().optional(),
       lastObservedStatus: z.string().nullable().optional(),
+      closeNoticePending: z.boolean().optional(),
       deliveredCommit: z.string().nullable().optional(),
       // Created and briefed by the plugin from the contract (ct_dispatch_worker).
       briefed: z.boolean().optional(),

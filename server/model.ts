@@ -214,6 +214,9 @@ export function apply(
           );
         if (d.delivered?.length) w.delivered = d.delivered;
         if (stopped) w.outcome = stopped;
+        // Persist the notification with the first successful self-close only.
+        if (s.chief && s.chief.agentId !== w.agentId && meta?.callerAgentId === w.agentId)
+          w.closeNoticePending = true;
         if (dirty > 0 && d.leaveUncommitted && !d.reason)
           throw Error("leaveUncommitted 需要同时给出 reason");
         Object.assign(w, {
@@ -890,7 +893,7 @@ function prune(s: State) {
     let left = extra;
     return all.filter((x) => !(done(x) && left-- > 0));
   };
-  s.workers = drop(s.workers, (w) => w.status === "closed");
+  s.workers = drop(s.workers, (w) => w.status === "closed" && !w.closeNoticePending);
   s.redAlerts = drop(s.redAlerts, (a) => a.status === "resolved");
 }
 
