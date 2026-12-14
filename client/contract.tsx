@@ -40,6 +40,7 @@ type Form = {
   evidence: EvidenceRow[];
   redLines: string;
   tier: Tier;
+  reviewer: string;
 };
 
 const TIERS: { value: Tier; label: string; hint: string }[] = [
@@ -58,6 +59,7 @@ function toForm(track: string, f: ContractFields | null): Form {
       : [{ text: "", noopFails: true }],
     redLines: f?.redLines.join("\n") ?? "",
     tier: f?.tier ?? "mid",
+    reviewer: f?.reviewer ?? "",
   };
 }
 
@@ -78,6 +80,7 @@ function fromForm(form: Form) {
       .map((r) => r.trim())
       .filter(Boolean),
     tier: form.tier,
+    reviewer: form.reviewer.trim(),
   };
 }
 
@@ -511,8 +514,8 @@ function ContractCard({
             colors={colors}
           />
           <FormField
-            label="审查模型（留空用设置里的默认审查模型）"
-            placeholder="例如 codex/gpt-5.4，须与执行者不同来源"
+            label="审查模型（留空则用契约里写的，其次是设置里的默认审查模型）"
+            placeholder="例如 codex/gpt-5.4"
             value={review.provider}
             onChangeText={(provider) => setReview({ ...review, provider })}
             colors={colors}
@@ -730,6 +733,13 @@ function ContractEditor({
         </View>
         <Label colors={colors} text={TIERS.find((t) => t.value === form.tier)!.hint} />
       </View>
+      <FormField
+        label="审查模型 — 这条轨道由谁验收（可留空）"
+        placeholder="例如 codex/gpt-5.4；留空则验收时再选，或用设置里的默认审查模型"
+        value={form.reviewer}
+        onChangeText={(reviewer) => setForm({ ...form, reviewer })}
+        colors={colors}
+      />
       {problems.length > 0 && (
         <Text style={{ color: colors.statusWarning, fontSize: 12 }}>
           还不能锁定：{problems.join("；")}

@@ -804,11 +804,17 @@ export default function contribute(server: PluginServerContext) {
           };
         }
       }
-      const provider = cfg.reviewerProvider || d.provider || "";
-      if (!provider)
+      // Who reviews: the contract's own choice first, then what the caller asked for, then the
+      // default from the settings. When reviewer and Worker must differ, the first of these
+      // that does is used, so a clashing default does not stall the review.
+      const candidates = [c.locked?.reviewer, d.provider, cfg.reviewerProvider]
+        .map((x) => (x ?? "").trim())
+        .filter((x, i, a) => x && a.indexOf(x) === i);
+      if (!candidates.length)
         throw Error(
-          "未指定审查者模型：请传 provider（如 codex/gpt-5.4），或由用户在总控台设置里填写默认审查模型",
+          "未指定审查者模型：请传 provider（如 codex/gpt-5.4），或在契约里写明审查模型，或由用户在总控台设置里填写默认审查模型",
         );
+      let provider = candidates[0];
       if (cfg.reviewerProviderMustDiffer) {
         const used = new Set<string>();
         for (const w of current.workers
@@ -821,10 +827,12 @@ export default function contribute(server: PluginServerContext) {
             // A vanished worker cannot be compared; the verdict-time check still applies.
           }
         }
-        if (used.has(providerFamily(provider)))
+        const free = candidates.find((x) => !used.has(providerFamily(x)));
+        if (!free)
           throw Error(
-            `审查者不能与该轨道执行者使用同一模型来源（${providerFamily(provider)}）：请换一个 provider`,
+            `审查者不能与该轨道执行者使用同一模型来源（${[...used].join("、")}），而可选的审查模型（${candidates.join("、")}）都与之相同：请在 provider 里传一个不同来源的模型再调用一次，不需要用户改设置`,
           );
+        provider = free;
       }
       const agentId = randomUUID();
       const title = `${d.kind === "challenge" ? "挑战" : "验收"} · ${d.track} · 第 ${c.revision} 版`;
@@ -1532,11 +1540,11 @@ export default function contribute(server: PluginServerContext) {
           close_worker:
             "Record outcome summary and release the worker's exclusive resource leases. Rejected while the worker's own worktree has uncommitted changes: the deliverable is normally a commit (files in an agreed, untracked location when the boundary forbids touching tracked files). A Worker dispatched by Control Tower must list, in delivered, where each deliverable of its contract ended up. To stop honestly without them, set outcome to blocked, partial or invalidated (the premise was disproved) and give the reason: that is a valid delivery.",
           draft_contract:
-            "Chief only. Draft or propose a revision of a track's intent contract (goal, usage boundary, success evidence, red lines, tier). Drafts are not binding and you cannot make one effective. The tool returns the full draft laid out for reading: paste it to the user verbatim in your reply. The user makes it effective by typing /lock; do not ask them to open the panel.",
+            "Chief only. Draft or propose a revision of a track's intent contract (goal, usage boundary, success evidence, red lines, tier). Optionally set reviewer to the model that should review this track (e.g. codex/gpt-5.4); pick one from a different source than the model you plan to give the Worker. Drafts are not binding and you cannot make one effective. The tool returns the full draft laid out for reading: paste it to the user verbatim in your reply. The user makes it effective by typing /lock; do not ask them to open the panel.",
           dispatch_worker:
             "Chief only, for a track with a locked contract. Control Tower creates the Worker in the workspace you name and writes its brief from the contract (goal, boundary, red lines, deliverables; the acceptance measures are withheld). Give a one-line goal, the workspaceId, the provider and leases; note (max 500 chars) may only point at where to look or what to reuse. Do not restate the contract. After a failed verdict, call it again to dispatch the fix (name the previous Worker's workspace to hand it back to that Worker): Control Tower gives the Worker the reviewer's findings verbatim, so do not retell the verdict, prescribe the root cause or the fix, state expected numbers, or demand a pass.",
           request_review:
-            "Chief only. Ask Control Tower to dispatch an independent reviewer for a track with a locked contract. Give the commit under review; the plugin picks a different model family from the track's workers and writes the reviewer's brief from the contract. note (max 300 chars) may only point at where to look. After a failed verdict, call it again with the fix commit: the same reviewer re-checks only what did not pass.",
+            "Chief only. Ask Control Tower to dispatch an independent reviewer for a track with a locked contract. Give the commit under review; the reviewer model is the contract's reviewer if set, else your provider, else the default from the settings (when reviewer and Worker must differ, the first of these that does is used); the plugin writes the reviewer's brief from the contract. note (max 300 chars) may only point at where to look. After a failed verdict, call it again with the fix commit: the same reviewer re-checks only what did not pass.",
           submit_verdict:
             "Only for the reviewer session Control Tower dispatched via ct_request_review. Submit the acceptance/challenge verdict against the locked contract: one entry per evidence id with pass/fail/not_tested, the measured result, and the do-nothing baseline where the evidence requires it. The plugin computes the overall verdict and shows it to the user verbatim.",
           manage_hypothesis:

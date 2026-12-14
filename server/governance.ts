@@ -144,6 +144,7 @@ type FieldsInput = {
   }[];
   redLines: string[];
   tier: ContractFields["tier"];
+  reviewer?: string;
 };
 
 export function normalizeFields(input: FieldsInput): ContractFields {
@@ -167,6 +168,7 @@ export function normalizeFields(input: FieldsInput): ContractFields {
     evidence,
     redLines: input.redLines.map((r) => r.trim()).filter(Boolean),
     tier: input.tier,
+    reviewer: (input.reviewer ?? "").trim(),
   };
 }
 
@@ -617,6 +619,7 @@ export function contractText(c: Contract) {
     ),
     f.redLines.length ? "红线：" + f.redLines.join("；") : "红线：（未列）",
     `审查范围：${tierScope(f.tier)}`,
+    ...(f.reviewer ? [`审查模型：${f.reviewer}`] : []),
     c.halted
       ? `状态：已连续 ${c.failStreak} 次未通过，派单暂停，等待用户复盘`
       : `状态：已验收 ${c.attempts} 次，当前连续未通过 ${c.failStreak} 次`,
@@ -806,6 +809,8 @@ export function draftText(c: Contract) {
       : ["- 未列"]),
     "",
     `**档位** ${mark(prev?.tier !== d.tier)}${TIER_LABEL[d.tier]}`,
+    "",
+    `**审查模型** ${mark((prev?.reviewer ?? "") !== d.reviewer)}${d.reviewer || "未指定（验收时由大管家选，或用设置里的默认审查模型）"}`,
     "",
     "确认无误请输入 `/lock` 让它生效；要改哪里直接说。",
   ].join("\n");
