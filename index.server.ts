@@ -100,6 +100,24 @@ export default function contribute(server: PluginServerContext) {
   const reviewerScope = new Map<string, string>();
   // First review plus two re-checks; after that a fresh pair of eyes.
   const MAX_REVIEW_ROUNDS = 3;
+  /**
+   * Archives the workspace a review ran in. Only ever a workspace whose directory is one of
+   * the plugin's own checkouts: a reviewer placed in the Chief's workspace is left alone.
+   */
+  async function archiveReviewWorkspace(
+    paseo: PluginHandlerContext["paseo"],
+    r: State["reviewers"][number],
+  ) {
+    let workspaceId = r.workspaceId;
+    if (!workspaceId) {
+      const ref = paseo.agents.ref(r.agentId);
+      const info = await ref.refresh();
+      const cwd = info?.agent.cwd ?? "";
+      if (!cwd.startsWith(reviewsDir)) return;
+      workspaceId = ref.workspaceId ?? null;
+    }
+    if (workspaceId) await paseo.workspaces.archive(workspaceId);
+  }
   function seatScope(agentId: string) {
     const hit = reviewerScope.get(agentId);
     if (hit) return hit;
@@ -665,6 +683,7 @@ export default function contribute(server: PluginServerContext) {
                   commit: sha,
                   noteLength: d.note?.length ?? 0,
                   worktree: prevSeat.worktree,
+                  workspaceId: prevSeat.workspaceId,
                   previousVerdictId: last.verdictId,
                   round,
                 },
@@ -766,11 +785,46 @@ export default function contribute(server: PluginServerContext) {
           config: { provider, ...(modeId ? { modeId } : {}) },
           title,
         };
-        const reviewer = checkout
-          ? await paseo.agents.create({ ...options, cwd: checkout.path })
-          : await paseo.workspaces.ref(callerWorkspaceId).agents.create(options);
+        let reviewer;
+        if (!checkout) {
+          reviewer = await paseo.workspaces.ref(callerWorkspaceId).agents.create(options);
+        } else {
+          // The checkout lives outside the project directory. Filed as a workspace of this
+          // project, it shows up under the project instead of as a stray one named after its id.
+          const projectId = scopeId.startsWith("project:")
+            ? scopeId.slice("project:".length)
+            : undefined;
+          let home: Awaited<ReturnType<typeof paseo.workspaces.create>> | null = null;
+          if (projectId)
+            try {
+              home = await paseo.workspaces.create({
+                source: { kind: "directory", path: checkout.path, projectId },
+                title,
+              });
+            } catch (e) {
+              console.warn("Control Tower review workspace", e);
+            }
+          if (home) {
+            const workspaceId = home.id;
+            workspaceToScope.set(workspaceId, scopeId);
+            store.update(scopeId, (s) => {
+              const seat = s.reviewers.find((r) => r.agentId === agentId);
+              if (seat) seat.workspaceId = workspaceId;
+            });
+            reviewer = await home.agents.create(options);
+          } else {
+            reviewer = await paseo.agents.create({ ...options, cwd: checkout.path });
+          }
+        }
         await reviewer.send(reviewBrief(c, { ...d, checkout }));
       } catch (e) {
+        const made = store.read(scopeId).reviewers.find((r) => r.agentId === agentId)?.workspaceId;
+        if (made)
+          try {
+            await paseo.workspaces.archive(made);
+          } catch (err) {
+            console.warn("Control Tower review workspace rollback", err);
+          }
         store.update(scopeId, (s) => {
           s.reviewers = s.reviewers.filter((r) => r.agentId !== agentId);
         });
@@ -1692,6 +1746,20 @@ export default function contribute(server: PluginServerContext) {
             void checkSentinel(s.workspaceId, t, cfg).catch((e) =>
               console.warn("Control Tower sentinel", t.name, e),
             );
+        // Reviews from before workspaces were filed under the project: their checkout is already
+        // gone, but the stray workspace named after its id is still in the sidebar.
+        if (paseo)
+          for (const r of s.reviewers.filter((x) => !x.worktree && !x.tidied && x.verdictId)) {
+            try {
+              await archiveReviewWorkspace(paseo, r);
+            } catch (e) {
+              console.warn("Control Tower review workspace cleanup", r.agentId, e);
+            }
+            store.update(s.workspaceId, (x) => {
+              for (const seat of x.reviewers)
+                if (seat.agentId === r.agentId) seat.tidied = true;
+            });
+          }
         // A reviewer's checkout goes once its verdict has settled, or after a day without one.
         for (const r of s.reviewers.filter((x) => x.worktree)) {
           const settledAt = r.verdictId
@@ -1715,11 +1783,17 @@ export default function contribute(server: PluginServerContext) {
               Date.parse(x.createdAtUtc) > Date.parse(r.createdAtUtc),
           );
           if (!done || newer || !r.worktree!.startsWith(reviewsDir)) continue;
+          // Archiving needs a live connection; without one, wait for the next scan.
+          if (!paseo) continue;
           try {
+            await archiveReviewWorkspace(paseo, r);
             await removeReviewCheckout(s.root, r.worktree!);
             store.update(s.workspaceId, (x) => {
               for (const seat of x.reviewers)
-                if (seat.worktree === r.worktree) seat.worktree = null;
+                if (seat.worktree === r.worktree) {
+                  seat.worktree = null;
+                  seat.tidied = true;
+                }
             });
           } catch (e) {
             console.warn("Control Tower review checkout cleanup", r.worktree, e);
