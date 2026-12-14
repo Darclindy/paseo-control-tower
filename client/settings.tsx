@@ -107,7 +107,7 @@ function Editor({
       notifyChief: values.notifyChief,
       requireContract: values.requireContract,
       reviewerProviderMustDiffer: values.reviewerProviderMustDiffer,
-      failStreakHalt: Math.max(1, Math.round(Number(values.failStreakHalt)) || 3),
+      failStreakHalt: Math.max(1, Math.round(Number(values.failStreakHalt)) || 5),
       autoSyncMain: values.autoSyncMain,
       forceRemoteBase: values.forceRemoteBase,
       reviewerProvider: values.reviewerProvider.trim(),
@@ -327,14 +327,14 @@ function Editor({
               onChangeText={(v) => set({ ...values, largeChangeLines: v })}
             />
             <SettingsInput
-              label="连续几次未通过后暂停派单"
-              hint="默认 3。达到次数后该轨道暂停，等你在契约卡片上点「原契约继续」或修订契约；不改契约也能继续"
+              label="修复与验收最多来回几轮"
+              hint="默认 5。连续这么多次未通过后该轨道暂停派单，同一位审查者也最多复验到这一轮；暂停后等你在契约卡片上点「原契约继续」或修订契约；不改契约也能继续"
               initialValue={values.failStreakHalt}
               onChangeText={(v) => set({ ...values, failStreakHalt: v })}
             />
             <SettingsSwitch
               label="审查者与执行者必须来自不同模型"
-              hint="同一模型来源的会话给同轨道产出下的判决不被接受"
+              hint="默认关闭：审查者已有独立的会话、检出和任务书。打开后，同一模型来源的会话给同轨道产出下的判决不被接受"
               value={values.reviewerProviderMustDiffer}
               onValueChange={(v) =>
                 set({ ...values, reviewerProviderMustDiffer: v })
