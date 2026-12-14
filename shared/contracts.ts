@@ -428,6 +428,9 @@ export const sentinelSchema = z.object({
   // interval: run on a timer in the project root. worker_close: run in the worker's own
   // worktree when it closes; a failure keeps the lease open.
   when: z.enum(["interval", "worker_close"]).default("interval"),
+  // critical: notify the user and open a critical alert. warning: a warning alert for the
+  // Chief only; the user is not interrupted.
+  severity: z.enum(["warning", "critical"]).default("critical"),
   everyMinutes: z.number().int().positive().default(60),
   timeoutSeconds: z.number().int().positive().max(3600).default(300),
   enabled: z.boolean().default(true),
@@ -442,6 +445,7 @@ const sentinelInput = z.object({
   name: str.max(80),
   command: str.max(2000),
   when: z.enum(["interval", "worker_close"]).default("interval"),
+  severity: z.enum(["warning", "critical"]).default("critical"),
   everyMinutes: z.number().int().positive().max(10080).default(60),
   timeoutSeconds: z.number().int().positive().max(3600).default(300),
   enabled: z.boolean().default(true),

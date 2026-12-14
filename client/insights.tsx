@@ -175,6 +175,7 @@ type SentinelForm = {
   name: string;
   command: string;
   when: Sentinel["when"];
+  severity: Sentinel["severity"];
   everyMinutes: string;
   timeoutSeconds: string;
 };
@@ -182,6 +183,7 @@ const blank: SentinelForm = {
   name: "",
   command: "",
   when: "interval",
+  severity: "critical",
   everyMinutes: "60",
   timeoutSeconds: "300",
 };
@@ -212,6 +214,7 @@ export function SentinelSection({
             name: t.name,
             command: t.command,
             when: t.when,
+            severity: t.severity,
             everyMinutes: t.everyMinutes,
             timeoutSeconds: t.timeoutSeconds,
             enabled: t.enabled,
@@ -233,6 +236,7 @@ export function SentinelSection({
             name: form.name.trim(),
             command: form.command.trim(),
             when: form.when,
+            severity: form.severity,
             everyMinutes: Math.max(1, Math.round(Number(form.everyMinutes)) || 60),
             timeoutSeconds: Math.max(1, Math.round(Number(form.timeoutSeconds)) || 300),
             enabled: true,
@@ -294,6 +298,24 @@ export function SentinelSection({
             />
           </View>
           {form.when === "interval" && (
+            <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
+              <ActionButton
+                compact
+                label="严重：失败时通知我，并开严重红牌"
+                variant={form.severity === "critical" ? "primary" : "secondary"}
+                colors={colors}
+                onPress={() => setForm({ ...form, severity: "critical" })}
+              />
+              <ActionButton
+                compact
+                label="警告：只告知大管家，不打扰我"
+                variant={form.severity === "warning" ? "primary" : "secondary"}
+                colors={colors}
+                onPress={() => setForm({ ...form, severity: "warning" })}
+              />
+            </View>
+          )}
+          {form.when === "interval" && (
             <FormField
               label="间隔（分钟）"
               value={form.everyMinutes}
@@ -334,7 +356,9 @@ export function SentinelSection({
         const tone = !t.enabled
           ? colors.foregroundMuted
           : t.lastOk === false
-            ? colors.statusDanger
+            ? t.severity === "warning" && t.when === "interval"
+              ? colors.statusWarning
+              : colors.statusDanger
             : t.lastOk
               ? colors.statusSuccess
               : colors.foregroundMuted;
@@ -354,7 +378,10 @@ export function SentinelSection({
               </Text>
             </View>
             <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
-              {t.when === "interval" ? `每 ${t.everyMinutes} 分钟` : "Worker 收工时"} · {t.command}
+              {t.when === "interval"
+                ? `每 ${t.everyMinutes} 分钟 · ${t.severity === "critical" ? "严重" : "警告"}级`
+                : "Worker 收工时"}{" "}
+              · {t.command}
               {t.lastRunAtUtc
                 ? ` · 上次 ${t.lastRunAtUtc.slice(5, 16).replace("T", " ")} UTC`
                 : ""}
@@ -413,6 +440,7 @@ export function SentinelSection({
                     name: t.name,
                     command: t.command,
                     when: t.when,
+                    severity: t.severity,
                     everyMinutes: String(t.everyMinutes),
                     timeoutSeconds: String(t.timeoutSeconds),
                   })
