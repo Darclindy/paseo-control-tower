@@ -103,6 +103,8 @@ export const contractFieldsSchema = z.object({
   evidence: z.array(evidenceItem).default([]),
   redLines: z.array(str).default([]),
   tier: tierSchema.default("mid"),
+  // The model that reviews this track, e.g. "codex/gpt-5.4". Empty: chosen at review time.
+  reviewer: z.string().default(""),
 });
 export type ContractFields = z.infer<typeof contractFieldsSchema>;
 const contractFieldsInput = z.object({
@@ -120,6 +122,7 @@ const contractFieldsInput = z.object({
     .max(20),
   redLines: z.array(str.max(500)).max(20).default([]),
   tier: tierSchema.default("mid"),
+  reviewer: z.string().trim().max(80).optional(),
 });
 export const contractSchema = z.object({
   track: str,

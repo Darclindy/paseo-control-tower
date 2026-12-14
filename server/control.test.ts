@@ -2809,3 +2809,85 @@ test("auto-lock makes the Chief's draft binding at once, except after a failed v
   act(s, { op: "lock_contract", track: "t" });
   assert.deepEqual([c.revision, c.autoLocked, c.postFailRevision], [3, false, true]);
 });
+
+test("the reviewer model comes from the contract, then the caller, then the default; a clash never needs the settings", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "ct-rm-")),
+    previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const handlers = new Map<string, Function>();
+  const stop = contribute({
+    registerSettings: () => ({
+      read: async () => ({
+        status: "ready",
+        // The default reviewer is the same family as the Worker, and the two must differ.
+        values: { ...cfg, reviewerProviderMustDiffer: true, reviewerProvider: "gemini/pro" },
+      }),
+    }),
+    addHook: () => {},
+    handle: (contract: { name: string }, fn: Function) => handlers.set(contract.name, fn),
+    notifications: { send: async () => ({}) },
+  } as unknown as PluginServerContext);
+  t.after(stop);
+  const created: { agentId: string; provider: string }[] = [];
+  const ctx = {
+    paseo: {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: { provider: created.find((x) => x.agentId === id)?.provider ?? "gemini" },
+          }),
+          workspaceId: "w",
+          send: async () => {},
+          timeline: { append: async () => ({ seq: 1, epoch: "e" }) },
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({ workspaceDirectory: home }),
+          agents: {
+            create: async ({ agentId, config }: { agentId: string; config: { provider: string } }) => {
+              created.push({ agentId, provider: config.provider });
+              return { id: agentId, send: async () => {} };
+            },
+          },
+        }),
+      },
+    },
+  };
+  const rpc = (action: unknown) =>
+    handlers.get("tower.control")!({ workspaceId: "w", action: actionSchema.parse(action) }, ctx);
+  await rpc({ op: "crown", agentId: "chief", label: "Chief" });
+  const open = async (track: string, reviewer?: string) => {
+    await rpc({ op: "edit_contract", track, fields: { ...fields, reviewer } });
+    await rpc({ op: "lock_contract", track });
+    await rpc({
+      op: "dispatch_worker",
+      data: { track, goal: "做", workspaceId: "w", provider: "gemini/pro", leases: ["L/" + track] },
+    });
+    const board = (await rpc({ op: "get_status", data: {} })).state as State;
+    await rpc({
+      op: "close_worker",
+      data: { workerId: board.workers.at(-1)!.workerId, summary: "done" },
+    });
+  };
+  const review = (track: string, provider?: string) =>
+    rpc({ op: "request_review", data: { track, commit: "abc123", provider } });
+  await open("a");
+  // Nothing but the clashing default: the caller is told to name another model, not to edit settings.
+  await assert.rejects(review("a"), /同一模型来源[\s\S]*gemini\/pro[\s\S]*不需要用户改设置/);
+  await review("a", "codex/gpt");
+  assert.equal(created.at(-1)!.provider, "codex/gpt");
+  // The contract's own choice wins over both the caller and the default.
+  await open("b", "claude/opus");
+  await review("b", "codex/gpt");
+  assert.equal(created.at(-1)!.provider, "claude/opus");
+  // A contract that names the Worker's own family falls through to the next choice that differs.
+  await open("c", "gemini/flash");
+  await review("c", "codex/gpt");
+  assert.equal(created.at(-1)!.provider, "codex/gpt");
+});
