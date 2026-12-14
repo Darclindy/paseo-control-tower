@@ -281,6 +281,8 @@ export function apply(
       s.reviewers.push({
         ...a.reviewer,
         worktree: a.reviewer.worktree ?? null,
+        workspaceId: a.reviewer.workspaceId ?? null,
+        tidied: false,
         previousVerdictId: a.reviewer.previousVerdictId ?? null,
         round: a.reviewer.round ?? 1,
         revision: c.revision,

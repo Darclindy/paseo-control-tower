@@ -677,6 +677,7 @@ export const actionSchema = z.discriminatedUnion("op", [
       commit: z.string(),
       noteLength: z.number().int().nonnegative(),
       worktree: z.string().nullable().optional(),
+      workspaceId: z.string().nullable().optional(),
       previousVerdictId: z.string().nullable().optional(),
       round: z.number().int().positive().optional(),
     }),
@@ -848,6 +849,10 @@ export const stateSchema = z.object({
         verdictId: z.string().nullable().default(null),
         // The reviewer's own checkout of the commit under review; removed once it is done.
         worktree: z.string().nullable().default(null),
+        // The Paseo workspace made for the checkout, inside the project; archived with it.
+        workspaceId: z.string().nullable().default(null),
+        // The reviewer's workspace has been archived (or there was none to archive).
+        tidied: z.boolean().default(false),
         // Set when this seat is a re-check of a fix by the reviewer who failed the last one.
         previousVerdictId: z.string().nullable().default(null),
         round: z.number().int().positive().default(1),

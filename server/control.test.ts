@@ -2506,3 +2506,113 @@ test("a re-check by the same reviewer carries over what passed and re-judges wha
   });
   assert.equal(s2.verdicts.at(-1)!.overall, "INCOMPLETE");
 });
+
+test("a review checkout is filed as a workspace of the project, not as a stray project", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "ct-rws-")),
+    repo = mkdtempSync(join(tmpdir(), "ct-rws-repo-")),
+    previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  });
+  const g = (...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+      cwd: repo,
+      encoding: "utf8",
+    }).trim();
+  g("init", "-q", "-b", "main");
+  writeFileSync(join(repo, "a.txt"), "1\n");
+  g("add", ".");
+  g("commit", "-q", "-m", "base");
+  const sha = g("rev-parse", "HEAD");
+
+  const handlers = new Map<string, Function>();
+  const stop = contribute({
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: cfg }) }),
+    addHook: () => {},
+    handle: (contract: { name: string }, fn: Function) => handlers.set(contract.name, fn),
+    notifications: { send: async () => ({}) },
+  } as unknown as PluginServerContext);
+  t.after(stop);
+  const made: { source: { kind: string; path: string; projectId?: string }; title?: string }[] = [];
+  const agents: { via: string; agentId: string }[] = [];
+  const archived: string[] = [];
+  let failCreate = false;
+  const agentHandle = (agentId: string) => ({ id: agentId, send: async () => {} });
+  const ctx = {
+    paseo: {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({ agent: { provider: "gemini" } }),
+          workspaceId: "w",
+          send: async () => {},
+        }),
+        create: async ({ agentId }: { agentId: string }) => {
+          agents.push({ via: "bare", agentId });
+          return agentHandle(agentId);
+        },
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({ projectId: "p1", projectRootPath: repo }),
+          agents: {
+            create: async ({ agentId }: { agentId: string }) => {
+              agents.push({ via: "chief-workspace", agentId });
+              return agentHandle(agentId);
+            },
+          },
+        }),
+        create: async (o: (typeof made)[number]) => {
+          if (failCreate) throw Error("host too old");
+          made.push(o);
+          return {
+            id: "wks_review" + made.length,
+            agents: {
+              create: async ({ agentId }: { agentId: string }) => {
+                agents.push({ via: "wks_review" + made.length, agentId });
+                return agentHandle(agentId);
+              },
+            },
+          };
+        },
+        archive: async (id: string) => {
+          archived.push(id);
+          return {};
+        },
+      },
+    },
+  };
+  const rpc = (action: unknown) =>
+    handlers.get("tower.control")!(
+      { workspaceId: "w", action: actionSchema.parse(action) },
+      ctx,
+    );
+  await rpc({ op: "crown", agentId: "chief", label: "Chief" });
+  await rpc({ op: "edit_contract", track: "t", fields });
+  await rpc({ op: "lock_contract", track: "t" });
+  const out = await rpc({ op: "request_review", data: { track: "t", commit: sha, provider: "codex" } });
+  const seat = (out.state as State).reviewers[0];
+  // One workspace, in this project, on the plugin's own checkout of the commit.
+  assert.equal(made.length, 1);
+  assert.deepEqual(
+    [made[0].source.kind, made[0].source.projectId, made[0].source.path, made[0].title],
+    ["directory", "p1", seat.worktree, "验收 · t · 第 1 版"],
+  );
+  assert.ok(seat.worktree!.includes("paseo-control-tower-reviews"));
+  assert.equal(readFileSync(join(seat.worktree!, "a.txt"), "utf8"), "1\n");
+  assert.deepEqual(agents, [{ via: "wks_review1", agentId: seat.agentId }]);
+  assert.equal(seat.workspaceId, "wks_review1");
+  // A host that cannot file it under the project still gets its review, the old way.
+  failCreate = true;
+  writeFileSync(join(repo, "a.txt"), "2\n");
+  g("commit", "-q", "-am", "next");
+  await rpc({ op: "delete_contract", track: "t" });
+  await rpc({ op: "edit_contract", track: "u", fields });
+  await rpc({ op: "lock_contract", track: "u" });
+  await rpc({ op: "request_review", data: { track: "u", commit: "HEAD", provider: "codex" } });
+  assert.equal(agents.at(-1)!.via, "bare");
+  assert.deepEqual(archived, []);
+});
