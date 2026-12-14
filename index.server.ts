@@ -30,6 +30,7 @@ import {
   providerFamily,
   recheckBrief,
   workerBrief,
+  fixBrief,
   reviewerMode,
   reviewBrief,
   verdictText,
@@ -592,7 +593,34 @@ export default function contribute(server: PluginServerContext) {
       const ws = await paseo.workspaces.ref(d.workspaceId).refresh();
       const worktree = ws?.workspaceDirectory || "";
       if (!worktree) throw Error("找不到目标工作区的目录：请先创建工作区，再把它的 ID 传进来");
-      const agentId = randomUUID();
+      // A fix after a failed verdict: the Worker gets the reviewer's findings verbatim, not the
+      // Chief's retelling of them. The first fix goes back to the Worker who wrote the code, if
+      // its session is still there; after a second failure a fresh session looks for the root cause.
+      const failed: State["verdicts"] = [];
+      for (const v of current.verdicts.filter(
+        (v) => v.track === d.track && v.revision === c.revision && v.kind === "acceptance",
+      )) {
+        if (v.overall === "PASS") failed.length = 0;
+        else failed.push(v);
+      }
+      let agentId: string = randomUUID();
+      let sameWorker = false;
+      const before = current.workers
+        .filter((w) => w.track === d.track && w.briefed && w.status !== "active")
+        .at(-1);
+      if (failed.length === 1 && before && before.workspaceId === d.workspaceId) {
+        try {
+          const info = await paseo.agents.ref(before.agentId).refresh();
+          sameWorker =
+            Boolean(info) &&
+            !info!.agent.archivedAt &&
+            info!.agent.status !== "closed" &&
+            info!.agent.status !== "error";
+        } catch {
+          sameWorker = false;
+        }
+        if (sameWorker) agentId = before.agentId;
+      }
       store.update(scopeId, (s) => {
         apply(
           s,
@@ -606,22 +634,34 @@ export default function contribute(server: PluginServerContext) {
         const w = s.workers.find((x) => x.agentId === agentId && x.status === "active");
         if (w) w.briefed = true;
       });
+      const text = failed.length
+        ? fixBrief(c, failed, { goal: d.goal, note: d.note, sameWorker })
+        : workerBrief(c, d);
       try {
-        const worker = await paseo.workspaces.ref(d.workspaceId).agents.create({
-          agentId,
-          config: { provider: d.provider, ...(d.modeId ? { modeId: d.modeId } : {}) },
-          title: `Worker · ${d.track} · ${d.goal.slice(0, 40)}`,
-        });
-        await worker.send(workerBrief(c, d));
+        if (sameWorker)
+          await paseo.agents.ref(agentId).send(text, { activeTurnBehavior: "queue" });
+        else {
+          const worker = await paseo.workspaces.ref(d.workspaceId).agents.create({
+            agentId,
+            config: { provider: d.provider, ...(d.modeId ? { modeId: d.modeId } : {}) },
+            title: `Worker · ${d.track} · ${d.goal.slice(0, 40)}`,
+          });
+          await worker.send(text);
+        }
       } catch (e) {
         store.update(scopeId, (s) => {
-          s.workers = s.workers.filter((w) => w.agentId !== agentId);
+          s.workers = s.workers.filter((w) => !(w.agentId === agentId && w.status === "active"));
         });
         throw e;
       }
+      const who = sameWorker
+        ? `已把修复交回原 Worker（agentId=${agentId}）`
+        : `已派出 Worker（${d.provider}，agentId=${agentId}）`;
       return {
         state: store.read(scopeId),
-        brief: `已派出 Worker（${d.provider}，agentId=${agentId}）。任务书由总控台按契约生成：目标、边界、红线和必须交付的产出；验收度量没有给它。它状态变化时你会收到通知，无需再向它复述契约。`,
+        brief: failed.length
+          ? `${who}。修复任务书由总控台生成：审查者的发现原文、要求它自己确认根因并排查同类问题${failed.length >= 2 ? "；因为已连续未通过，要求它先找共同根源再动手" : ""}。不要再另发消息向它转述判决、指定修法或给出期望结果。修复提交后用 ct_request_review 申请复验。`
+          : `${who}。任务书由总控台按契约生成：目标、边界、红线和必须交付的产出；验收度量没有给它。它状态变化时你会收到通知，无需再向它复述契约。`,
       };
     }
 
@@ -1415,7 +1455,7 @@ export default function contribute(server: PluginServerContext) {
           draft_contract:
             "Chief only. Draft or propose a revision of a track's intent contract (goal, usage boundary, success evidence, red lines, tier). Drafts are not binding and you cannot make one effective. The tool returns the full draft laid out for reading: paste it to the user verbatim in your reply. The user makes it effective by typing /lock; do not ask them to open the panel.",
           dispatch_worker:
-            "Chief only, for a track with a locked contract. Control Tower creates the Worker in the workspace you name and writes its brief from the contract (goal, boundary, red lines, deliverables; the acceptance measures are withheld). Give a one-line goal, the workspaceId, the provider and leases; note (max 500 chars) may only point at where to look or what to reuse. Do not restate the contract.",
+            "Chief only, for a track with a locked contract. Control Tower creates the Worker in the workspace you name and writes its brief from the contract (goal, boundary, red lines, deliverables; the acceptance measures are withheld). Give a one-line goal, the workspaceId, the provider and leases; note (max 500 chars) may only point at where to look or what to reuse. Do not restate the contract. After a failed verdict, call it again to dispatch the fix (name the previous Worker's workspace to hand it back to that Worker): Control Tower gives the Worker the reviewer's findings verbatim, so do not retell the verdict, prescribe the root cause or the fix, state expected numbers, or demand a pass.",
           request_review:
             "Chief only. Ask Control Tower to dispatch an independent reviewer for a track with a locked contract. Give the commit under review; the plugin picks a different model family from the track's workers and writes the reviewer's brief from the contract. note (max 300 chars) may only point at where to look. After a failed verdict, call it again with the fix commit: the same reviewer re-checks only what did not pass.",
           submit_verdict:
