@@ -236,7 +236,7 @@ function RepoLine({ repo, colors }: { repo: RepoState; colors: Colors }) {
     repo.dirty > 0 && `${repo.dirty} 处未提交改动`,
     repo.ahead > 0 && `${repo.ahead} 个提交未推送`,
   ].filter(Boolean) as string[];
-  const blocked = repo.behind > 0 && (repo.dirty > 0 || repo.ahead > 0);
+  const blocked = Boolean(repo.syncBlocked);
   const color = repo.error
     ? colors.statusDanger
     : problems.length
@@ -252,7 +252,7 @@ function RepoLine({ repo, colors }: { repo: RepoState; colors: Colors }) {
         colors={colors}
         text={
           (blocked
-            ? "有本地改动，插件不会自动同步，需要你处理（提交、暂存或移走）。"
+            ? repo.syncBlocked + "。"
             : repo.lastSyncResult
               ? `${repo.lastSyncResult}（${repo.lastSyncAtUtc?.slice(0, 16).replace("T", " ")} UTC）。`
               : "") + ` 上次检查 ${repo.checkedAtUtc.slice(11, 16)} UTC`
@@ -427,6 +427,19 @@ function ContractCard({
             variant="ghost"
             colors={colors}
             onPress={() => setOpen(!open)}
+          />
+        )}
+        {f && !draft && (
+          <ActionButton
+            compact
+            icon="Archive"
+            label="归档"
+            variant="ghost"
+            colors={colors}
+            disabled={busy}
+            onPress={() =>
+              void run({ op: "archive_contract", track: contract.track }, "契约已归档")
+            }
           />
         )}
         {contract.halted && (
@@ -730,6 +743,9 @@ export function GovernanceSection({
 }) {
   const [form, setForm] = useState<Form | null>(null);
   const [isNew, setIsNew] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
+  const live = s.contracts.filter((c) => !c.archivedAtUtc);
+  const archived = s.contracts.filter((c) => c.archivedAtUtc);
   const uncommitted = s.workers.filter(
     (w) => (w.status === "active" && (w.repoDirty ?? 0) > 0) || w.uncommittedAtClose,
   );
@@ -746,7 +762,7 @@ export function GovernanceSection({
     <SectionCard
       icon="FileCheck"
       title="意图契约与判决"
-      count={s.contracts.length}
+      count={live.length}
       colors={colors}
       action={
         <ActionButton
@@ -792,14 +808,14 @@ export function GovernanceSection({
           onSave={(lock) => void save(lock)}
         />
       )}
-      {s.contracts.length === 0 && !form && (
+      {live.length === 0 && !form && archived.length === 0 && (
         <EmptyBox
           colors={colors}
           text="还没有意图契约。"
           hint="契约由你填写并锁定：目标、使用边界、成功证据、红线、档位。大管家只能起草；锁定后，验收只对照这五项，判决原文直接显示在这里。"
         />
       )}
-      {s.contracts
+      {live
         .filter((c) => !form || isNew || c.track !== form.track)
         .map((c) => (
           <ContractCard
@@ -822,6 +838,46 @@ export function GovernanceSection({
             }}
           />
         ))}
+      {archived.length > 0 && (
+        <ItemCard colors={colors}>
+          <ActionButton
+            compact
+            icon={showArchived ? "ChevronUp" : "ChevronDown"}
+            label={`已归档 ${archived.length} 份（不再占用大管家上下文）`}
+            variant="ghost"
+            colors={colors}
+            onPress={() => setShowArchived(!showArchived)}
+          />
+          {showArchived &&
+            archived.map((c) => {
+              const last = s.verdicts.filter((v) => v.track === c.track).at(-1);
+              return (
+                <View
+                  key={c.track}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}
+                >
+                  <View style={{ flex: 1, minWidth: 160 }}>
+                    <Label
+                      colors={colors}
+                      text={`${c.track} · 第 ${c.revision} 版 · ${last ? last.overall : "无判决"} · ${(c.archivedAtUtc ?? "").slice(0, 10)}`}
+                    />
+                    {c.locked && <Body colors={colors} text={c.locked.goal} />}
+                  </View>
+                  <ActionButton
+                    compact
+                    label="恢复"
+                    variant="secondary"
+                    colors={colors}
+                    disabled={busy}
+                    onPress={() =>
+                      void run({ op: "unarchive_contract", track: c.track }, "契约已恢复")
+                    }
+                  />
+                </View>
+              );
+            })}
+        </ItemCard>
+      )}
     </SectionCard>
   );
 }

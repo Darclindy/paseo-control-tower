@@ -27,7 +27,8 @@ const thresholds = {
   maxAgeHours: num.default(24),
   warnTurns: num.default(30),
   hardTurns: num.default(50),
-  maxCompacts: num.default(2),
+  // Turn counts are shown for reference only; compactions are what force a handoff.
+  maxCompacts: num.default(4),
 };
 export const configSchema = z
   .object({
@@ -35,6 +36,13 @@ export const configSchema = z
     chiefPreferences: z.string().trim().max(4000).default(""),
     auditPaths: paths.default([]),
     deniedCommandPatterns: patterns.default([]),
+    // Rotate to a fresh Chief without waiting for the user once the compaction limit is hit.
+    autoRotate: z.boolean().default(true),
+    // An acceptance PASS closes the track: its contract leaves every prompt and status.
+    archiveOnPass: z.boolean().default(true),
+    // Work done without a contract is not reviewed; past this size the user is told.
+    largeChangeFiles: num.default(5),
+    largeChangeLines: num.default(150),
     autoRename: z.boolean().default(false),
     autoPin: z.boolean().default(true),
     notifyChief: z.boolean().default(false),
@@ -116,6 +124,8 @@ export const contractSchema = z.object({
   attempts: z.number().int().nonnegative().default(0),
   failStreak: z.number().int().nonnegative().default(0),
   halted: z.boolean().default(false),
+  // Set when the track is done. An archived contract is kept for the record only.
+  archivedAtUtc: z.string().nullable().default(null),
   history: z
     .array(
       z.object({
@@ -192,6 +202,8 @@ export const repoSchema = z.object({
   dirty: z.number().int().nonnegative().default(0),
   lastSyncAtUtc: z.string().nullable().default(null),
   lastSyncResult: z.string().default(""),
+  // Why the last check could not bring the local default branch up to date; "" when it could.
+  syncBlocked: z.string().default(""),
   error: z.string().nullable().default(null),
 });
 export type RepoState = z.infer<typeof repoSchema>;
@@ -284,6 +296,8 @@ export const scheduleFindingSchema = z.object({
   blocking: z.boolean().optional(),
   // How many earlier runs of this schedule already reported the same finding.
   repeat: z.number().int().nonnegative().optional(),
+  // Reported again after the plugin's ledger had it closed.
+  reopened: z.boolean().optional(),
 });
 export type ScheduleFinding = z.infer<typeof scheduleFindingSchema>;
 
@@ -358,11 +372,93 @@ export const scheduleRecordSchema = z.object({
         firstSeenUtc: z.string(),
         lastRunId: z.string().nullable(),
         runs: z.number().int().positive(),
+        // Absent on entries written before patrols were shown the ledger.
+        title: z.string().optional(),
+        category: z.string().optional(),
+        lastSeenUtc: z.string().optional(),
+        // "closed": verified resolved (by a patrol, with evidence, or by the user).
+        // "dismissed": the user will not act on it; reporting it again changes nothing.
+        status: z.enum(["open", "closed", "dismissed"]).optional(),
+        evidence: z.string().optional(),
+        closedAtUtc: z.string().optional(),
+        reopened: z.number().int().nonnegative().optional(),
       }),
     )
     .optional(),
 });
 export type ScheduleRecord = z.infer<typeof scheduleRecordSchema>;
+
+// ---- Insights: judgements for the user, not defects for the Chief. ----
+// A headline has to read on its own: no ids, hashes or tool names.
+const plainHeadline = str
+  .max(60)
+  .refine(
+    (v) =>
+      !/[0-9a-f]{12,}|[0-9a-f]{8}-[0-9a-f]{4}-|`|\bct_[a-z_]+/i.test(v),
+    "结论要说人话：不要出现内部 ID、提交哈希、反引号或工具名",
+  );
+export const insightConfidenceSchema = z.enum(["confident", "signs", "guess"]);
+const insightInput = z.object({
+  // One sentence the user understands without any context.
+  headline: plainHeadline,
+  // What was actually seen: concrete evidence, numbers with a reference point.
+  observed: str.max(500),
+  // What it means for the user's goal if it is true.
+  implication: str.max(500),
+  // One concrete thing the user could consider doing.
+  suggestion: str.max(500),
+  confidence: insightConfidenceSchema.default("signs"),
+});
+export const insightSchema = insightInput.extend({
+  insightId: str,
+  // new: unread · kept: the user is holding on to it · adopted: handed to the Chief · dismissed: not useful
+  status: z.enum(["new", "kept", "adopted", "dismissed"]).default("new"),
+  agentId: z.string().nullable().default(null),
+  scheduleId: z.string().nullable().default(null),
+  createdAtUtc: str,
+  decidedAtUtc: z.string().nullable().default(null),
+});
+export type Insight = z.infer<typeof insightSchema>;
+
+// ---- Sentinels: hard invariants checked by running a command, never by a model. ----
+export const sentinelSchema = z.object({
+  sentinelId: str,
+  name: str,
+  command: str,
+  // interval: run on a timer in the project root. worker_close: run in the worker's own
+  // worktree when it closes; a failure keeps the lease open.
+  when: z.enum(["interval", "worker_close"]).default("interval"),
+  everyMinutes: z.number().int().positive().default(60),
+  timeoutSeconds: z.number().int().positive().max(3600).default(300),
+  enabled: z.boolean().default(true),
+  lastRunAtUtc: z.string().nullable().default(null),
+  lastOk: z.boolean().nullable().default(null),
+  lastOutput: z.string().default(""),
+  failingSinceUtc: z.string().nullable().default(null),
+});
+export type Sentinel = z.infer<typeof sentinelSchema>;
+const sentinelInput = z.object({
+  sentinelId: str.optional(),
+  name: str.max(80),
+  command: str.max(2000),
+  when: z.enum(["interval", "worker_close"]).default("interval"),
+  everyMinutes: z.number().int().positive().max(10080).default(60),
+  timeoutSeconds: z.number().int().positive().max(3600).default(300),
+  enabled: z.boolean().default(true),
+});
+
+const reportExtras = {
+  // Known findings the reporter verified as resolved; the title must be one from the ledger.
+  resolved: z
+    .array(z.object({
+        title: str,
+        evidence: str.min(6, "evidence 要写明是怎么验证已解决的").max(500),
+      }))
+    .max(30)
+    .default([]),
+  // At most two: scarcity is what keeps them worth reading.
+  insights: z.array(insightInput).max(2).default([]),
+};
 
 export const inputs = {
   get_status: z.object({ verbose: z.boolean().optional() }),
@@ -441,6 +537,7 @@ export const inputs = {
     findings: z.array(z.union([findingInputObjectSchema, str])).default([]),
     reportPath: str.optional(),
     notifyChief: z.boolean().optional(),
+    ...reportExtras,
   }),
 };
 // Provider function tools require an object at the root. The action parser
@@ -475,6 +572,7 @@ export const toolInputs = {
       .default([]),
     reportPath: str.optional(),
     notifyChief: z.boolean().optional(),
+    ...reportExtras,
   }),
 };
 // User-only contract operations: reachable from the panel RPC, never exposed as agent tools.
@@ -489,6 +587,12 @@ export const userOnlyOps = [
   "discard_draft",
   "resume_contract",
   "delete_contract",
+  "archive_contract",
+  "unarchive_contract",
+  "start_contract",
+  "decide_insight",
+  "manage_sentinel",
+  "record_sentinel",
 ] as const;
 export const actionSchema = z.discriminatedUnion("op", [
   z.object({
@@ -522,6 +626,7 @@ export const actionSchema = z.discriminatedUnion("op", [
       provider: z.string(),
       commit: z.string(),
       noteLength: z.number().int().nonnegative(),
+      worktree: z.string().nullable().optional(),
     }),
   }),
   z.object({ op: z.literal("reject_decision"), decisionId: str }),
@@ -538,6 +643,29 @@ export const actionSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("discard_draft"), track: str }),
   z.object({ op: z.literal("resume_contract"), track: str }),
   z.object({ op: z.literal("delete_contract"), track: str }),
+  z.object({ op: z.literal("archive_contract"), track: str }),
+  z.object({ op: z.literal("unarchive_contract"), track: str }),
+  // The user's /contract: the only way a new track enters the contract process.
+  z.object({ op: z.literal("start_contract"), requirement: str.max(4000) }),
+  z.object({
+    op: z.literal("decide_insight"),
+    insightId: str,
+    decision: z.enum(["adopt", "keep", "dismiss", "reopen"]),
+  }),
+  z.object({
+    op: z.literal("manage_sentinel"),
+    data: z.discriminatedUnion("action", [
+      z.object({ action: z.literal("upsert"), sentinel: sentinelInput }),
+      z.object({ action: z.enum(["delete", "run"]), sentinelId: str }),
+    ]),
+  }),
+  // Written by the plugin after it ran the command; never by an agent or the panel.
+  z.object({
+    op: z.literal("record_sentinel"),
+    sentinelId: str,
+    ok: z.boolean(),
+    output: z.string(),
+  }),
   z.object({ op: z.literal("sync_schedules") }),
   z.object({
     op: z.literal("manage_schedule"),
@@ -634,10 +762,20 @@ export const stateSchema = z.object({
       deliveredCommit: z.string().nullable().optional(),
       uncommittedAtClose: z.number().int().nullable().optional(),
       uncommittedReason: z.string().nullable().optional(),
+      // Size of what was delivered, against where the branch left the default branch.
+      changedFiles: z.number().int().nullable().optional(),
+      changedLines: z.number().int().nullable().optional(),
+      // Delivered with no contract in force on its track, so nobody independent checked it.
+      unreviewed: z.boolean().optional(),
       repoDirty: z.number().int().nullable().optional(),
     }),
   ),
   contracts: z.array(contractSchema).default([]),
+  // Set by the user's /contract; while it is open the Chief may draft contracts for new tracks.
+  contractRequest: z
+    .object({ requirement: z.string(), requestedAtUtc: str })
+    .nullable()
+    .default(null),
   // Review sessions the plugin itself dispatched; only they may submit a verdict.
   reviewers: z
     .array(
@@ -651,6 +789,8 @@ export const stateSchema = z.object({
         noteLength: z.number().int().nonnegative().default(0),
         createdAtUtc: str,
         verdictId: z.string().nullable().default(null),
+        // The reviewer's own checkout of the commit under review; removed once it is done.
+        worktree: z.string().nullable().default(null),
       }),
     )
     .default([]),
@@ -669,6 +809,8 @@ export const stateSchema = z.object({
   auditPaths: paths.default([]),
   decisions: decisionsArraySchema,
   schedules: z.array(scheduleRecordSchema).default([]),
+  insights: z.array(insightSchema).default([]),
+  sentinels: z.array(sentinelSchema).default([]),
   auditFiles: z.array(
     z.object({
       path: str,

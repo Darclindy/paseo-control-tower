@@ -4,8 +4,9 @@ import { Panel, Badge } from "./client/panel";
 import { ChiefHubScreen, ChiefSidebarItem } from "./client/hub";
 import { SettingsPage } from "./client/settings";
 import { installPills } from "./client/pills";
-import { control, verdictSchema } from "./shared/contracts";
+import { control, insightSchema, verdictSchema } from "./shared/contracts";
 import { VerdictTimelineItem } from "./client/contract";
+import { InsightTimelineItem } from "./client/insights";
 
 export default function contribute(client: PluginClientContext) {
   client.addScreen({
@@ -70,6 +71,21 @@ export default function contribute(client: PluginClientContext) {
     },
   });
   client.addSlashCommand({
+    name: "contract",
+    argumentHint: "<需求说明>",
+    context: "workspace",
+    description: "这件事走契约流程：大管家起草契约，你锁定后才开工，完成后独立验收",
+    async onSubmit({ args, workspace, rpc }) {
+      const requirement = (args ?? "").trim();
+      if (!requirement)
+        throw Error("请在命令后写明需求，例如：/contract 把搜索排序改成按 7 日留存加权");
+      await rpc(control, {
+        workspaceId: workspace.id,
+        action: { op: "start_contract", requirement },
+      });
+    },
+  });
+  client.addSlashCommand({
     name: "lock",
     argumentHint: "[轨道]",
     context: "workspace",
@@ -110,9 +126,19 @@ export default function contribute(client: PluginClientContext) {
           Component: VerdictTimelineItem,
         })
       : () => {};
+  const stopInsight =
+    typeof client.addTimelineRenderer === "function"
+      ? client.addTimelineRenderer({
+          kind: "insight",
+          version: 1,
+          schema: insightSchema,
+          Component: InsightTimelineItem,
+        })
+      : () => {};
   const stopPills = installPills(client);
   return () => {
     stopVerdict();
+    stopInsight();
     stopPills();
   };
 }

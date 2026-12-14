@@ -29,9 +29,43 @@ export function fingerprint(f: { category?: string; title: string }) {
   );
 }
 
+/** The title alone, for matching what a reporter calls a known finding. */
+export function titleKey(title: string) {
+  return fingerprint({ title }).slice(1);
+}
+
+const CONFIDENCE = { confident: "较确定", signs: "有迹象", guess: "仅猜测" } as const;
+
+/** An insight in the four parts the user reads, wherever it is shown. */
+export function insightText(i: {
+  headline: string;
+  observed: string;
+  implication: string;
+  suggestion: string;
+  confidence: keyof typeof CONFIDENCE;
+}) {
+  return [
+    `💡 ${i.headline}`,
+    `看到了什么：${i.observed}`,
+    `如果属实：${i.implication}`,
+    `建议考虑：${i.suggestion}（把握程度：${CONFIDENCE[i.confidence]}）`,
+  ].join("\n");
+}
+
 export type Seen = Record<
   string,
-  { firstSeenUtc: string; lastRunId: string | null; runs: number }
+  {
+    firstSeenUtc: string;
+    lastRunId: string | null;
+    runs: number;
+    title?: string;
+    category?: string;
+    lastSeenUtc?: string;
+    status?: "open" | "closed" | "dismissed";
+    evidence?: string;
+    closedAtUtc?: string;
+    reopened?: number;
+  }
 >;
 
 /**
@@ -43,19 +77,37 @@ export function dedupeFindings<T extends { category?: string; title: string }>(
   findings: T[],
   runId: string | null,
   now: string,
-): { findings: (T & { repeat: number })[]; seen: Seen } {
+): { findings: (T & { repeat: number; reopened?: boolean; status?: "dismissed" })[]; seen: Seen } {
   const next: Seen = { ...(seen ?? {}) };
+  const label = { title: "", category: "" };
   const out = findings.map((f) => {
     const key = fingerprint(f);
     const prev = next[key];
+    label.title = f.title;
+    label.category = f.category ?? "general";
     if (!prev) {
-      next[key] = { firstSeenUtc: now, lastRunId: runId, runs: 1 };
+      next[key] = { firstSeenUtc: now, lastRunId: runId, runs: 1, ...label, lastSeenUtc: now, status: "open" };
       return { ...f, repeat: 0 };
     }
+    // The user said they will not act on it: recorded, never raised again.
+    const dismissed = prev.status === "dismissed" ? { status: "dismissed" as const } : {};
     // The same run reported twice (tool + parsed output) is not a repeat.
-    if (runId && prev.lastRunId === runId) return { ...f, repeat: prev.runs - 1 };
-    next[key] = { ...prev, lastRunId: runId, runs: prev.runs + 1 };
-    return { ...f, repeat: prev.runs };
+    if (runId && prev.lastRunId === runId)
+      return { ...f, ...dismissed, repeat: prev.runs - 1 };
+    // Closed in the ledger and back again: that is news, whatever the run count says.
+    const reopened = prev.status === "closed";
+    next[key] = {
+      ...prev,
+      ...label,
+      // Keep the wording the ledger already shows to patrols, so the title stays stable.
+      title: prev.title ?? f.title,
+      lastRunId: runId,
+      runs: prev.runs + 1,
+      lastSeenUtc: now,
+      status: prev.status === "dismissed" ? "dismissed" : "open",
+      ...(reopened ? { reopened: (prev.reopened ?? 0) + 1 } : {}),
+    };
+    return { ...f, ...dismissed, repeat: prev.runs, ...(reopened ? { reopened: true } : {}) };
   });
   const keys = Object.keys(next);
   if (keys.length > 300)
@@ -68,9 +120,13 @@ export function dedupeFindings<T extends { category?: string; title: string }>(
 
 /** A repeated finding wakes the Chief again only when it has persisted this many runs. */
 export const REPEAT_ESCALATIONS = [3, 10];
-export function worthWaking(findings: { repeat?: number }[]) {
+export function worthWaking(
+  findings: { repeat?: number; reopened?: boolean; status?: string }[],
+) {
   return findings.some(
-    (f) => !f.repeat || REPEAT_ESCALATIONS.includes(f.repeat),
+    (f) =>
+      f.status !== "dismissed" &&
+      (!f.repeat || f.reopened || REPEAT_ESCALATIONS.includes(f.repeat)),
   );
 }
 
@@ -117,11 +173,17 @@ function findOrCreate(s: State, track: string): Contract {
       attempts: 0,
       failStreak: 0,
       halted: false,
+      archivedAtUtc: null,
       history: [],
     };
     s.contracts.push(c);
   }
   return c;
+}
+
+/** Contracts still in play: the only ones a Chief or Worker is shown. */
+export function liveContracts(s: State) {
+  return s.contracts.filter((c) => !c.archivedAtUtc);
 }
 
 export function contractOf(s: State, track: string) {
@@ -190,6 +252,8 @@ export function lockContract(
   // Re-locking is the user's review of a failing streak, so dispatch may resume.
   c.failStreak = 0;
   c.halted = false;
+  // A new revision reopens a finished track.
+  c.archivedAtUtc = null;
   return c;
 }
 
@@ -200,6 +264,13 @@ export function assertDispatchAllowed(s: State, track: string, cfg: Config) {
     if (cfg.requireContract)
       throw Error(
         `轨道「${track}」还没有意图契约：请先用 ct_draft_contract 起草，由用户在总控台锁定后再派单`,
+      );
+    return;
+  }
+  if (c.archivedAtUtc) {
+    if (cfg.requireContract)
+      throw Error(
+        `轨道「${track}」已验收归档：新的工作请用 ct_draft_contract 起草新一版契约，由用户锁定后再派单`,
       );
     return;
   }
@@ -296,11 +367,27 @@ export function providerFamily(p: string | null | undefined) {
  */
 export function reviewBrief(
   c: Contract,
-  o: { kind: "acceptance" | "challenge"; commit: string; worktree?: string; note?: string },
+  o: {
+    kind: "acceptance" | "challenge";
+    commit: string;
+    worktree?: string;
+    note?: string;
+    /** The reviewer's own checkout of the commit, when the plugin could make one. */
+    checkout?: { path: string; sha: string; base: string; defaultBranch: string } | null;
+  },
 ) {
+  const k = o.checkout;
   return [
     `你是由总控台直接派出的独立审查者，负责轨道「${c.track}」的${o.kind === "challenge" ? "挑战审查" : "验收"}。你不对任何人的进度负责，只对下面这份契约负责。`,
-    `审查对象：提交 ${o.commit}${o.worktree ? `（工作目录 ${o.worktree}）` : ""}。只读，不要修改它。`,
+    k
+      ? [
+          `审查对象：提交 ${k.sha}。你所在的目录（${k.path}）就是这次提交的独立检出，只属于你：在这里运行、测试都可以，但你的任何改动都不会被采纳，也不要推送。`,
+          k.base
+            ? `本次改动的范围：\`git diff ${k.base}..${k.sha}\`（相对 ${k.defaultBranch} 的分叉点），提交历史：\`git log ${k.base}..${k.sha}\`。先看这两条，再决定去哪里验证。`
+            : `没能确定它相对主干的分叉点：请用 \`git log\` / \`git show ${k.sha}\` 自行确认改动范围。`,
+          "这是一份干净检出：没有依赖、构建产物和未提交的文件，需要时自行安装或构建。",
+        ].join("\n")
+      : `审查对象：提交 ${o.commit}${o.worktree ? `（工作目录 ${o.worktree}）` : ""}。只读，不要修改它。`,
     "",
     contractText(c),
     "",
@@ -432,6 +519,7 @@ export function recordVerdict(
     if (c.failStreak >= cfg.failStreakHalt) c.halted = true;
   } else if (overall === "PASS") {
     c.failStreak = 0;
+    if (cfg.archiveOnPass && d.kind === "acceptance") c.archivedAtUtc = now;
   }
   return verdict;
 }

@@ -203,9 +203,7 @@ export function computeSignals(s: State, now = Date.now()): Signal[] {
       "主目录",
       r.error ? "检查失败" : `落后主干 ${r.behind} 个提交`,
       r.error || r.behind > 20 ? "bad" : "warn",
-      r.dirty || r.ahead
-        ? "有本地改动，不会自动同步，需要你处理。"
-        : "下次检查会自动跟进。",
+      r.syncBlocked ? r.syncBlocked + "。" : "下次检查会自动跟进。",
     );
 
   return out;
