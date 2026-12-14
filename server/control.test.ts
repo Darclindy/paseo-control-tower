@@ -47,7 +47,7 @@ import {
   worktreeDelivery,
 } from "./repo";
 import { existsSync, readFileSync } from "node:fs";
-import { reviewBrief } from "./governance";
+import { reviewBrief, reviewerMode } from "./governance";
 const cfg = configSchema.parse({});
 const register = {
   op: "register_worker",
@@ -2331,4 +2331,12 @@ test("changeSize measures a delivery against where its branch left the default b
   g("commit", "-q", "-m", "work");
   assert.deepEqual(await changeSize(repo, g("rev-parse", "HEAD")), { files: 2, lines: 3 });
   assert.equal(await changeSize(join(repo, "missing"), "x"), null);
+});
+
+test("reviewer mode: blank or 'unattended' means no prompts, 'default' leaves it to the provider", () => {
+  assert.equal(reviewerMode("", "codex/gpt-x"), "full-access");
+  assert.equal(reviewerMode(" Unattended ", "codex/gpt-x"), "full-access");
+  assert.equal(reviewerMode("unattended", "claude/opus"), "bypassPermissions");
+  assert.equal(reviewerMode("default", "codex"), undefined);
+  assert.equal(reviewerMode("auto", "codex"), "auto");
 });

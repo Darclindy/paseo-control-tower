@@ -75,6 +75,14 @@ function Editor({
   });
   const [saving, setSaving] = useState(false);
 
+  const [customMode, setCustomMode] = useState("");
+  const modeSetting = values.reviewerModeId.trim().toLowerCase();
+  const reviewerModeKind =
+    !modeSetting || modeSetting === "unattended"
+      ? "unattended"
+      : modeSetting === "default"
+        ? "default"
+        : "custom";
   const lines = (text: string) =>
     text
       .split("\n")
@@ -241,12 +249,59 @@ function Editor({
               initialValue={values.reviewerProvider}
               onChangeText={(v) => set({ ...values, reviewerProvider: v })}
             />
-            <SettingsInput
+            <SettingsRow
               label="审查者权限模式"
-              hint="留空则自动用该模型的免确认模式（Claude 为 bypassPermissions，其余为 full-access），审查全程不会停下来问你。想收紧可填 auto 等模式名"
-              initialValue={values.reviewerModeId}
-              onChangeText={(v) => set({ ...values, reviewerModeId: v })}
-            />
+              hint="免确认：审查全程不会停下来问你（Claude 用 bypassPermissions，其余模型用 full-access）。模型默认：沿用该模型自己的起始权限，可能中途等你批准。"
+            >
+              <View style={{ gap: 8 }}>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                  {(
+                    [
+                      ["unattended", "免确认（推荐）"],
+                      ["default", "模型默认"],
+                      ["custom", "指定模式名"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <ActionButton
+                      key={key}
+                      compact
+                      label={label}
+                      variant={reviewerModeKind === key ? "primary" : "secondary"}
+                      colors={c}
+                      onPress={() =>
+                        set({
+                          ...values,
+                          reviewerModeId:
+                            key === "unattended" ? "" : key === "default" ? "default" : customMode || "auto",
+                        })
+                      }
+                    />
+                  ))}
+                </View>
+                {reviewerModeKind === "custom" && (
+                  <TextInput
+                    value={values.reviewerModeId}
+                    onChangeText={(v) => {
+                      setCustomMode(v);
+                      set({ ...values, reviewerModeId: v });
+                    }}
+                    placeholder="模式名，例如 auto"
+                    placeholderTextColor={c.foregroundMuted}
+                    autoCapitalize="none"
+                    style={{
+                      color: c.foreground,
+                      backgroundColor: c.surface2,
+                      borderColor: c.border,
+                      borderWidth: 1,
+                      borderRadius: 8,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      fontSize: 13,
+                    }}
+                  />
+                )}
+              </View>
+            </SettingsRow>
             <SettingsSwitch
               label="没有锁定的契约不能派单"
               hint="关闭时：只有建了契约的轨道受约束，其余轨道照旧。开启后所有轨道都必须先由你锁定契约"
