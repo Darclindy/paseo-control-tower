@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
+  verdictSchema,
   configSchema,
   contractSchema,
   actionSchema,
@@ -54,6 +55,7 @@ import {
   reviewBrief,
   reviewerMode,
   workerBrief,
+  fixBrief,
   workerContractText,
 } from "./governance";
 const cfg = configSchema.parse({});
@@ -1821,6 +1823,24 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   assert.deepEqual([cards[0].to, cards[0].item.kind, cards[0].item.data.overall], ["chief", "verdict", "FAIL"]);
   assert.match(sent.at(-1)!.text, /判决原文[\s\S]*FAIL[\s\S]*E1 未达成/);
   assert.match(notes[0].title, /FAIL/);
+  // The fix goes back to the Worker who wrote it, with the reviewer's findings in the reviewer's
+  // words: the Chief does not get to retell the verdict or prescribe the repair.
+  board = (await rpc({ op: "get_status", data: {} })).state as State;
+  await rpc({ op: "close_worker", data: { workerId: board.workers[0].workerId, summary: "done" } });
+  const madeBeforeFix = created.length;
+  const fix = await invoke("ct_dispatch_worker", "chief", { ...order, goal: "修复验收发现", note: "可能和缓存有关" });
+  assert.equal(created.length, madeBeforeFix);
+  assert.match(fix.text, /交回原 Worker[\s\S]*不要再另发消息向它转述判决/);
+  assert.equal(sent.at(-1)!.to, workerId);
+  assert.match(
+    sent.at(-1)!.text,
+    /没有通过独立验收[\s\S]*原话，未经转述[\s\S]*E1 未达成[\s\S]*实测：462[\s\S]*最低范围，不是全部[\s\S]*不是让验收通过[\s\S]*未经验证，可以质疑或不采纳）：可能和缓存有关/,
+  );
+  board = (await rpc({ op: "get_status", data: {} })).state as State;
+  assert.deepEqual(
+    board.workers.map((w) => [w.agentId, w.status]),
+    [[workerId, "closed"], [workerId, "active"]],
+  );
   // The fix goes back to the reviewer who failed it: no new session, only what did not pass.
   await assert.rejects(
     invoke("ct_request_review", "chief", { track: "t", commit: "abc123" }),
@@ -2615,4 +2635,55 @@ test("a review checkout is filed as a workspace of the project, not as a stray p
   await rpc({ op: "request_review", data: { track: "u", commit: "HEAD", provider: "codex" } });
   assert.equal(agents.at(-1)!.via, "bare");
   assert.deepEqual(archived, []);
+});
+
+test("after a second failure the fix brief asks for the common root before any change", () => {
+  const s = empty("w");
+  const data = {
+    goal: "把空出的三个月纳入训练",
+    boundary: "只动训练脚本",
+    evidence: [
+      { id: "D1", text: "置信区间写入 metrics_summary.json", kind: "deliverable" },
+      { id: "M1", text: "全量区分度不低于 0.885", noopFails: true },
+      { id: "M2", text: "不引用未来数据" },
+    ],
+    redLines: ["90 天隔离不能动"],
+  };
+  act(s, { op: "edit_contract", track: "r", fields: data });
+  act(s, { op: "lock_contract", track: "r" });
+  const c = s.contracts[0];
+  const verdict = (attempt: number, failed: string, measured: string) =>
+    verdictSchema.parse({
+      verdictId: "v" + attempt,
+      track: "r",
+      revision: 1,
+      attempt,
+      kind: "acceptance",
+      reviewerAgentId: "j",
+      reviewerProvider: "codex",
+      subject: { commit: "c" + attempt },
+      criteria: ["M1", "M2"].map((id) => ({
+        evidenceId: id,
+        text: c.locked!.evidence.find((e) => e.id === id)!.text,
+        result: id === failed ? "fail" : "pass",
+        measured: id === failed ? measured : "ok",
+      })),
+      overall: "FAIL",
+      reasons: [failed + " 未达成"],
+      summary: "截断未来行情后结果变了",
+      submittedAtUtc: "2026-12-14T00:00:00Z",
+    });
+  const first = fixBrief(c, [verdict(1, "M1", "0.871")], { goal: "修复", sameWorker: true });
+  // Only what failed is shown; the measures that passed stay with the reviewer.
+  assert.match(first, /M1 未达成：全量区分度不低于 0\.885｜实测：0\.871[\s\S]*截断未来行情后结果变了/);
+  assert.doesNotMatch(first, /M2|先不要动手改|把空出的三个月/);
+  const second = fixBrief(c, [verdict(1, "M1", "0.871"), verdict(2, "M2", "差 14.55bp")], {
+    goal: "修复",
+    sameWorker: false,
+  });
+  // A fresh Worker gets the contract; after two failures it is told to look for the pattern first.
+  assert.match(
+    second,
+    /把空出的三个月[\s\S]*M2 未达成[\s\S]*连续 2 次没有通过[\s\S]*第 1 次：M1[\s\S]*第 2 次：M2[\s\S]*先不要动手改[\s\S]*D1/,
+  );
 });

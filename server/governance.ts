@@ -643,9 +643,70 @@ export function workerBrief(c: Contract, o: { goal: string; note?: string }) {
       ? `3. 收工时调用 ct_close_worker，并在 delivered 里逐条写明上面每项产出落在哪里（${must.map((e) => e.id).join("、")}），缺一条都无法收工。`
       : "3. 收工时调用 ct_close_worker 提交摘要。",
     "4. 遇到需要触碰红线、或目标本身做不到的情况，停下来在回复里说明，不要自行变通。",
-    o.note ? `\n派单方补充（去哪里看、可以复用什么）：${o.note}` : "",
+    "5. 怎么做由你决定。下面若有派单方的线索，它没有经过验证，可以质疑，也可以不采纳。",
+    o.note ? `\n派单方线索（去哪里看、可以复用什么）：${o.note}` : "",
   ]
     .filter((x) => x !== "")
+    .join("\n");
+}
+
+/**
+ * The brief for a fix after a failed verdict. The Worker reads what the reviewer found in the
+ * reviewer's own words; how to fix it is the Worker's call, and "it cannot be fixed" is an answer.
+ */
+export function fixBrief(
+  c: Contract,
+  failed: Verdict[],
+  o: { goal: string; note?: string; sameWorker: boolean },
+) {
+  const last = failed.at(-1)!;
+  const must = deliverablesOf(c);
+  const open = last.criteria.filter((x) => x.result !== "pass");
+  const stuck = failed.length >= 2;
+  return [
+    o.sameWorker
+      ? `🔁 轨道「${c.track}」你交付的提交没有通过独立验收（第 ${last.attempt} 次）。${o.goal}`
+      : `你是总控台派出的 Worker，负责轨道「${c.track}」的修复：${o.goal}`,
+    last.subject.commit ? `被审查的提交：${last.subject.commit}` : "",
+    "",
+    ...(o.sameWorker ? [] : [workerContractText(c), ""]),
+    "审查者的发现（原话，未经转述）：",
+    ...open.map(
+      (x) =>
+        `- ${x.evidenceId} ${x.result === "fail" ? "未达成" : "未检验"}：${x.text}` +
+        (x.measured ? `｜实测：${x.measured}` : ""),
+    ),
+    ...last.redLinesBroken.map((r) => `- 触碰红线：${r}`),
+    ...last.reasons.map((r) => `· ${r}`),
+    last.summary ? `审查者说明：${last.summary}` : "",
+    "",
+    ...(stuck
+      ? [
+          `这条轨道已经连续 ${failed.length} 次没有通过，逐条修补没有收敛。历次未通过的项：`,
+          ...failed.map(
+            (v) =>
+              `  - 第 ${v.attempt} 次：${
+                v.criteria
+                  .filter((x) => x.result !== "pass")
+                  .map((x) => x.evidenceId)
+                  .join("、") || "（红线或其他原因）"
+              }`,
+          ),
+          "所以先不要动手改：先弄清这些问题背后有没有共同的根源（一个错误的假设、一条有问题的数据链路、一种一再重复的写法），再决定怎么修。如果你判断目标或验收条件本身有问题，停下来说明，这比再修一轮有价值。",
+          "",
+        ]
+      : []),
+    "怎么做：",
+    "1. 先自己复现上面每一条，确认它为什么发生。审查者写的是它看到的现象，不是修法。",
+    "2. 上面的清单是最低范围，不是全部：凡是和它们共用同一个假设、同一条数据链路或同一段处理逻辑的地方，都检查一遍，同类问题一并修掉，并在收工摘要里写明你查了哪些地方。",
+    "3. 怎么修由你决定。你要做的是把问题真的解决，不是让验收通过：不要为了凑出某个数字或保住某个结论去改口径。修不了、或者修完发现原结论站不住，如实写明就是有效交付。是否通过由审查者判断。",
+    must.length
+      ? `4. 提交修复后调用 ct_close_worker，delivered 里逐条写明每项产出落在哪里（${must.map((e) => e.id).join("、")}），摘要里写明：修了什么、查过哪些同类位置、还有什么没解决。`
+      : "4. 提交修复后调用 ct_close_worker，摘要里写明：修了什么、查过哪些同类位置、还有什么没解决。",
+    "5. 需要触碰红线才能继续时，停下来说明，不要自行变通。",
+    o.note ? `\n派单方线索（未经验证，可以质疑或不采纳）：${o.note}` : "",
+  ]
+    .filter((x, i, a) => x !== "" || (i > 0 && a[i - 1] !== ""))
     .join("\n");
 }
 
