@@ -486,6 +486,9 @@ export const inputs = {
     // Escape hatch that leaves a visible mark: close although work is uncommitted.
     leaveUncommitted: z.boolean().optional(),
     reason: z.string().trim().max(500).optional(),
+    // How the work ended. Anything but "completed" is an honest stop: the lease is released
+    // without the contract's deliverables, and the reason goes on the ledger.
+    outcome: z.enum(["completed", "partial", "blocked", "invalidated"]).optional(),
     // On a contracted track: where each deliverable of the contract ended up.
     delivered: z
       .array(z.object({ evidenceId: str, where: str.max(300) }))
@@ -815,6 +818,7 @@ export const stateSchema = z.object({
       deliveredCommit: z.string().nullable().optional(),
       // Created and briefed by the plugin from the contract (ct_dispatch_worker).
       briefed: z.boolean().optional(),
+      outcome: z.enum(["completed", "partial", "blocked", "invalidated"]).optional(),
       delivered: z
         .array(z.object({ evidenceId: z.string(), where: z.string() }))
         .optional(),

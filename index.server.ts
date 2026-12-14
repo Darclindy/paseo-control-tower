@@ -54,6 +54,7 @@ import {
   instructions,
   crownGreeting,
   compactStatus,
+  workerView,
   refresher,
   brief,
 } from "./server/model";
@@ -685,6 +686,18 @@ export default function contribute(server: PluginServerContext) {
       const last = current.verdicts
         .filter((v) => v.track === d.track && v.revision === c.revision)
         .at(-1);
+      // What the Worker said it left behind, and where: the only way a reviewer in its own
+      // checkout finds output that is not committed.
+      const closedWorker = current.workers
+        .filter((w) => w.track === d.track && w.status === "closed" && w.briefed)
+        .at(-1);
+      const handover = closedWorker
+        ? {
+            summary: closedWorker.summary,
+            worktree: closedWorker.worktree,
+            delivered: closedWorker.delivered ?? [],
+          }
+        : null;
       const prevSeat =
         last && last.overall !== "PASS" && last.kind === d.kind
           ? current.reviewers.find((r) => r.verdictId === last.verdictId)
@@ -705,7 +718,12 @@ export default function contribute(server: PluginServerContext) {
         if (alive) {
           const rootDir = current.root || resolvedRoot;
           const sha = (await resolveCommit(rootDir, d.commit)) || d.commit;
-          if (last.subject.commit && sha === last.subject.commit)
+          // Same commit is fine when a Worker was sent to fix it and has delivered: its fix
+          // lives in files that are not committed.
+          const fixedSince =
+            closedWorker &&
+            Date.parse(closedWorker.startedAtUtc) > Date.parse(last.submittedAtUtc);
+          if (last.subject.commit && sha === last.subject.commit && !fixedSince)
             throw Error(
               `提交 ${sha.slice(0, 12)} 就是上次未通过的那一个：请先让 Worker 提交修复，再申请复验`,
             );
@@ -738,6 +756,7 @@ export default function contribute(server: PluginServerContext) {
                 round,
                 note: d.note,
                 checkout: Boolean(prevSeat.worktree),
+                handover,
               }),
               { activeTurnBehavior: "queue" },
             );
@@ -856,7 +875,7 @@ export default function contribute(server: PluginServerContext) {
             reviewer = await paseo.agents.create({ ...options, cwd: checkout.path });
           }
         }
-        await reviewer.send(reviewBrief(c, { ...d, checkout }));
+        await reviewer.send(reviewBrief(c, { ...d, checkout, handover }));
       } catch (e) {
         const made = store.read(scopeId).reviewers.find((r) => r.agentId === agentId)?.workspaceId;
         if (made)
@@ -1451,7 +1470,7 @@ export default function contribute(server: PluginServerContext) {
           register_worker:
             "Register a write/exclusive-resource Worker (same project, including worktrees) and reserve exclusive leases. Read-only reviewers/auditors do NOT need to register.",
           close_worker:
-            "Record outcome summary and release the worker's exclusive resource leases. Rejected while the worker's own worktree has uncommitted changes: the deliverable is a commit. A Worker dispatched by Control Tower must list, in delivered, where each deliverable of its contract ended up.",
+            "Record outcome summary and release the worker's exclusive resource leases. Rejected while the worker's own worktree has uncommitted changes: the deliverable is normally a commit (files in an agreed, untracked location when the boundary forbids touching tracked files). A Worker dispatched by Control Tower must list, in delivered, where each deliverable of its contract ended up. To stop honestly without them, set outcome to blocked, partial or invalidated (the premise was disproved) and give the reason: that is a valid delivery.",
           draft_contract:
             "Chief only. Draft or propose a revision of a track's intent contract (goal, usage boundary, success evidence, red lines, tier). Drafts are not binding and you cannot make one effective. The tool returns the full draft laid out for reading: paste it to the user verbatim in your reply. The user makes it effective by typing /lock; do not ask them to open the panel.",
           dispatch_worker:
@@ -1486,6 +1505,12 @@ export default function contribute(server: PluginServerContext) {
           ctx,
           ctx.agent.id,
         );
+        // A Worker gets the ledger without the acceptance measures, whatever it called.
+        const isWorker =
+          result.state.chief?.agentId !== ctx.agent.id &&
+          result.state.workers.some((w) => w.agentId === ctx.agent.id);
+        const seen = <T extends { state: State }>(r: T): T =>
+          isWorker ? { ...r, state: workerView(r.state) } : r;
         if (op === "get_status") {
           const verbose = Boolean((data as { verbose?: boolean }).verbose);
           const summary = compactStatus(
@@ -1499,12 +1524,12 @@ export default function contribute(server: PluginServerContext) {
           // Data only: the role text is already in the system prompt of every session.
           return {
             text: JSON.stringify(summary),
-            structuredContent: { ...result, self: summary.self },
+            structuredContent: { ...seen(result), self: summary.self },
           };
         }
         return {
           text: result.brief ?? "已保存",
-          structuredContent: result,
+          structuredContent: seen(result),
         };
       },
     }),

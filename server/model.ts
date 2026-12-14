@@ -190,9 +190,16 @@ export function apply(
         const dirty = meta?.worktreeDirty ?? 0;
         // A dead session cannot commit any more; its lease must still be releasable.
         const gone = Boolean(w.staleReason);
-        if (dirty > 0 && !gone && !d.leaveUncommitted)
+        // Stopping short is a legitimate way to finish: blocked, partly done, or the premise
+        // turned out false. It has to be said out loud, with the reason.
+        const stopped = d.outcome && d.outcome !== "completed" ? d.outcome : null;
+        if (stopped && (d.reason ?? "").length < 10)
           throw Error(
-            `Worker 的工作目录还有 ${dirty} 处未提交改动（${w.worktree}）：交付物必须是一个提交。请先在该分支提交，再关闭；确属不需要保留的改动，可传 leaveUncommitted=true 并写明 reason（会在总控台留痕）`,
+            "以「未完成」收工需要在 reason 里写明原因（卡在哪里、做到哪一步，或是什么证据推翻了前提），至少 10 个字",
+          );
+        if (dirty > 0 && !gone && !d.leaveUncommitted && !stopped)
+          throw Error(
+            `Worker 的工作目录还有 ${dirty} 处未提交改动（${w.worktree}）：交付物必须是一个提交。请先在该分支提交，再关闭；确属不需要保留的改动，可传 leaveUncommitted=true 并写明 reason（会在总控台留痕）。做不下去或前提被推翻时，用 outcome=blocked / partial / invalidated 加 reason 如实收工`,
           );
         // A briefed Worker answers for the contract's deliverables, one by one: this is what
         // catches an output that was planned and then quietly never landed.
@@ -201,17 +208,20 @@ export function apply(
         const missing = must.filter(
           (e) => !d.delivered?.some((x) => x.evidenceId === e.id),
         );
-        if (missing.length && !gone && !d.leaveUncommitted)
+        if (missing.length && !gone && !d.leaveUncommitted && !stopped)
           throw Error(
-            `还不能收工：契约要求的产出里有 ${missing.length} 项没有说明落在哪里——${missing.map((e) => `${e.id}（${e.text.slice(0, 60)}）`).join("；")}。请在 delivered 里逐条写明文件或位置；确实没做出来的，先做完再收工`,
+            `还不能收工：契约要求的产出里有 ${missing.length} 项没有说明落在哪里——${missing.map((e) => `${e.id}（${e.text.slice(0, 60)}）`).join("；")}。请在 delivered 里逐条写明文件或位置。做不出来不是只能硬做：卡住了用 outcome=blocked，只完成一部分用 partial，前提被证据推翻用 invalidated，并在 reason 里写明`,
           );
         if (d.delivered?.length) w.delivered = d.delivered;
+        if (stopped) w.outcome = stopped;
         if (dirty > 0 && d.leaveUncommitted && !d.reason)
           throw Error("leaveUncommitted 需要同时给出 reason");
         Object.assign(w, {
           status: "closed",
           endedAtUtc: now,
-          summary: d.summary,
+          summary: stopped
+            ? `【${OUTCOME_LABEL[stopped]}】${d.reason}｜${d.summary}`
+            : d.summary,
           staleReason: null,
           deliveredCommit: meta?.worktreeHead ?? null,
           changedFiles: meta?.changedFiles ?? null,
@@ -988,7 +998,8 @@ export function instructions(
       `你是本项目已登记的【Worker】（workerId=${worker.workerId}，独占租约：${worker.leases.join(", ")}）。`,
       "- 无需重复调用 ct_register_worker；任务完成或中止时调用 ct_close_worker 提交摘要并释放租约（若由大管家统一回收，请在回报中说明）。",
       "- 保持独立判断：派单方给的根因分析、实现建议和参考数字都没有经过验证，可以核对、质疑或不采纳。发现前提有误、方案不可行或新的实质问题，直接报告；不要为了迎合预期而放松验证或隐去失败。",
-      "- 交付物是提交：收尾前把改动提交到你自己的分支（不推送、不合并也可以），工作目录有未提交改动时租约无法正常关闭。你不能给自己的产出下判决。",
+      "- 交付物通常是提交：收尾前把改动提交到你自己的分支（不推送、不合并也可以），工作目录有未提交改动时租约无法正常关闭。如果任务的使用边界不允许改动受版本管理的文件，交付物就是你写在约定位置的文件，不需要提交。你不能给自己的产出下判决。",
+      "- 做不下去不必硬做：被外部条件卡住、只能完成一部分、或者证据推翻了任务的前提，都可以用 ct_close_worker 的 outcome（blocked / partial / invalidated）加 reason 如实收工，这是有效交付。",
       ...liveContracts(s)
         .filter((x) => x.track === worker.track && x.locked)
         .map(workerContractText),
@@ -1067,6 +1078,33 @@ export function crownGreeting(
       ? "你已就任本项目大管家（当前总控台为空）。建议先调用 ct_get_status 确认环境，了解当前项目进展后向用户报到。"
       : `你已就任本项目大管家（当前台账：${live} 份进行中的契约 · ${activeWorkers} 个活跃 Worker · ${openAlerts} 张未闭环红牌 · ${unackedAudits} 份待确认审计 · ${activeDecisionsCount} 条生效墓碑）。请先调用 ct_get_status 掌握全局。`,
   ].join("\n");
+}
+
+export const OUTCOME_LABEL = {
+  completed: "完成",
+  partial: "部分完成",
+  blocked: "受阻",
+  invalidated: "前提被推翻",
+} as const;
+
+function workerFields<T extends { evidence: { kind: string }[] } | null>(f: T): T {
+  return f ? { ...f, evidence: f.evidence.filter((e) => e.kind === "deliverable") } : f;
+}
+
+/**
+ * The ledger as a Worker may see it: the acceptance measures stay with the reviewer, so the
+ * Worker cannot tune towards them. What a verdict found wanting is kept, since that is the
+ * Worker's to fix.
+ */
+export function workerView(s: State): State {
+  const out = structuredClone(s);
+  for (const c of out.contracts) {
+    c.locked = workerFields(c.locked);
+    c.draft = workerFields(c.draft);
+    c.history = [];
+  }
+  for (const v of out.verdicts) v.criteria = v.criteria.filter((x) => x.result !== "pass");
+  return out;
 }
 
 export function compactStatus(
@@ -1164,7 +1202,8 @@ export function compactStatus(
     contracts: live.map((c) => ({
       track: c.track,
       revision: c.revision,
-      locked: c.locked,
+      // A Worker sees what it has to produce, not how it will be measured.
+      locked: self.role === "worker" ? workerFields(c.locked) : c.locked,
       hasDraft: Boolean(c.draft),
       postFailRevision: c.postFailRevision,
       attempts: c.attempts,
