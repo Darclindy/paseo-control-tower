@@ -1676,6 +1676,7 @@ test("repo hygiene: local main follows the remote unless local work is in the wa
 });
 
 test("server: contract ops are user-only, verdicts reach the user verbatim, worktrees branch from origin", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const home = mkdtempSync(join(tmpdir(), "ct-gov-")),
     previous = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
@@ -1702,6 +1703,7 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   const sent: { to: string; text: string }[] = [],
     cards: { to: string; item: { kind: string; data: { overall: string } } }[] = [];
   const created: { agentId: string; provider: string; modeId?: string }[] = [];
+  let rejectReceipt = false;
   const providers: Record<string, string> = { chief: "gemini", worker: "gemini", judge: "codex", twin: "gemini" };
   const ctx = {
     paseo: {
@@ -1709,7 +1711,11 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
         ref: (id: string) => ({
           refresh: async () => ({ agent: { provider: providers[id] ?? "test", model: "m" } }),
           workspaceId: "w",
-          send: async (text: string) => {
+          send: async (text: string, options?: { activeTurnBehavior: string }) => {
+            if (text.includes("Worker 收工")) {
+              assert.equal(options?.activeTurnBehavior, "queue");
+              if (rejectReceipt) throw Error("simulated temporary outage");
+            }
             sent.push({ to: id, text });
           },
           timeline: {
@@ -2053,16 +2059,42 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
       sentinel: { name: "测试必须通过", command: "test -f passed.txt", when: "worker_close" },
     },
   });
-  const close = { workerId: active.workerId, summary: "done" };
+  const close = { workerId: active.workerId, summary: "done",
+    delivered: [{ evidenceId: "D1", where: "report.md" }] };
+  const beforeClose = toChief().length;
   await assert.rejects(invoke("ct_close_worker", active.agentId, close), /收工检查「测试必须通过」未通过/);
   st = (await rpc({ op: "get_status", data: {} })).state as State;
   assert.equal(st.workers.find((w) => w.workerId === active.workerId)!.status, "active");
   // A failed gate is the worker's to fix; it does not raise a red alert on its own.
   assert.equal(st.redAlerts.filter((x) => x.status === "open" && x.source.includes("测试必须通过")).length, 0);
+  assert.equal(toChief().length, beforeClose);
   writeFileSync(join(activeDir, "passed.txt"), "ok");
+  await Promise.all([1, 2].map(() => invoke("ct_close_worker", active.agentId, close)));
+  assert.equal(toChief().length, beforeClose + 1);
+  const receipt = toChief().at(-1)!;
+  assert.ok(receipt.includes(active.workerId) && receipt.includes(active.agentId));
+  assert.match(receipt, /Worker 收工[\s\S]*report.md[\s\S]*done/);
   await invoke("ct_close_worker", active.agentId, close);
+  assert.equal(toChief().length, beforeClose + 1);
   st = (await rpc({ op: "get_status", data: {} })).state as State;
   assert.equal(st.workers.find((w) => w.workerId === active.workerId)!.status, "closed");
+  // A failed queue operation must not roll back the lease release or lose the result.
+  await invoke("ct_register_worker", "worker", {
+    ...register.data, agentId: "worker", track: "retry", worktree: activeDir,
+  });
+  const retryId = ((await rpc({ op: "get_status", data: {} })).state as State).workers.at(-1)!.workerId;
+  const stopData = { workerId: retryId, outcome: "blocked", reason: "missing input", summary: "paused" };
+  rejectReceipt = true;
+  await invoke("ct_close_worker", "worker", stopData);
+  const lastWorker = async () => ((await rpc({ op: "get_status", data: {} })).state as State).workers.at(-1)!;
+  assert.equal((await lastWorker()).status, "closed");
+  assert.equal((await lastWorker()).closeNoticePending, true);
+  rejectReceipt = false;
+  t.mock.timers.tick(30_000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.match(toChief().at(-1)!, /blocked[\s\S]*missing input/);
+  assert.equal((await lastWorker()).closeNoticePending, undefined);
+  assert.equal(toChief().length, beforeClose + 2);
 });
 
 test("a Chief tombstone is only a proposal unless a FAIL verdict or the user backs it", () => {
