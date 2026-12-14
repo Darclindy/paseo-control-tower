@@ -243,7 +243,8 @@ export default function contribute(server: PluginServerContext) {
       const changed = t.lastOk !== result.ok && !(t.lastOk === null && result.ok);
       if (!changed) return state;
       const paseo = known.get(scopeId);
-      if (!result.ok) {
+      // Only a critical sentinel interrupts the user; a warning goes to the Chief and the panel.
+      if (!result.ok && t.severity === "critical") {
         try {
           await server.notifications.send({
             title: `哨兵未通过 · ${t.name}`,
@@ -262,7 +263,7 @@ export default function contribute(server: PluginServerContext) {
           await paseo.agents.ref(state.chief.agentId).send(
             result.ok
               ? `🟢 哨兵「${t.name}」已恢复通过，对应红牌已自动关闭。`
-              : `🔴 哨兵「${t.name}」未通过（这是确定性检查，命令：${t.command}）。输出末尾：\n${result.output.slice(-600)}\n请安排处理；检查恢复通过后红牌会自动关闭。`,
+              : `${t.severity === "critical" ? "🔴" : "🟡"} 哨兵「${t.name}」未通过（${t.severity === "critical" ? "严重" : "警告"}级，这是确定性检查，命令：${t.command}）。输出末尾：\n${result.output.slice(-600)}\n请安排处理；检查恢复通过后红牌会自动关闭。`,
             { activeTurnBehavior: "queue" },
           );
         } catch (e) {

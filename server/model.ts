@@ -723,6 +723,7 @@ export function apply(
           name: d.sentinel.name,
           command: d.sentinel.command,
           when: d.sentinel.when,
+          severity: d.sentinel.severity,
           everyMinutes: d.sentinel.everyMinutes,
           timeoutSeconds: d.sentinel.timeoutSeconds,
           enabled: d.sentinel.enabled,
@@ -731,6 +732,10 @@ export function apply(
         if (old && old.command !== next.command)
           Object.assign(next, { lastOk: null, lastOutput: "", failingSinceUtc: null });
         s.sentinels = [...s.sentinels.filter((x) => x.sentinelId !== id), next];
+        // Regrading a failing sentinel regrades the alert it already raised.
+        for (const x of s.redAlerts)
+          if (x.alertId === sentinelAlertId(id) && x.status === "open")
+            x.severity = next.severity;
       } else if (d.action === "delete") {
         s.sentinels = s.sentinels.filter((x) => x.sentinelId !== d.sentinelId);
         closeSentinelAlert(s, d.sentinelId, now);
@@ -757,7 +762,7 @@ export function apply(
         )
           s.redAlerts.push({
             alertId,
-            severity: "critical",
+            severity: t.severity,
             source: "哨兵 · " + t.name,
             summary: `硬指标检查未通过：${t.name}`,
             status: "open",

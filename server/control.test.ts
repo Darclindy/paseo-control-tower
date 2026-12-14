@@ -1938,6 +1938,30 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   st = (await rpc({ op: "manage_sentinel", data: { action: "run", sentinelId: sid } })).state as State;
   assert.equal(st.sentinels[0].lastOk, true);
   assert.equal(st.redAlerts.some((x) => x.alertId === "sentinel:" + sid && x.status === "open"), false);
+  // A warning-level sentinel tells the Chief and the panel, and leaves the user alone.
+  await rpc({
+    op: "manage_sentinel",
+    data: {
+      action: "upsert",
+      sentinel: { sentinelId: "soft", name: "磁盘余量", command: "exit 1", severity: "warning" },
+    },
+  });
+  const beforeSoft = notes.length;
+  st = (await rpc({ op: "manage_sentinel", data: { action: "run", sentinelId: "soft" } })).state as State;
+  assert.equal(notes.length, beforeSoft);
+  assert.equal(st.redAlerts.find((x) => x.alertId === "sentinel:soft")!.severity, "warning");
+  assert.match(toChief().at(-1)!, /🟡 哨兵「磁盘余量」未通过（警告级/);
+  // Regrading it while it is failing regrades the open alert.
+  await rpc({
+    op: "manage_sentinel",
+    data: {
+      action: "upsert",
+      sentinel: { sentinelId: "soft", name: "磁盘余量", command: "exit 1", severity: "critical" },
+    },
+  });
+  st = (await rpc({ op: "get_status", data: {} })).state as State;
+  assert.equal(st.redAlerts.find((x) => x.alertId === "sentinel:soft")!.severity, "critical");
+  await rpc({ op: "manage_sentinel", data: { action: "delete", sentinelId: "soft" } });
   // A close gate keeps the lease open until the worker's own directory passes.
   const active = st.workers.find((w) => w.status === "active")!;
   mkdirSync(join(home, active.worktree), { recursive: true });
