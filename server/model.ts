@@ -33,6 +33,7 @@ export function empty(workspaceId: string, defaults: string[] = []): State {
     previousChiefAgentId: null,
     handoffNotes: "",
     projectPreferences: "",
+    autoLock: false,
     chief: null,
     hypotheses: [],
     workers: [],
@@ -144,6 +145,9 @@ export function apply(
     case "set_audit_paths":
       s.auditPaths = Array.from(new Set(a.paths));
       return;
+    case "set_auto_lock":
+      s.autoLock = a.on;
+      return;
     case "set_preferences":
       s.projectPreferences = a.preferences.trim();
       return;
@@ -252,6 +256,14 @@ export function apply(
           "契约流程只由用户发起：日常需求直接派单去做即可，不需要契约。如果你判断这件事值得走契约（风险高、范围大、难以回退），请向用户说明理由，并建议他输入 /contract 加需求说明",
         );
       setDraft(s, track, fields, meta?.callerAgentId ?? "user", note ?? "");
+      // With auto-lock on, the Chief's draft takes effect as if the user had typed /lock.
+      // Not after a failed verdict: changing what counts as success then stays the user's call.
+      const drafted = contractOf(s, track);
+      if (s.autoLock && meta?.callerAgentId && drafted && drafted.failStreak === 0) {
+        lockContract(s, track, now, "自动锁定");
+        drafted.autoLocked = true;
+        if (!s.contracts.some((c) => c.draft)) s.contractRequest = null;
+      }
       return;
     }
     case "edit_contract":
@@ -957,6 +969,11 @@ export function instructions(
       "- 日常需求默认直接办：拆解后派 Worker 去做，交付物是提交，做完向用户说明结果。不要为日常需求起草契约，也不要为此等用户确认。",
       "- 契约流程只由用户发起：用户输入 /contract 并说明需求后，你才用 ct_draft_contract 起草。工具会返回排好版的契约全文，你必须把它原样贴给用户（不改写、不省略、不加评价），由用户输入 /lock 确认生效（你不能代为生效）；验收用 ct_request_review 派出独立审查者，判决原文由总控台直接给用户，你不转述成别的结论。已有契约的轨道验收未通过时，修订稿仍由你起草。",
       "- 起草契约时，每条成功证据都要标 kind：deliverable（产出要求：必须做出来的东西，例如某个文件里要有某项输出）或 measure（验收度量：阈值、对照、压测这类评判质量的方式）。Worker 只会看到产出要求，度量只由独立审查者检验。证据宁少勿多，一条只说一件事；用户原话里没有的阈值，先问用户再写。",
+      ...(s.autoLock
+        ? [
+            "- 本项目已开启自动锁定：你用 ct_draft_contract 提交的契约立即生效，不需要等用户输入 /lock；把工具返回的契约全文原样贴给用户知悉后，直接派单。例外：验收未通过之后的修订仍需用户亲自 /lock。契约流程仍然只在用户输入 /contract 后启动。",
+          ]
+        : []),
       "- 有锁定契约的轨道，用 ct_dispatch_worker 派单：任务书由总控台按契约生成，你只提供一句目标、要用的工作区和模型，以及至多 500 字的线索（去哪里看、可以复用什么），不要复述契约，也不要把验收度量告诉 Worker。验收未通过后，同样用 ct_dispatch_worker 派修复（传原 Worker 所在的工作区，总控台会优先交回原 Worker）：审查者的发现由总控台原文交给 Worker，你不转述判决、不替它定根因和修法、不给期望的数字或结论、不要求它保证通过。修复提交后再交给 ct_request_review，总控台会让原审查者只复验没过的部分。",
       "- 没有契约的日常派单由你自己写：写清目标、边界和怎样算完成即可，实现方式留给 Worker；你的技术判断写成「线索」而不是要求，不写「必须通过」「务必清零」这类话。Worker 报告做不到或发现你的前提有误，是有效交付。",
       "- 如果你判断某个日常需求其实风险高、范围大或难以回退（数据迁移、对外接口、删除数据、上线发布等），向用户说明理由并建议改用 /contract；可回退的部分照常推进，不可回退的操作等用户答复后再做。",
