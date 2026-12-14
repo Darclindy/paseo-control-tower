@@ -28,7 +28,7 @@ import {
   dedupeFindings,
   insightText,
   providerFamily,
-  unattendedMode,
+  reviewerMode,
   reviewBrief,
   verdictText,
   worthWaking,
@@ -623,12 +623,10 @@ export default function contribute(server: PluginServerContext) {
       }
       if (checkout) reviewerScope.set(agentId, scopeId);
       try {
+        const modeId = reviewerMode(cfg.reviewerModeId, provider);
         const options = {
           agentId,
-          config: {
-            provider,
-            modeId: cfg.reviewerModeId || unattendedMode(provider),
-          },
+          config: { provider, ...(modeId ? { modeId } : {}) },
           title,
         };
         const reviewer = checkout

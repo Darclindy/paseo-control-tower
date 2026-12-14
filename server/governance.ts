@@ -351,6 +351,17 @@ export interface VerdictInput {
 
 /** provider/model → provider, so "codex/gpt-x" and "codex" compare equal. */
 /** The permission mode in which a provider runs without stopping to ask. */
+/**
+ * The mode a reviewer is created in. "" and "unattended" both mean the provider's
+ * no-prompt mode; "default" leaves the choice to the provider; anything else is a mode name.
+ */
+export function reviewerMode(setting: string, provider: string) {
+  const v = setting.trim();
+  if (!v || v.toLowerCase() === "unattended") return unattendedMode(provider);
+  if (v.toLowerCase() === "default") return undefined;
+  return v;
+}
+
 export function unattendedMode(provider: string) {
   return provider.split("/")[0].trim().toLowerCase() === "claude"
     ? "bypassPermissions"
