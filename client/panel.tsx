@@ -42,6 +42,7 @@ import {
   type Colors,
 } from "./ui";
 import { GovernanceSection, SignalsSection } from "./contract";
+import { InsightSection, SentinelSection } from "./insights";
 
 function shortId(id: string) {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(id) ? id.slice(0, 8) : id;
@@ -251,18 +252,19 @@ function ChiefHeroCard({
     (Date.now() - Date.parse(chief.boundAtUtc)) / 3600000,
   );
   const hours = hoursNum.toFixed(1);
+  const nearLimit =
+    chief.compactCount > 0 && chief.compactCount >= chief.maxCompacts - 1;
   const statusTone = chief.handoffRequired
     ? colors.statusDanger
-    : chief.turns >= chief.warnTurns
+    : nearLimit
       ? colors.statusWarning
       : colors.statusSuccess;
   const statusLabel = chief.handoffRequired
     ? "已达换班阈值"
-    : chief.turns >= chief.warnTurns
-      ? "接近轮次上限"
+    : nearLimit
+      ? "接近压缩上限"
       : "值班中";
 
-  const turnRatio = chief.turns / Math.max(1, chief.hardTurns);
   const compactRatio = chief.compactCount / Math.max(1, chief.maxCompacts);
 
   const ratioColor = (r: number) =>
@@ -359,17 +361,11 @@ function ChiefHeroCard({
       {/* Metrics Grid */}
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
         <MetricTile
-          label="轮次水位"
-          value={`${chief.turns} / ${chief.hardTurns}`}
-          sub={`预警 ${chief.warnTurns}`}
-          ratio={turnRatio}
-          barColor={
-            chief.turns >= chief.hardTurns
-              ? colors.statusDanger
-              : chief.turns >= chief.warnTurns
-                ? colors.statusWarning
-                : colors.accent
-          }
+          label="对话轮次"
+          value={`${chief.turns}`}
+          sub="仅供参考，不触发换班"
+          ratio={0}
+          barColor={colors.accent}
           colors={colors}
         />
         <MetricTile
@@ -383,7 +379,7 @@ function ChiefHeroCard({
         <MetricTile
           label="上下文压缩"
           value={`${chief.compactCount} / ${chief.maxCompacts}`}
-          sub="次"
+          sub="次 · 达到上限即换班"
           ratio={compactRatio}
           barColor={ratioColor(compactRatio)}
           colors={colors}
@@ -1259,6 +1255,20 @@ export function TowerBoard({
                 : undefined
             }
           />
+        )}
+        <InsightSection
+          s={s}
+          colors={c}
+          busy={busy}
+          run={run}
+          onOpenAgent={
+            navigation
+              ? (agentId) => navigation.openAgent({ agentId })
+              : undefined
+          }
+        />
+        {(chief || s.sentinels.length > 0) && (
+          <SentinelSection s={s} colors={c} busy={busy} run={run} />
         )}
         {chief && <SignalsSection s={s} colors={c} />}
 

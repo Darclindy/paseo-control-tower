@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import {
   defineAgentTool,
   execCommand,
@@ -17,6 +18,7 @@ import {
   actionSchema,
   userOnlyOps,
   type Action,
+  type Sentinel,
   type State,
 } from "./shared/contracts";
 import {
@@ -24,6 +26,7 @@ import {
   contractOf,
   draftText,
   dedupeFindings,
+  insightText,
   providerFamily,
   unattendedMode,
   reviewBrief,
@@ -31,9 +34,13 @@ import {
   worthWaking,
 } from "./server/governance";
 import {
+  changeSize,
   defaultRemoteBranch,
+  fetchRemote,
   inspectRepo,
   remoteBaseRef,
+  removeReviewCheckout,
+  reviewCheckout,
   worktreeDelivery,
 } from "./server/repo";
 import {
@@ -43,6 +50,7 @@ import {
   instructions,
   crownGreeting,
   compactStatus,
+  refresher,
   brief,
 } from "./server/model";
 import { Store } from "./server/store";
@@ -83,6 +91,19 @@ export default function contribute(server: PluginServerContext) {
     { scheduleId: string; runId?: string }
   >();
   const syncingSchedules = new Set<string>();
+  // Reviewers work in their own checkout, which Paseo may file under another workspace:
+  // their seat, not their directory, says which project they belong to.
+  const reviewsDir = join(home, "plugin-data", "paseo-control-tower-reviews");
+  const reviewerScope = new Map<string, string>();
+  function seatScope(agentId: string) {
+    const hit = reviewerScope.get(agentId);
+    if (hit) return hit;
+    const owner = store
+      .all()
+      .find((s) => s.reviewers.some((r) => r.agentId === agentId && r.worktree));
+    if (owner) reviewerScope.set(agentId, owner.workspaceId);
+    return owner?.workspaceId;
+  }
 
   async function syncProjectSchedules(
     scopeId: string,
@@ -180,6 +201,79 @@ export default function contribute(server: PluginServerContext) {
     }
   }
 
+  // Sentinels: hard invariants are checked by running the user's command, not by asking a model.
+  const runningSentinels = new Set<string>();
+  async function execSentinel(t: Sentinel, cwd: string) {
+    const options = {
+      cwd,
+      timeout: t.timeoutSeconds * 1000,
+      maxBuffer: 4 * 1024 * 1024,
+    };
+    try {
+      const r =
+        process.platform === "win32"
+          ? await execCommand(t.command, [], { ...options, shell: true })
+          : await execCommand("sh", ["-c", t.command], options);
+      return { ok: true, output: (r.stdout + r.stderr).trim().slice(-1500) };
+    } catch (e) {
+      const err = e as { stdout?: string; stderr?: string; message?: string };
+      return {
+        ok: false,
+        output: [err.stdout, err.stderr, err.message]
+          .filter(Boolean)
+          .join("\n")
+          .trim()
+          .slice(-1500),
+      };
+    }
+  }
+  const lastLine = (text: string) =>
+    text.split("\n").map((l) => l.trim()).filter(Boolean).at(-1)?.slice(0, 160) ?? "";
+  /** Runs one sentinel in the project root, records the result and reports a change of state. */
+  async function checkSentinel(scopeId: string, t: Sentinel, cfg: Awaited<ReturnType<typeof config>>) {
+    const key = scopeId + ":" + t.sentinelId;
+    const root = store.read(scopeId).root;
+    if (runningSentinels.has(key) || !root || !existsSync(root)) return store.read(scopeId);
+    runningSentinels.add(key);
+    try {
+      const result = await execSentinel(t, root);
+      const state = store.update(scopeId, (s) =>
+        apply(s, { op: "record_sentinel", sentinelId: t.sentinelId, ...result }, cfg),
+      );
+      const changed = t.lastOk !== result.ok && !(t.lastOk === null && result.ok);
+      if (!changed) return state;
+      const paseo = known.get(scopeId);
+      if (!result.ok) {
+        try {
+          await server.notifications.send({
+            title: `哨兵未通过 · ${t.name}`,
+            body: lastLine(result.output) || "命令以非零状态退出",
+            key: `sentinel:${scopeId}:${t.sentinelId}:${state.sentinels.find((x) => x.sentinelId === t.sentinelId)?.failingSinceUtc}`,
+            ...(state.chief
+              ? { open: { type: "agent" as const, agentId: state.chief.agentId } }
+              : {}),
+          });
+        } catch (e) {
+          console.warn("Control Tower sentinel notification", e);
+        }
+      }
+      if (state.chief && paseo)
+        try {
+          await paseo.agents.ref(state.chief.agentId).send(
+            result.ok
+              ? `🟢 哨兵「${t.name}」已恢复通过，对应红牌已自动关闭。`
+              : `🔴 哨兵「${t.name}」未通过（这是确定性检查，命令：${t.command}）。输出末尾：\n${result.output.slice(-600)}\n请安排处理；检查恢复通过后红牌会自动关闭。`,
+            { activeTurnBehavior: "queue" },
+          );
+        } catch (e) {
+          console.warn("Control Tower sentinel notify chief", e);
+        }
+      return state;
+    } finally {
+      runningSentinels.delete(key);
+    }
+  }
+
   function remember(scopeId: string, paseo: PluginHandlerContext["paseo"]) {
     known.set(scopeId, paseo);
   }
@@ -264,11 +358,22 @@ export default function contribute(server: PluginServerContext) {
     caller?: string,
   ) {
     const cfg = await config();
-    const { scopeId, root: resolvedRoot } = await resolveScope(
+    let { scopeId, root: resolvedRoot } = await resolveScope(
       callerWorkspaceId,
       paseo,
       cfg.deniedCommandPatterns,
     );
+    if (
+      caller &&
+      (a.op === "submit_verdict" || a.op === "get_status") &&
+      !store.read(scopeId).reviewers.some((r) => r.agentId === caller)
+    ) {
+      const seated = seatScope(caller);
+      if (seated && seated !== scopeId) {
+        scopeId = seated;
+        resolvedRoot = store.read(seated).root;
+      }
+    }
     if (
       rotating.has(scopeId) &&
       !["get_status", "prepare_handoff"].includes(a.op)
@@ -432,6 +537,11 @@ export default function contribute(server: PluginServerContext) {
 
     if (caller && (userOnlyOps as readonly string[]).includes(a.op))
       throw Error("此操作只能由用户在总控台完成");
+    if (a.op === "record_sentinel") throw Error("哨兵结果只能由总控台自己写入");
+    if (a.op === "start_contract" && !store.read(scopeId).chief)
+      throw Error("当前没有在任的大管家：请先在会话里输入 /chief 启用");
+    if (a.op === "decide_insight" && a.decision === "adopt" && !store.read(scopeId).chief)
+      throw Error("当前没有在任的大管家可以接手：请先启用大管家，或先把这条洞见留着");
 
     if (a.op === "request_review") {
       // The plugin, not the Chief, creates the reviewer and writes its brief.
@@ -442,6 +552,10 @@ export default function contribute(server: PluginServerContext) {
       const c = contractOf(current, d.track);
       if (!c?.locked)
         throw Error(`轨道「${d.track}」没有已锁定的契约，无从审查`);
+      if (c.archivedAtUtc)
+        throw Error(
+          `轨道「${d.track}」已验收归档：如需复审，请用户在总控台恢复该契约，或起草新一版`,
+        );
       if (c.halted)
         throw Error(`轨道「${d.track}」已暂停，等待用户复盘后才能继续验收`);
       const provider = cfg.reviewerProvider || d.provider || "";
@@ -468,7 +582,23 @@ export default function contribute(server: PluginServerContext) {
       }
       const agentId = randomUUID();
       const title = `${d.kind === "challenge" ? "挑战" : "验收"} · ${d.track} · 第 ${c.revision} 版`;
-      store.update(scopeId, (s) =>
+      const rootDir = current.root || resolvedRoot;
+      // The reviewer gets its own checkout of exactly the commit under review.
+      const checkout = await reviewCheckout(
+        rootDir,
+        d.commit,
+        join(reviewsDir, agentId),
+      );
+      const dropCheckout = async () => {
+        if (!checkout) return;
+        try {
+          await removeReviewCheckout(rootDir, checkout.path);
+        } catch (e) {
+          console.warn("Control Tower review checkout cleanup", checkout.path, e);
+        }
+      };
+      try {
+        store.update(scopeId, (s) =>
         apply(
           s,
           {
@@ -477,30 +607,39 @@ export default function contribute(server: PluginServerContext) {
               agentId,
               track: d.track,
               kind: d.kind,
-              provider,
-              commit: d.commit,
-              noteLength: d.note?.length ?? 0,
+                provider,
+                commit: checkout?.sha ?? d.commit,
+                noteLength: d.note?.length ?? 0,
+                worktree: checkout?.path ?? null,
+              },
             },
-          },
-          cfg,
-        ),
-      );
+            cfg,
+          ),
+        );
+      } catch (e) {
+        await dropCheckout();
+        throw e;
+      }
+      if (checkout) reviewerScope.set(agentId, scopeId);
       try {
-        const reviewer = await paseo.workspaces
-          .ref(callerWorkspaceId)
-          .agents.create({
-            agentId,
-            config: {
-              provider,
-              modeId: cfg.reviewerModeId || unattendedMode(provider),
-            },
-            title,
-          });
-        await reviewer.send(reviewBrief(c, d));
+        const options = {
+          agentId,
+          config: {
+            provider,
+            modeId: cfg.reviewerModeId || unattendedMode(provider),
+          },
+          title,
+        };
+        const reviewer = checkout
+          ? await paseo.agents.create({ ...options, cwd: checkout.path })
+          : await paseo.workspaces.ref(callerWorkspaceId).agents.create(options);
+        await reviewer.send(reviewBrief(c, { ...d, checkout }));
       } catch (e) {
         store.update(scopeId, (s) => {
           s.reviewers = s.reviewers.filter((r) => r.agentId !== agentId);
         });
+        reviewerScope.delete(agentId);
+        await dropCheckout();
         throw e;
       }
       return {
@@ -513,6 +652,7 @@ export default function contribute(server: PluginServerContext) {
     let workerProviders: string[] = [];
     let worktreeDirty: number | null = null;
     let worktreeHead: string | null = null;
+    let changed: { files: number; lines: number } | null = null;
 
     if (a.op === "close_worker") {
       const d = inputs.close_worker.parse(a.data);
@@ -525,6 +665,24 @@ export default function contribute(server: PluginServerContext) {
         );
         worktreeDirty = delivery?.dirty ?? null;
         worktreeHead = delivery?.head ?? null;
+        if (delivery?.head) changed = await changeSize(w.worktree, delivery.head);
+        // Close gates: the worker's own worktree has to pass before the lease is released.
+        // A dead session cannot fix anything, and an explicitly abandoned one is not delivering.
+        const rootDir = current.root || resolvedRoot;
+        const dir = isAbsolute(w.worktree) ? w.worktree : join(rootDir, w.worktree);
+        if (!w.staleReason && !d.leaveUncommitted && rootDir && existsSync(dir))
+          for (const t of current.sentinels.filter(
+            (x) => x.enabled && x.when === "worker_close",
+          )) {
+            const result = await execSentinel(t, dir);
+            store.update(scopeId, (s) =>
+              apply(s, { op: "record_sentinel", sentinelId: t.sentinelId, ...result }, cfg),
+            );
+            if (!result.ok)
+              throw Error(
+                `收工检查「${t.name}」未通过，租约保持打开（命令：${t.command}）。输出末尾：\n${result.output.slice(-800)}\n修复并提交后再关闭；确属放弃这份工作，可传 leaveUncommitted=true 并写明 reason。`,
+              );
+          }
       }
     }
 
@@ -554,8 +712,10 @@ export default function contribute(server: PluginServerContext) {
     let normalizedReportPath: string | null | undefined;
     const schedMeta = caller ? agentScheduleMeta.get(caller) : undefined;
 
+    let insightsBefore = new Set<string>();
     if (a.op === "submit_report") {
       const d = inputs.submit_report.parse(a.data);
+      insightsBefore = new Set(store.read(scopeId).insights.map((i) => i.insightId));
       const rootDir = store.read(scopeId).root || resolvedRoot;
       normalizedReportPath = d.reportPath
         ? normalizeAuditPath(rootDir, d.reportPath)
@@ -681,6 +841,8 @@ export default function contribute(server: PluginServerContext) {
           workerProviders,
           worktreeDirty,
           worktreeHead,
+          changedFiles: changed?.files ?? null,
+          changedLines: changed?.lines ?? null,
         });
       },
       cfg.deniedCommandPatterns,
@@ -713,6 +875,9 @@ export default function contribute(server: PluginServerContext) {
                 "以上判决原文已由总控台直接展示给用户。请基于原文向用户说明下一步，不要改写结论。",
                 c?.halted
                   ? `该轨道已连续 ${c.failStreak} 次未通过，派单已暂停：请把原始目标和当前状态摆给用户，由用户决定是修订契约、继续还是放弃。`
+                  : "",
+                c?.archivedAtUtc
+                  ? "该轨道已通过验收，契约已自动归档，不再出现在你的台账里；这条轨道上若有新需求，请起草新一版契约。"
                   : "",
               ]
                 .filter(Boolean)
@@ -851,6 +1016,94 @@ export default function contribute(server: PluginServerContext) {
           console.warn("Control Tower submit_report notify chief", e);
         }
       }
+    }
+    if (actionToApply.op === "start_contract" && state.chief) {
+      await paseo.agents.ref(state.chief.agentId).send(
+        [
+          "📝 用户要求这件事走契约流程，需求如下：",
+          actionToApply.requirement,
+          "",
+          "请先弄清目标、使用边界和怎样才算成功（不清楚的地方直接问用户），再用 ct_draft_contract 起草，把工具返回的契约全文原样贴给用户，等他输入 /lock。锁定前不要派单。",
+        ].join("\n"),
+        { activeTurnBehavior: "queue" },
+      );
+    }
+    if (actionToApply.op === "close_worker") {
+      // Unreviewed work is fine while it is small; past that the user should know it happened.
+      const id = inputs.close_worker.parse(actionToApply.data).workerId;
+      const w = state.workers.find((x) => x.workerId === id);
+      if (
+        w?.unreviewed &&
+        ((w.changedFiles ?? 0) > cfg.largeChangeFiles ||
+          (w.changedLines ?? 0) > cfg.largeChangeLines)
+      )
+        try {
+          await server.notifications.send({
+            title: `一次较大的改动没有经过验收 · ${w.track}`,
+            body: `${w.goal}：改了 ${w.changedFiles} 个文件、${w.changedLines} 行。如需把关，可输入 /contract 补一份契约再验收。`,
+            key: "large:" + w.workerId,
+            ...(state.chief
+              ? { open: { type: "agent" as const, agentId: state.chief.agentId } }
+              : {}),
+          });
+        } catch (e) {
+          console.warn("Control Tower large change notification", e);
+        }
+    }
+    if (actionToApply.op === "submit_report") {
+      // Insights go to the user, where they were written, and never into the Chief's queue.
+      for (const i of state.insights.filter((x) => !insightsBefore.has(x.insightId))) {
+        if (caller)
+          try {
+            await paseo.agents.ref(caller).timeline.append({
+              type: "plugin",
+              id: i.insightId,
+              kind: "insight",
+              version: 1,
+              data: i,
+            });
+          } catch (e) {
+            console.warn("Control Tower insight card", e);
+          }
+        try {
+          await server.notifications.send({
+            title: "💡 " + i.headline,
+            body: i.implication,
+            key: "insight:" + i.insightId,
+            ...(caller ? { open: { type: "agent" as const, agentId: caller } } : {}),
+          });
+        } catch (e) {
+          console.warn("Control Tower insight notification", e);
+        }
+      }
+    }
+    if (
+      actionToApply.op === "decide_insight" &&
+      actionToApply.decision === "adopt" &&
+      state.chief
+    ) {
+      const id = actionToApply.insightId;
+      const i = state.insights.find((x) => x.insightId === id);
+      if (i)
+        try {
+          await paseo.agents.ref(state.chief.agentId).send(
+            [
+              "用户采纳了一条巡检洞见，希望据此推进：",
+              insightText(i),
+              "",
+              "请先向用户确认你的理解，再用 ct_draft_contract 起草契约；这只是方向，成功标准仍由用户锁定。",
+            ].join("\n"),
+            { activeTurnBehavior: "queue" },
+          );
+        } catch (e) {
+          console.warn("Control Tower insight notify chief", e);
+        }
+    }
+    if (actionToApply.op === "manage_sentinel" && actionToApply.data.action === "run") {
+      const id = actionToApply.data.sentinelId;
+      const t = state.sentinels.find((x) => x.sentinelId === id);
+      if (!t) throw Error("未知哨兵：" + id);
+      return { state: await checkSentinel(scopeId, t, cfg) };
     }
     if (actionToApply.op === "set_audit_paths") {
       void scan();
@@ -1033,7 +1286,10 @@ export default function contribute(server: PluginServerContext) {
       ctx.paseo,
       cfg.deniedCommandPatterns,
     );
-    const s = store.read(scopeId, cfg.deniedCommandPatterns);
+    const seated =
+      reviewerScope.get(request.agentId) ??
+      (store.exists(scopeId) ? undefined : seatScope(request.agentId));
+    const s = store.read(seated ?? scopeId, cfg.deniedCommandPatterns);
     const pending = pendingChief.get(scopeId);
     if (pending?.agentId === request.agentId)
       crown(s, request.agentId, pending.title, cfg, pending.workspaceId);
@@ -1063,6 +1319,8 @@ export default function contribute(server: PluginServerContext) {
     if (request.kind !== "branch-off") return;
     try {
       if (!(await config()).forceRemoteBase) return;
+      // Start from what the remote has now, not from the last periodic fetch.
+      await fetchRemote(request.repoRoot);
       const base = remoteBaseRef(
         request.baseRef,
         await defaultRemoteBranch(request.repoRoot),
@@ -1103,15 +1361,71 @@ export default function contribute(server: PluginServerContext) {
         e.item.type === "compaction" &&
         e.item.status === "completed",
     ).length;
-    if (count)
-      store.update(scopeId, (s) => {
-        const c = s.chief;
-        if (c?.agentId === agent.id && c.lastCompactTurn !== turnId) {
-          c.lastCompactTurn = turnId;
-          c.compactCount += count;
-          c.handoffRequired = overdue(c);
-        }
-      });
+    if (!count) return;
+    let counted = false;
+    const state = store.update(scopeId, (s) => {
+      const c = s.chief;
+      if (c?.agentId === agent.id && c.lastCompactTurn !== turnId) {
+        c.lastCompactTurn = turnId;
+        c.compactCount += count;
+        c.handoffRequired = overdue(c);
+        counted = true;
+      }
+    });
+    if (!counted || !state.chief) return;
+    const cfg = await config();
+    if (!state.chief.handoffRequired) {
+      // Compaction is the normal way to stay within context: restate the facts and carry on.
+      try {
+        await ctx.paseo.agents
+          .ref(agent.id)
+          .send(
+            refresher(
+              state,
+              agent.id,
+              effectiveAuditPaths(state, cfg.auditPaths),
+              cfg.chiefPreferences,
+            ),
+            { activeTurnBehavior: "queue" },
+          );
+      } catch (e) {
+        console.warn("Control Tower post-compaction refresher", e);
+      }
+      return;
+    }
+    if (!cfg.autoRotate) return;
+    // Past the limit and the turn has just ended: hand over without waiting for the user.
+    try {
+      const result = await dispatch(
+        id,
+        { op: "rotate", agentId: agent.id },
+        { paseo: ctx.paseo } as PluginHandlerContext,
+      );
+      const next = result.state.chief;
+      try {
+        await server.notifications.send({
+          title: "大管家已自动换班",
+          body: `上下文压缩已达 ${state.chief.compactCount} 次，第 ${result.state.generation} 任大管家已按台账事实接班。`,
+          key: "rotate:" + scopeId + ":" + result.state.generation,
+          ...(next ? { open: { type: "agent" as const, agentId: next.agentId } } : {}),
+        });
+      } catch (e) {
+        console.warn("Control Tower auto-rotate notification", e);
+      }
+    } catch (e) {
+      // The Chief stays locked to wind-down tools; the panel's manual handoff still works.
+      console.warn("Control Tower auto-rotate", scopeId, e);
+      try {
+        await server.notifications.send({
+          title: "大管家自动换班失败",
+          body: `请在总控台手动换班：${String((e as Error).message).slice(0, 160)}`,
+          key: "rotate-failed:" + scopeId + ":" + turnId,
+          open: { type: "agent" as const, agentId: agent.id },
+        });
+      } catch (err) {
+        console.warn("Control Tower auto-rotate failure notification", err);
+      }
+    }
   });
 
   async function check(
@@ -1229,7 +1543,42 @@ export default function contribute(server: PluginServerContext) {
         }
 
         if (!s.root) continue;
-        if (s.chief && scanTick % 10 === 1) {
+        // Due sentinels run on their own: a slow check must not hold up the rest of the scan.
+        for (const t of s.sentinels)
+          if (
+            t.enabled &&
+            t.when === "interval" &&
+            (!t.lastRunAtUtc ||
+              Date.now() - Date.parse(t.lastRunAtUtc) >= t.everyMinutes * 60000)
+          )
+            void checkSentinel(s.workspaceId, t, cfg).catch((e) =>
+              console.warn("Control Tower sentinel", t.name, e),
+            );
+        // A reviewer's checkout goes once its verdict has settled, or after a day without one.
+        for (const r of s.reviewers.filter((x) => x.worktree)) {
+          const settledAt = r.verdictId
+            ? s.verdicts.find((v) => v.verdictId === r.verdictId)?.submittedAtUtc
+            : null;
+          const done = r.verdictId
+            ? Date.now() - Date.parse(settledAt ?? r.createdAtUtc) > 10 * 60000
+            : Date.now() - Date.parse(r.createdAtUtc) > 24 * 3600000;
+          if (!done || !r.worktree!.startsWith(reviewsDir)) continue;
+          try {
+            await removeReviewCheckout(s.root, r.worktree!);
+            store.update(s.workspaceId, (x) => {
+              const seat = x.reviewers.find((v) => v.agentId === r.agentId);
+              if (seat) seat.worktree = null;
+            });
+          } catch (e) {
+            console.warn("Control Tower review checkout cleanup", r.worktree, e);
+          }
+        }
+        // Once a project has been run through Control Tower its main branch keeps tracking the
+        // remote, Chief in office or not; projects that never used it are left untouched.
+        const governed = Boolean(
+          s.chief || s.previousChiefAgentId || s.contracts.length || s.repo,
+        );
+        if (governed && scanTick % 10 === 1) {
           try {
             const repo = await inspectRepo(s.root, {
               fetch: true,

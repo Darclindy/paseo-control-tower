@@ -4,6 +4,7 @@ import {
   inputs,
   type Action,
   type Config,
+  type Insight,
   type ScheduleFinding,
   type ScheduleReport,
   type State,
@@ -15,9 +16,11 @@ import {
   dedupeFindings,
   contractOf,
   contractText,
+  liveContracts,
   lockContract,
   recordVerdict,
   setDraft,
+  titleKey,
 } from "./governance";
 
 export function empty(workspaceId: string, defaults: string[] = []): State {
@@ -33,20 +36,24 @@ export function empty(workspaceId: string, defaults: string[] = []): State {
     workers: [],
     redAlerts: [],
     contracts: [],
+    contractRequest: null,
     reviewers: [],
     verdicts: [],
     repo: null,
     decisions: [],
     schedules: [],
+    insights: [],
+    sentinels: [],
     auditFiles: [],
     auditPaths: [],
     deniedCommandPatterns: defaults,
   };
 }
 export function overdue(c: NonNullable<State["chief"]>, now = Date.now()) {
-  // Wall-clock age says nothing about how much context a Chief has burned, so it no longer counts.
+  // Neither wall-clock age nor turn count measures burned context (plugin notifications
+  // are turns too), so only compactions count.
   void now;
-  return c.turns >= c.hardTurns || c.compactCount >= c.maxCompacts;
+  return c.compactCount >= c.maxCompacts;
 }
 export function crown(
   s: State,
@@ -103,6 +110,8 @@ export function apply(
     /** Uncommitted paths in the worker's own worktree, or null when not a separate git worktree. */
     worktreeDirty?: number | null;
     worktreeHead?: string | null;
+    changedFiles?: number | null;
+    changedLines?: number | null;
   },
 ) {
   const now = new Date().toISOString();
@@ -191,17 +200,30 @@ export function apply(
           summary: d.summary,
           staleReason: null,
           deliveredCommit: meta?.worktreeHead ?? null,
+          changedFiles: meta?.changedFiles ?? null,
+          changedLines: meta?.changedLines ?? null,
+          unreviewed: !liveContracts(s).some((c) => c.track === w.track && c.locked),
           uncommittedAtClose: dirty > 0 ? dirty : null,
           uncommittedReason:
             dirty > 0 ? (d.reason ?? (gone ? "会话已结束，无法提交" : "")) : null,
           repoDirty: null,
         });
+        prune(s);
       }
       return;
     }
+    case "start_contract":
+      s.contractRequest = { requirement: a.requirement, requestedAtUtc: now };
+      return;
     case "draft_contract": {
       const d = inputs.draft_contract.parse(a.data);
       const { track, note, ...fields } = d;
+      // Everyday work needs no contract. A new track enters the contract process only when
+      // the user asked for it; revising an existing contract is always the Chief's to draft.
+      if (meta?.callerAgentId && !contractOf(s, track) && !s.contractRequest)
+        throw Error(
+          "契约流程只由用户发起：日常需求直接派单去做即可，不需要契约。如果你判断这件事值得走契约（风险高、范围大、难以回退），请向用户说明理由，并建议他输入 /contract 加需求说明",
+        );
       setDraft(s, track, fields, meta?.callerAgentId ?? "user", note ?? "");
       return;
     }
@@ -210,6 +232,7 @@ export function apply(
       return;
     case "lock_contract":
       lockContract(s, a.track, now, a.reason ?? "");
+      if (!s.contracts.some((c) => c.draft)) s.contractRequest = null;
       return;
     case "discard_draft": {
       const c = contractOf(s, a.track);
@@ -218,6 +241,7 @@ export function apply(
       c.draftBy = null;
       c.draftNote = "";
       if (!c.locked) s.contracts = s.contracts.filter((x) => x !== c);
+      if (!s.contracts.some((x) => x.draft)) s.contractRequest = null;
       return;
     }
     case "resume_contract": {
@@ -230,11 +254,19 @@ export function apply(
     case "delete_contract":
       s.contracts = s.contracts.filter((x) => x.track !== a.track);
       return;
+    case "archive_contract":
+    case "unarchive_contract": {
+      const c = contractOf(s, a.track);
+      if (!c) throw Error("未知契约轨道：" + a.track);
+      c.archivedAtUtc = a.op === "archive_contract" ? now : null;
+      return;
+    }
     case "register_reviewer": {
       const c = contractOf(s, a.reviewer.track);
       if (!c?.locked) throw Error("没有已锁定的契约，不能派出审查者");
       s.reviewers.push({
         ...a.reviewer,
+        worktree: a.reviewer.worktree ?? null,
         revision: c.revision,
         createdAtUtc: now,
         verdictId: null,
@@ -298,6 +330,7 @@ export function apply(
         if (!alert) throw Error("未知红牌：" + d.alertId);
         if (alert.status === "open")
           Object.assign(alert, { status: "resolved", resolvedAtUtc: now });
+        prune(s);
       }
       return;
     }
@@ -395,6 +428,7 @@ export function apply(
           x.status = "resolved";
           x.resolvedAtUtc = now;
         }
+      prune(s);
       return;
     case "confirm_decision": {
       const target = s.decisions.find((x) => x.decisionId === a.decisionId);
@@ -460,6 +494,48 @@ export function apply(
       const known = s.schedules.find((x) => x.scheduleId === scheduleId);
       const deduped = dedupeFindings(known?.seen, normalizedFindings, runId, now);
       if (known) known.seen = deduped.seen;
+      // A patrol may close what it verified as resolved, by the title the ledger gave it.
+      const reportedNow = new Set(normalizedFindings.map((f) => titleKey(f.title)));
+      for (const r of d.resolved) {
+        const key = titleKey(r.title);
+        if (reportedNow.has(key)) continue; // reported and resolved at once: the report wins
+        let matched = false;
+        for (const [ledger, sc] of [
+          [deduped.seen, null] as const,
+          ...s.schedules
+            .filter((x) => x.scheduleId !== scheduleId)
+            .map((x) => [x.seen ?? {}, x] as const),
+        ]) {
+          for (const entry of Object.values(ledger)) {
+            if (!entry.title || titleKey(entry.title) !== key) continue;
+            matched = true;
+            if (entry.status === "closed" || entry.status === "dismissed") continue;
+            entry.status = "closed";
+            entry.evidence = r.evidence;
+            entry.closedAtUtc = now;
+          }
+          for (const f of sc?.lastReport?.findings ?? [])
+            if (titleKey(f.title) === key && f.status === "open") f.status = "resolved";
+        }
+        if (!matched)
+          throw Error(
+            `resolved 里的「${r.title}」不在已知问题清单中：请原样使用清单里的标题；清单之外的事情不需要关闭`,
+          );
+      }
+      for (const i of d.insights) {
+        const key = titleKey(i.headline);
+        if (s.insights.some((x) => titleKey(x.headline) === key)) continue;
+        s.insights.push({
+          ...i,
+          insightId: randomUUID(),
+          status: "new",
+          agentId: meta?.callerAgentId ?? null,
+          scheduleId: d.scheduleId ?? meta?.scheduleId ?? null,
+          createdAtUtc: now,
+          decidedAtUtc: null,
+        });
+      }
+      pruneInsights(s);
       const classified = classifyReport(
         s.contracts.some((c) => c.locked),
         d.verdict,
@@ -568,6 +644,22 @@ export function apply(
         );
         if (!f) throw Error("未知巡检发现：" + d.findingId);
         f.status = d.status;
+        // The user's call is what later patrols are told, not just what this card shows.
+        const entry = Object.values(target?.seen ?? {}).find(
+          (e) => e.title && titleKey(e.title) === titleKey(f.title),
+        );
+        if (entry) {
+          entry.status =
+            d.status === "dismissed"
+              ? "dismissed"
+              : d.status === "resolved"
+                ? "closed"
+                : "open";
+          if (d.status === "resolved") {
+            entry.evidence = "用户在总控台标记为已解决";
+            entry.closedAtUtc = now;
+          }
+        }
       } else if (d.action === "delete_finding") {
         const target = s.schedules.find((x) => x.scheduleId === d.scheduleId);
         if (!target?.lastReport) throw Error("未知定时计划报告");
@@ -606,9 +698,166 @@ export function apply(
       }
       return;
     }
+    case "decide_insight": {
+      const i = s.insights.find((x) => x.insightId === a.insightId);
+      if (!i) throw Error("未知洞见：" + a.insightId);
+      i.status = (
+        { adopt: "adopted", keep: "kept", dismiss: "dismissed", reopen: "new" } as const
+      )[a.decision];
+      i.decidedAtUtc = a.decision === "reopen" ? null : now;
+      pruneInsights(s);
+      return;
+    }
+    case "manage_sentinel": {
+      const d = a.data;
+      if (d.action === "upsert") {
+        const id = d.sentinel.sentinelId ?? randomUUID().slice(0, 8);
+        const old = s.sentinels.find((x) => x.sentinelId === id);
+        const next = {
+          sentinelId: id,
+          lastRunAtUtc: null,
+          lastOk: null,
+          lastOutput: "",
+          failingSinceUtc: null,
+          ...old,
+          name: d.sentinel.name,
+          command: d.sentinel.command,
+          when: d.sentinel.when,
+          everyMinutes: d.sentinel.everyMinutes,
+          timeoutSeconds: d.sentinel.timeoutSeconds,
+          enabled: d.sentinel.enabled,
+        };
+        // A different command is a different check: the old result says nothing about it.
+        if (old && old.command !== next.command)
+          Object.assign(next, { lastOk: null, lastOutput: "", failingSinceUtc: null });
+        s.sentinels = [...s.sentinels.filter((x) => x.sentinelId !== id), next];
+      } else if (d.action === "delete") {
+        s.sentinels = s.sentinels.filter((x) => x.sentinelId !== d.sentinelId);
+        closeSentinelAlert(s, d.sentinelId, now);
+      }
+      // "run" is carried out by the server; there is nothing to record until it reports.
+      return;
+    }
+    case "record_sentinel": {
+      const t = s.sentinels.find((x) => x.sentinelId === a.sentinelId);
+      if (!t) return;
+      t.lastRunAtUtc = now;
+      t.lastOk = a.ok;
+      t.lastOutput = a.output.slice(-1500);
+      const alertId = sentinelAlertId(t.sentinelId);
+      if (a.ok) {
+        t.failingSinceUtc = null;
+        closeSentinelAlert(s, t.sentinelId, now);
+      } else {
+        t.failingSinceUtc ??= now;
+        // Timer checks raise a red alert; a close-gate failure is the worker's to fix first.
+        if (
+          t.when === "interval" &&
+          !s.redAlerts.some((x) => x.alertId === alertId && x.status === "open")
+        )
+          s.redAlerts.push({
+            alertId,
+            severity: "critical",
+            source: "哨兵 · " + t.name,
+            summary: `硬指标检查未通过：${t.name}`,
+            status: "open",
+            openedAtUtc: now,
+            resolvedAtUtc: null,
+          });
+      }
+      prune(s);
+      return;
+    }
     case "rotate":
       throw Error("换班必须通过宿主操作");
   }
+}
+
+export function sentinelAlertId(sentinelId: string) {
+  return "sentinel:" + sentinelId;
+}
+function closeSentinelAlert(s: State, sentinelId: string, now: string) {
+  for (const x of s.redAlerts)
+    if (x.alertId === sentinelAlertId(sentinelId) && x.status === "open") {
+      x.status = "resolved";
+      x.resolvedAtUtc = now;
+    }
+}
+function pruneInsights(s: State) {
+  const decided = s.insights.filter(
+    (i) => i.status === "adopted" || i.status === "dismissed",
+  );
+  const extra = decided.length - MAX_CLOSED;
+  if (extra > 0) {
+    const gone = new Set(decided.slice(0, extra).map((i) => i.insightId));
+    s.insights = s.insights.filter((i) => !gone.has(i.insightId));
+  }
+}
+
+/**
+ * What a patrol, which starts with no memory, is told about earlier runs: enough to
+ * recognise an old problem, close a solved one, and not repeat what the user waved off.
+ * Background, not a checklist.
+ */
+export function patrolMemory(s: State) {
+  const entries = s.schedules
+    .flatMap((sc) => Object.values(sc.seen ?? {}))
+    .filter((e) => e.title);
+  const recent = (xs: typeof entries, n: number) =>
+    xs
+      .sort((a, b) =>
+        (b.lastSeenUtc ?? b.firstSeenUtc).localeCompare(a.lastSeenUtc ?? a.firstSeenUtc),
+      )
+      .slice(0, n);
+  const open = recent(entries.filter((e) => (e.status ?? "open") === "open"), 30);
+  const dismissed = recent(entries.filter((e) => e.status === "dismissed"), 15);
+  const closed = recent(entries.filter((e) => e.status === "closed"), 10);
+  const said = s.insights.filter((i) => i.status !== "dismissed").slice(-15);
+  const useless = s.insights.filter((i) => i.status === "dismissed").slice(-15);
+  if (![open, dismissed, closed, said, useless].some((x) => x.length)) return [];
+  return [
+    "【以前的巡检留下的记录】这是背景，不是检查范围：你仍然自己决定看什么。",
+    ...(open.length
+      ? [
+          "仍未解决的问题（同一个问题请原样沿用标题；你验证过已经解决的，写进 resolved 并说明是怎么验证的）：",
+          ...open.map((e) => `  - ${e.title}（已出现 ${e.runs} 次${e.reopened ? "，曾关闭后复发" : ""}）`),
+        ]
+      : []),
+    ...(dismissed.length
+      ? [
+          "用户已明确表示不处理的问题（不要再报）：",
+          ...dismissed.map((e) => `  - ${e.title}`),
+        ]
+      : []),
+    ...(closed.length
+      ? [
+          "近期已关闭的问题（如果又出现了，用原标题上报，这是重要信号）：",
+          ...closed.map((e) => `  - ${e.title}`),
+        ]
+      : []),
+    ...(said.length
+      ? ["已经提过的洞见（不要重复）：", ...said.map((i) => `  - ${i.headline}`)]
+      : []),
+    ...(useless.length
+      ? [
+          "用户认为没用的洞见（避免同类）：",
+          ...useless.map((i) => `  - ${i.headline}`),
+        ]
+      : []),
+  ];
+}
+
+/** Finished records are history, not working state: keep the recent ones only. */
+export const MAX_CLOSED = 100;
+function prune(s: State) {
+  const drop = <T>(all: T[], done: (x: T) => boolean) => {
+    const extra = all.filter(done).length - MAX_CLOSED;
+    if (extra <= 0) return all;
+    let left = extra;
+    return all.filter((x) => !(done(x) && left-- > 0));
+  };
+  s.workers = drop(s.workers, (w) => w.status === "closed");
+  s.redAlerts = drop(s.redAlerts, (a) => a.status === "resolved");
 }
 
 export function formatUserPreferences(
@@ -643,6 +892,10 @@ export function instructions(
       "- 你属于定时只读/巡检任务，无需调用 ct_register_worker 登记独占租约。",
       "- 完成检查后，请调用 ct_submit_report 提交结构化 JSON 结论（verdict、人话 summary、findings 对象数组 [{ severity, category, title, detail, suggestion }] 与可选 reportPath）。",
       "- findings 的 title / detail / suggestion 请用清晰人话写明“出了什么问题、影响是什么、建议怎么做”；总控台会直接渲染为可编辑卡片并自动通知当前现役大管家，无需手动查找大管家 ID 或读取旧控制文件。",
+      "- 你是一个全新的会话，没有任何先入之见，这正是你的价值：任务说明给的是目的，不是范围。看什么、怎么验证由你决定，只读，不要修复任何东西。",
+      "- 除了 findings，你还可以提交 insights（最多 2 条，没有就不写）。洞见不是“哪里坏了”，而是“我们可能想错了，或者可以做得更好”：方向性风险、没人检验过的假设、更简单的做法、反复出现的同一种失败。判别标准只有一条——如果它是对的，用户会改变某个决定；答不上来会改变什么，就不要写。",
+      "- 洞见直接给用户看，不经过大管家，必须说人话：headline 是不看任何上下文也能懂的一句话（不出现内部 ID、提交哈希、工具名）；observed 写你实际看到的证据，数字带参照物；implication 写如果属实对用户的目标意味着什么；suggestion 给一个具体可考虑的动作；confidence 如实填 confident / signs / guess。",
+      ...patrolMemory(s),
       ...reviewScope(s),
       ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
     ].join("\n");
@@ -664,13 +917,19 @@ export function instructions(
       "  3. 数字必带人话参照系：不干巴巴只报技术指标（如 p50=2.68s、错误率 3.2%），顺手翻译成直观业务含义（如“比 2.5 秒目标线慢了 0.18 秒”、“每 100 次请求有 3 次失败，已影响正常使用”）。",
       "  4. 首屏先给 1–3 句核心结论，再分层展开细节，不刷满屏工程日志。",
       "  5. 交代复杂度与测试盲区：汇报方案、实验通过或准备上线时，顺带说清这次比原来新增了什么复杂度，以及当前验证没覆盖哪些盲区。",
-      "- 流程由总控台强制，不必背规则：工具不允许时会直接拒绝并说明原因，照报错处理即可。要点只有三条——成功标准写在意图契约里，你用 ct_draft_contract 起草，工具会返回排好版的契约全文，你必须把它原样贴给用户（不改写、不省略、不加评价），由用户输入 /lock 确认生效（你不能代为生效）；验收用 ct_request_review 派出独立审查者，判决原文由总控台直接给用户，你不转述成别的结论；交付物是提交。",
-      ...s.contracts.map(contractText),
+      "- 日常需求默认直接办：拆解后派 Worker 去做，交付物是提交，做完向用户说明结果。不要为日常需求起草契约，也不要为此等用户确认。",
+      "- 契约流程只由用户发起：用户输入 /contract 并说明需求后，你才用 ct_draft_contract 起草。工具会返回排好版的契约全文，你必须把它原样贴给用户（不改写、不省略、不加评价），由用户输入 /lock 确认生效（你不能代为生效）；验收用 ct_request_review 派出独立审查者，判决原文由总控台直接给用户，你不转述成别的结论。已有契约的轨道验收未通过时，修订稿仍由你起草。",
+      "- 如果你判断某个日常需求其实风险高、范围大或难以回退（数据迁移、对外接口、删除数据、上线发布等），向用户说明理由并建议改用 /contract；可回退的部分照常推进，不可回退的操作等用户答复后再做。",
+      "- 流程由总控台强制，不必背规则：工具不允许时会直接拒绝并说明原因，照报错处理即可。",
+      s.contractRequest
+        ? `📝 用户已用 /contract 发起契约流程，需求原文：${s.contractRequest.requirement}`
+        : "",
+      ...liveContracts(s).map(contractText),
       repoLine(s),
       overdue(c)
         ? "⚠️ 已达换班硬水位（必须换班）：立即停止新派单，准备交接简报并提示用户换班。"
-        : c.turns >= c.warnTurns
-          ? `⚠️ 接近换班预警水位（${c.turns}/${c.hardTurns} 轮），请规划收尾与换班。换班是你自己的事务：请用户拍板时不要提及轮次，也不要以此催促。`
+        : c.compactCount > 0 && c.compactCount >= c.maxCompacts - 1
+          ? `⚠️ 接近换班水位（上下文已压缩 ${c.compactCount}/${c.maxCompacts} 次），请规划收尾。换班是你自己的事务：请用户拍板时不要提及，也不要以此催促。`
           : "",
       ...s.auditFiles
         .filter((a) => a.unacked)
@@ -702,7 +961,7 @@ export function instructions(
       `你是本项目已登记的【Worker】（workerId=${worker.workerId}，独占租约：${worker.leases.join(", ")}）。`,
       "- 无需重复调用 ct_register_worker；任务完成或中止时调用 ct_close_worker 提交摘要并释放租约（若由大管家统一回收，请在回报中说明）。",
       "- 交付物是提交：收尾前把改动提交到你自己的分支（不推送、不合并也可以），工作目录有未提交改动时租约无法正常关闭。你不能给自己的产出下判决。",
-      ...s.contracts.filter((x) => x.track === worker.track).map(contractText),
+      ...liveContracts(s).filter((x) => x.track === worker.track).map(contractText),
       "- Worker 汇报格式：Header 用 1–3 行写清状态、关键产物路径、核心验证或反证；Body 自由表达洞察，长日志写入磁盘产物。（若派单明确要求严格 JSON 等结构化格式，以派单要求为准。）",
       ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
     ].join("\n");
@@ -745,11 +1004,12 @@ function repoLine(s: State) {
   if (!r) return "";
   const parts: string[] = [];
   if (r.error) parts.push(`检查失败：${r.error}`);
+  if (r.syncBlocked) parts.push(r.syncBlocked);
   if (r.behind) parts.push(`落后 ${r.defaultBranch} ${r.behind} 个提交`);
   if (r.dirty) parts.push(`${r.dirty} 处未提交改动`);
   if (r.ahead) parts.push(`领先 ${r.ahead} 个未推送提交`);
   if (!parts.length) return "";
-  return `📦 主目录仓库状态（${r.branch || "未知分支"}）：${parts.join("，")}。主目录有未提交改动时插件不会自动同步，需要用户处理；读代码请以 ${r.defaultBranch || "origin/main"} 为准。`;
+  return `📦 主目录仓库状态（${r.branch || "未知分支"}）：${parts.join("，")}。本地主干由总控台自动跟进远端，无法跟进时会在上面写明原因并需要用户处理；读代码请以 ${r.defaultBranch || "origin/main"} 为准。`;
 }
 
 export function crownGreeting(
@@ -764,8 +1024,9 @@ export function crownGreeting(
   const activeDecisionsCount = s.decisions.filter(
     (d) => d.status === "active",
   ).length;
+  const live = liveContracts(s).length;
   const emptyBoard =
-    !s.hypotheses.length && !activeWorkers && !openAlerts && !activeDecisionsCount;
+    !live && !activeWorkers && !openAlerts && !activeDecisionsCount;
   return [
     instructions(s, agentId, { hostPreferences }),
     "",
@@ -773,8 +1034,8 @@ export function crownGreeting(
       ? [`请先用 read_file 精读本项目规范文档：${projectDocs.join("、")}。`]
       : []),
     emptyBoard
-      ? "你已就任本项目大管家（当前总控台为空）。建议先调用 ct_get_status 确认环境，了解当前项目进展后初始化主假设，再向用户报到。"
-      : `你已就任本项目大管家（当前台账：${s.hypotheses.length} 条主假设 · ${activeWorkers} 个活跃 Worker · ${openAlerts} 张未闭环红牌 · ${unackedAudits} 份待确认审计 · ${activeDecisionsCount} 条生效墓碑）。请先调用 ct_get_status 掌握全局。`,
+      ? "你已就任本项目大管家（当前总控台为空）。建议先调用 ct_get_status 确认环境，了解当前项目进展后向用户报到。"
+      : `你已就任本项目大管家（当前台账：${live} 份进行中的契约 · ${activeWorkers} 个活跃 Worker · ${openAlerts} 张未闭环红牌 · ${unackedAudits} 份待确认审计 · ${activeDecisionsCount} 条生效墓碑）。请先调用 ct_get_status 掌握全局。`,
   ].join("\n");
 }
 
@@ -809,17 +1070,19 @@ export function compactStatus(
   };
   const chiefSummary = s.chief
     ? {
-        ...s.chief,
-        ageHours: Number(
-          ((Date.now() - Date.parse(s.chief.boundAtUtc)) / 3600000).toFixed(2),
-        ),
+        agentId: s.chief.agentId,
+        label: s.chief.label,
+        workspaceId: s.chief.workspaceId,
+        turns: s.chief.turns,
+        compactCount: s.chief.compactCount,
+        maxCompacts: s.chief.maxCompacts,
         overdue: overdue(s.chief),
       }
     : null;
+  const live = liveContracts(s);
   const scheduleSummaries = s.schedules.map((sc) => ({
     scheduleId: sc.scheduleId,
     name: sc.name,
-    tier: sc.tier ?? "liveness",
     status: sc.status,
     cron: sc.cron,
     notifyPolicy: sc.notifyPolicy,
@@ -866,8 +1129,9 @@ export function compactStatus(
     chief: chiefSummary,
     ...(userPreferences ? { userPreferences } : {}),
     auditPaths: effectiveAuditPaths,
-    hypotheses: s.hypotheses,
-    contracts: s.contracts.map((c) => ({
+    // Retired: listed only while a project still carries old ones.
+    ...(s.hypotheses.length ? { hypotheses: s.hypotheses } : {}),
+    contracts: live.map((c) => ({
       track: c.track,
       revision: c.revision,
       locked: c.locked,
@@ -877,7 +1141,8 @@ export function compactStatus(
       failStreak: c.failStreak,
       halted: c.halted,
     })),
-    latestVerdicts: s.contracts
+    archivedContractsCount: s.contracts.length - live.length,
+    latestVerdicts: live
       .map((c) => s.verdicts.filter((v) => v.track === c.track).at(-1))
       .filter((v) => v !== undefined)
       .map((v) => ({
@@ -929,6 +1194,29 @@ export function compactStatus(
   };
 }
 
+/**
+ * Sent to the Chief right after its context was compacted: the ledger's facts, so the
+ * model's own summary of what happened is not the only record it works from.
+ */
+export function refresher(
+  s: State,
+  agentId: string,
+  effectiveAuditPaths: string[],
+  hostPreferences = "",
+) {
+  const c = s.chief;
+  return [
+    `🧭 你的上下文刚被压缩${c ? `（第 ${c.compactCount}/${c.maxCompacts} 次）` : ""}。以下是总控台台账的当前事实；与你记忆中的摘要冲突时，一律以这里为准。这条消息不需要向用户转述，核对后继续手头的工作即可。`,
+    ...liveContracts(s).map(contractText),
+    repoLine(s),
+    JSON.stringify(
+      compactStatus(s, agentId, c?.workspaceId ?? null, effectiveAuditPaths, false, hostPreferences),
+    ),
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 export interface BriefOptions {
   previousChiefAgentId?: string;
   projectDocs?: string[];
@@ -943,7 +1231,6 @@ export function brief(
     typeof options === "string"
       ? { previousChiefAgentId: options }
       : (options ?? {});
-  const prevId = opts.previousChiefAgentId ?? s.previousChiefAgentId ?? undefined;
   const docs = opts.projectDocs ?? [];
   // The outgoing Chief's own notes are not passed on: the brief is built from recorded facts.
   const notes = (opts.handoffNotes ?? "").trim();
@@ -965,7 +1252,7 @@ export function brief(
       `先用 read_file 精读本项目规范文档（${docs.join("、")}），确保严格遵守仓库工程与业务红线`,
     );
   steps.push("核对下列活跃 Worker、最近已收官里程碑、未闭环红牌与待确认审计");
-  steps.push("严守所有已定案决策禁令（必要时用 get_agent_activity 回溯前任上下文）");
+  steps.push("严守所有已定案决策禁令");
   steps.push("向用户简明报到当前状态与下一步重点");
 
   return [
@@ -977,20 +1264,20 @@ export function brief(
           "⚠️ 注意：下列活跃 Worker 由前任大管家派发，其原始完工回调仍指向前任会话；插件后台巡检会在其状态变化时向你推送提醒，也建议接班后先用 get_agent_activity 核对最新进度。",
         ]
       : []),
-    ...(prevId
-      ? [
-          `前任大管家会话 ID：${prevId}（如需查阅历史对话与软性上下文，可用 get_agent_activity 回溯）`,
-        ]
-      : []),
+    // No pointer back to the previous Chief's conversation: the successor starts from the
+    // ledger, not from whatever the old context had come to believe.
     JSON.stringify(
       {
         scopeId: s.workspaceId,
         generation: s.generation || 1,
         root: s.root,
-        previousChiefAgentId: prevId ?? null,
         projectDocs: docs,
-        hypotheses: s.hypotheses,
-        contracts: s.contracts.map((c) => ({
+        ...(s.hypotheses.length ? { hypotheses: s.hypotheses } : {}),
+        archivedTracks: s.contracts
+          .filter((c) => c.archivedAtUtc)
+          .slice(-20)
+          .map((c) => c.track),
+        contracts: liveContracts(s).map((c) => ({
           track: c.track,
           revision: c.revision,
           locked: c.locked,
@@ -1010,7 +1297,6 @@ export function brief(
         schedules: s.schedules.map((sc) => ({
           scheduleId: sc.scheduleId,
           name: sc.name,
-          tier: sc.tier ?? "liveness",
           status: sc.status,
           cron: sc.cron,
           notifyPolicy: sc.notifyPolicy,

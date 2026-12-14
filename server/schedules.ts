@@ -86,7 +86,11 @@ export function formatScheduleAlert(opts: {
     opts.error ? `错误：${opts.error}` : "",
     ...opts.findings.slice(0, maxFindings).map((f, i) => {
       // "New" is the plugin's ledger speaking, not the reporter's wording.
-      const age = f.repeat ? `已连续第 ${f.repeat + 1} 轮` : "新";
+      const age = f.reopened
+        ? "曾关闭后复发"
+        : f.repeat
+          ? `已连续第 ${f.repeat + 1} 轮`
+          : "新";
       const parts = [`[${f.severity}/${f.category}·${age}] ${f.title}`];
       if (f.detail) parts.push(f.detail);
       if (f.suggestion) parts.push(`建议：${f.suggestion}`);

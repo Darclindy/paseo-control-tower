@@ -2,7 +2,7 @@ import test from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import contribute from "../index.server";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,7 +11,15 @@ import {
   scheduleRecordSchema,
   type State,
 } from "../shared/contracts";
-import { apply, empty, instructions, overdue, brief } from "./model";
+import {
+  apply,
+  empty,
+  instructions,
+  overdue,
+  brief,
+  compactStatus,
+  MAX_CLOSED,
+} from "./model";
 import { auditResult, inspect } from "./audit";
 import {
   parseScheduleOutput,
@@ -31,10 +39,15 @@ import {
 } from "./governance";
 import {
   canFastForward,
+  changeSize,
   inspectRepo,
   remoteBaseRef,
+  removeReviewCheckout,
+  reviewCheckout,
   worktreeDelivery,
 } from "./repo";
+import { existsSync, readFileSync } from "node:fs";
+import { reviewBrief } from "./governance";
 const cfg = configSchema.parse({});
 const register = {
   op: "register_worker",
@@ -88,12 +101,16 @@ test("exclusive leases include worktree, nested paths and case aliases", () => {
   act(s, register);
   assert.equal(s.workers.length, 2);
 });
-test("hook instructions observe actual role, turn and age limits", () => {
+test("hook instructions observe actual role; only compactions force a handoff", () => {
   const s = chief();
   act(s, register);
   assert.match(instructions(s, "worker"), /DB\/Orders/);
   assert.match(instructions(s, "a"), /只做决策/);
-  s.chief!.turns = s.chief!.warnTurns;
+  // Turns are reference only: plugin notifications are turns too.
+  s.chief!.turns = s.chief!.hardTurns + 100;
+  assert.equal(overdue(s.chief!), false);
+  assert.doesNotMatch(instructions(s, "a"), /换班/);
+  s.chief!.compactCount = cfg.maxCompacts - 1;
   assert.match(instructions(s, "a"), /接近/);
   s.chief!.compactCount = cfg.maxCompacts;
   assert.match(instructions(s, "a"), /必须换班/);
@@ -183,8 +200,7 @@ test("registered hooks, native tools, dispatcher and handoff share workspace aut
         status: "ready",
         values: {
           ...cfg,
-          hardTurns: 2,
-          warnTurns: 1,
+          maxCompacts: 2,
           deniedCommandPatterns: ["forbidden"],
         },
       }),
@@ -192,12 +208,19 @@ test("registered hooks, native tools, dispatcher and handoff share workspace aut
     addHook: (name: string, fn: Function) => hooks.set(name, fn),
     handle: (contract: { name: string }, fn: Function) =>
       handlers.set(contract.name, fn),
+    notifications: {
+      send: async (n: { title: string }) => {
+        notes.push(n);
+      },
+    },
   } as unknown as PluginServerContext);
   t.after(stop);
   const sent: string[] = [],
     send = async (text: string) => {
       sent.push(text);
     };
+  const notes: { title: string }[] = [];
+  let compactedTurn = "";
   const ctx = {
     paseo: {
       agents: {
@@ -207,6 +230,18 @@ test("registered hooks, native tools, dispatcher and handoff share workspace aut
           }),
           workspaceId: "w",
           send,
+          timeline: {
+            refetch: async () => ({
+              entries: compactedTurn
+                ? [
+                    {
+                      turnId: compactedTurn,
+                      item: { type: "compaction", status: "completed" },
+                    },
+                  ]
+                : [],
+            }),
+          },
         }),
       },
       workspaces: {
@@ -259,11 +294,26 @@ test("registered hooks, native tools, dispatcher and handoff share workspace aut
     await start({ agent: { id: "chief", workspaceId: "w" }, turnId });
   const status = await rpc({ op: "get_status", data: {} });
   assert.equal(status.state.chief.turns, 2);
-  assert.equal(status.state.chief.handoffRequired, true);
-  await assert.rejects(
-    invoke("ct_register_worker", "chief", { ...register.data, agentId: "new" }),
-    /水位/,
-  );
+  assert.equal(status.state.chief.handoffRequired, false);
+  const end = hooks.get("agent.turn.after")!;
+  // First compaction: the Chief keeps its seat and is handed the ledger's facts.
+  compactedTurn = "two";
+  await end({ agent: { id: "chief", workspaceId: "w" }, turnId: "two" }, ctx);
+  await end({ agent: { id: "chief", workspaceId: "w" }, turnId: "two" }, ctx);
+  const afterOne = await rpc({ op: "get_status", data: {} });
+  assert.equal(afterOne.state.chief.agentId, "chief");
+  assert.equal(afterOne.state.chief.compactCount, 1);
+  assert.equal(sent.filter((m) => /上下文刚被压缩/.test(m)).length, 1);
+  assert.match(sent.at(-1)!, /DB\/Orders/);
+  // Second compaction reaches the limit: Control Tower rotates on its own.
+  compactedTurn = "three";
+  await end({ agent: { id: "chief", workspaceId: "w" }, turnId: "three" }, ctx);
+  const auto = await rpc({ op: "get_status", data: {} });
+  assert.notEqual(auto.state.chief.agentId, "chief");
+  assert.equal(auto.state.generation, 2);
+  assert.equal(auto.state.chief.compactCount, 0);
+  assert.match(sent.at(-1)!, /交接简报/);
+  assert.deepEqual(notes.map((n) => n.title), ["大管家已自动换班"]);
   await assert.rejects(
     hooks.get("terminal.create.before")!({
       request: {
@@ -275,11 +325,13 @@ test("registered hooks, native tools, dispatcher and handoff share workspace aut
     }),
     /禁令/,
   );
-  const result = await rpc({ op: "rotate", agentId: "chief" });
-  assert.notEqual(result.state.chief.agentId, "chief");
+  const result = await rpc({ op: "rotate", agentId: auto.state.chief.agentId });
+  assert.notEqual(result.state.chief.agentId, auto.state.chief.agentId);
   assert.equal(result.state.chief.turns, 0);
   assert.match(sent.at(-1)!, /交接简报/);
-  assert.match(sent.at(-1)!, /chief/);
+  // The successor starts from the ledger: no pointer back into the old conversation.
+  assert.equal(sent.at(-1)!.includes(auto.state.chief.agentId), false);
+  assert.doesNotMatch(sent.at(-1)!, /回溯前任/);
   assert.equal(result.state.workers[0].status, "active");
 });
 
@@ -1328,6 +1380,8 @@ const fields = {
 };
 function contracted() {
   const s = chief();
+  // The contract process starts with the user's /contract.
+  act(s, { op: "start_contract", requirement: "让排序更贴近真实热度" });
   apply(s, actionSchema.parse({ op: "draft_contract", data: { track: "t", ...fields } }), cfg, {
     callerAgentId: "a",
   });
@@ -1533,7 +1587,7 @@ test("closing a worker requires its work to be committed", () => {
   assert.equal(s.workers[0].deliveredCommit, "abc");
 });
 
-test("repo hygiene: fast-forward only when provably safe, never over local work", async (t) => {
+test("repo hygiene: local main follows the remote unless local work is in the way", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "ct-repo-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const sh = (cwd: string, ...args: string[]) =>
@@ -1559,17 +1613,33 @@ test("repo hygiene: fast-forward only when provably safe, never over local work"
     sh(up, "push", "origin", "HEAD:main");
   };
   advance("2");
-  // Dirty main checkout: report, do not touch.
-  writeFileSync(join(local, "wip.txt"), "wip");
+  // A local edit to a file the update touches: git refuses, nothing is changed, the reason is reported.
+  writeFileSync(join(local, "a.txt"), "local edit");
   let r = (await inspectRepo(local, { fetch: true, autoSync: true }))!;
   assert.deepEqual([r.behind, r.dirty, r.branch, r.defaultBranch], [1, 1, "main", "origin/main"]);
-  assert.equal(canFastForward(r), false);
-  rmSync(join(local, "wip.txt"));
-  // Clean and behind: caught up automatically.
+  assert.match(r.syncBlocked, /本地改动挡住了更新/);
+  assert.equal(readFileSync(join(local, "a.txt"), "utf8"), "local edit");
+  sh(local, "checkout", "--", "a.txt");
+  // Unrelated untracked files (reports, scratch notes) no longer hold the sync back, and survive it.
+  writeFileSync(join(local, "wip.txt"), "wip");
+  assert.equal(canFastForward(r), true);
   r = (await inspectRepo(local, { fetch: true, autoSync: true }))!;
-  assert.equal(r.behind, 0);
+  assert.deepEqual([r.behind, r.dirty, r.syncBlocked], [0, 1, ""]);
   assert.match(r.lastSyncResult, /已快进 1/);
   assert.equal(sh(local, "rev-parse", "HEAD"), sh(up, "rev-parse", "HEAD"));
+  assert.equal(readFileSync(join(local, "wip.txt"), "utf8"), "wip");
+  rmSync(join(local, "wip.txt"));
+  // Main checkout parked on another branch: local main still moves, the working tree does not.
+  advance("2b");
+  sh(local, "checkout", "-q", "-b", "parked");
+  const parkedHead = sh(local, "rev-parse", "HEAD");
+  r = (await inspectRepo(local, { fetch: true, autoSync: true }))!;
+  assert.equal(sh(local, "rev-parse", "main"), sh(up, "rev-parse", "HEAD"));
+  assert.equal(sh(local, "rev-parse", "HEAD"), parkedHead);
+  assert.match(r.lastSyncResult, /已把本地 main 快进 1 个提交/);
+  assert.equal(r.syncBlocked, "");
+  sh(local, "checkout", "-q", "main");
+  sh(local, "branch", "-D", "parked");
   // Auto sync off, or local commits ahead: left alone.
   advance("3");
   r = (await inspectRepo(local, { fetch: true, autoSync: false }))!;
@@ -1579,6 +1649,7 @@ test("repo hygiene: fast-forward only when provably safe, never over local work"
   sh(local, "commit", "-m", "local");
   r = (await inspectRepo(local, { fetch: true, autoSync: true }))!;
   assert.deepEqual([r.behind, r.ahead], [1, 1]);
+  assert.match(r.syncBlocked, /1 个未推送的提交/);
   // Worker worktree: uncommitted work is visible; the main checkout is not judged.
   const wt = join(dir, "wt");
   sh(local, "worktree", "add", "-b", "feat", wt, "origin/main");
@@ -1674,6 +1745,15 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
       .execute(data, { ...ctx, agent: { id: agentId, workspaceId: "w" } });
   await assert.rejects(invoke("ct_draft_contract", "worker", { track: "t", ...fields }), /大管家/);
   // Drafting hands the Chief the full text to paste; only the user's /lock makes it binding.
+  // Everyday work needs no contract, and the Chief cannot start one on its own initiative.
+  await assert.rejects(
+    invoke("ct_draft_contract", "chief", { track: "t", ...fields }),
+    /契约流程只由用户发起[\s\S]*\/contract/,
+  );
+  assert.doesNotMatch(open.appendSystemPrompt.join(" "), /用户已用 \/contract 发起/);
+  await rpc({ op: "start_contract", requirement: "把排序改成按真实热度" });
+  assert.match(sent.at(-1)!.text, /用户要求这件事走契约流程[\s\S]*把排序改成按真实热度[\s\S]*锁定前不要派单/);
+  assert.equal(sent.at(-1)!.to, "chief");
   const drafted = await invoke("ct_draft_contract", "chief", { track: "t", ...fields });
   assert.match(drafted.text, /原样贴给用户[\s\S]*契约草稿 · t[\s\S]*让排序更贴近真实热度[\s\S]*E1：[\s\S]*\/lock/);
   await assert.rejects(invoke("ct_register_worker", "chief", register.data), /草稿/);
@@ -1720,6 +1800,164 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
     undefined,
   );
   assert.equal(await base({ request: { kind: "checkout-branch", repoRoot: home } }), undefined);
+
+  // ---- Patrol memory, insights and sentinels ----
+  const names2 = open.tools.map((x: { name: string }) => x.name);
+  for (const op of ["decide_insight", "manage_sentinel", "record_sentinel"])
+    assert.equal(names2.includes("ct_" + op), false);
+  const finding = {
+    title: "缓存命中率下降",
+    detail: "从 92% 降到 61%",
+    suggestion: "检查失效策略",
+    threatens: "redline",
+  };
+  const insight = {
+    headline: "成功证据测的是点击量，但目标说的是留存",
+    observed: "两条证据都只统计首日点击，没有任何一条看 7 日后是否回访",
+    implication: "排序可能在优化标题党，证据全绿也不代表目标达成",
+    suggestion: "下一版契约加一条 7 日回访率的证据",
+    confidence: "signs",
+  };
+  const cardsBefore = cards.length,
+    notesBefore = notes.length;
+  await assert.rejects(
+    invoke("ct_submit_report", "patrol", {
+      verdict: "WATCH",
+      summary: "s",
+      insights: [{ ...insight, headline: "提交 3f9a2b7c1d4e5f60 之后变慢" }],
+    }),
+    /说人话/,
+  );
+  await assert.rejects(
+    invoke("ct_submit_report", "patrol", {
+      verdict: "WATCH",
+      summary: "s",
+      insights: [insight, { ...insight, headline: "二" }, { ...insight, headline: "三" }],
+    }),
+  );
+  await invoke("ct_submit_report", "patrol", {
+    verdict: "CRITICAL",
+    summary: "缓存出问题了",
+    findings: [finding],
+    insights: [insight],
+  });
+  // The insight goes to the user, as a card in the patrol's own conversation; the Chief only hears the finding.
+  const insightCard = cards.slice(cardsBefore) as unknown as { to: string; item: { kind: string } }[];
+  assert.deepEqual(insightCard.map((x) => [x.to, x.item.kind]), [["patrol", "insight"]]);
+  assert.match(notes.slice(notesBefore).map((n) => n.title).join("|"), /💡 成功证据测的是点击量/);
+  const toChief = () => sent.filter((m) => m.to === "chief").map((m) => m.text);
+  assert.match(toChief().at(-1)!, /缓存命中率下降/);
+  assert.equal(toChief().some((x) => /留存/.test(x)), false);
+  // Saying the same thing again adds nothing.
+  await invoke("ct_submit_report", "patrol2", { verdict: "HEALTHY", summary: "ok", insights: [insight] });
+  let st = (await rpc({ op: "get_status", data: {} })).state as State;
+  assert.equal(st.insights.length, 1);
+  // The next patrol starts with no memory of its own, and is told what the ledger knows.
+  const patrolOpen = await hooks.get("agent.open.before")!(
+    {
+      request: {
+        workspaceId: "w",
+        agentId: "patrol3",
+        purpose: "interactive",
+        tools: [],
+        labels: { "paseo.schedule-id": "manual-audit", "paseo.schedule-run": "run-3" },
+      },
+    },
+    ctx,
+  );
+  const patrolPrompt = patrolOpen.appendSystemPrompt.join("\n");
+  assert.match(patrolPrompt, /仍未解决的问题[\s\S]*缓存命中率下降（已出现 1 次）/);
+  assert.match(patrolPrompt, /已经提过的洞见[\s\S]*成功证据测的是点击量/);
+  assert.match(patrolPrompt, /这是背景，不是检查范围/);
+  // It may close what it verified, with evidence, and only by a title the ledger knows.
+  await assert.rejects(
+    invoke("ct_submit_report", "patrol3", {
+      verdict: "HEALTHY",
+      summary: "ok",
+      resolved: [{ title: "从没报过的问题", evidence: "跑了一遍没复现" }],
+    }),
+    /不在已知问题清单/,
+  );
+  await assert.rejects(
+    invoke("ct_submit_report", "patrol3", {
+      verdict: "HEALTHY",
+      summary: "ok",
+      resolved: [{ title: "缓存命中率下降", evidence: "好了" }],
+    }),
+  );
+  await invoke("ct_submit_report", "patrol3", {
+    verdict: "HEALTHY",
+    summary: "ok",
+    resolved: [{ title: "缓存命中率下降", evidence: "连续 3 次采样命中率 91%–93%" }],
+  });
+  st = (await rpc({ op: "get_status", data: {} })).state as State;
+  const ledger = Object.values(st.schedules.find((x) => x.scheduleId === "manual-audit")!.seen!);
+  assert.deepEqual(ledger.map((e) => [e.title, e.status]), [["缓存命中率下降", "closed"]]);
+  // Back again after being closed: raised as news, not as a quiet repeat.
+  await invoke("ct_submit_report", "patrol4", { verdict: "CRITICAL", summary: "又来了", findings: [finding] });
+  assert.match(toChief().at(-1)!, /曾关闭后复发/);
+  // The user decides what an insight becomes; adopting hands it to the Chief in plain words.
+  const insightId = st.insights[0].insightId;
+  await rpc({ op: "decide_insight", insightId, decision: "adopt" });
+  assert.match(toChief().at(-1)!, /用户采纳了一条巡检洞见[\s\S]*如果属实[\s\S]*ct_draft_contract/);
+  await rpc({ op: "decide_insight", insightId, decision: "dismiss" });
+  const afterDismiss = await hooks.get("agent.open.before")!(
+    {
+      request: {
+        workspaceId: "w",
+        agentId: "patrol5",
+        purpose: "interactive",
+        tools: [],
+        labels: { "paseo.schedule-id": "manual-audit" },
+      },
+    },
+    ctx,
+  );
+  assert.match(afterDismiss.appendSystemPrompt.join("\n"), /用户认为没用的洞见[\s\S]*成功证据测的是点击量/);
+
+  // Sentinels: a command, an exit code, no model.
+  const sentinel = { name: "备份新鲜度", command: "echo backup is 30h old; exit 3", everyMinutes: 60 };
+  await rpc({ op: "manage_sentinel", data: { action: "upsert", sentinel } });
+  st = (await rpc({ op: "get_status", data: {} })).state as State;
+  const sid = st.sentinels[0].sentinelId;
+  st = (await rpc({ op: "manage_sentinel", data: { action: "run", sentinelId: sid } })).state as State;
+  assert.equal(st.sentinels[0].lastOk, false);
+  assert.match(st.sentinels[0].lastOutput, /backup is 30h old/);
+  assert.equal(st.redAlerts.filter((x) => x.alertId === "sentinel:" + sid && x.status === "open").length, 1);
+  assert.match(notes.at(-1)!.title, /哨兵未通过 · 备份新鲜度/);
+  assert.match(toChief().at(-1)!, /🔴 哨兵「备份新鲜度」未通过/);
+  // Still failing: no second alert, no second notification.
+  const quiet = [notes.length, toChief().length];
+  st = (await rpc({ op: "manage_sentinel", data: { action: "run", sentinelId: sid } })).state as State;
+  assert.deepEqual([notes.length, toChief().length], quiet);
+  assert.equal(st.redAlerts.filter((x) => x.alertId === "sentinel:" + sid).length, 1);
+  await rpc({
+    op: "manage_sentinel",
+    data: { action: "upsert", sentinel: { ...sentinel, sentinelId: sid, command: "true" } },
+  });
+  st = (await rpc({ op: "manage_sentinel", data: { action: "run", sentinelId: sid } })).state as State;
+  assert.equal(st.sentinels[0].lastOk, true);
+  assert.equal(st.redAlerts.some((x) => x.alertId === "sentinel:" + sid && x.status === "open"), false);
+  // A close gate keeps the lease open until the worker's own directory passes.
+  const active = st.workers.find((w) => w.status === "active")!;
+  mkdirSync(join(home, active.worktree), { recursive: true });
+  await rpc({
+    op: "manage_sentinel",
+    data: {
+      action: "upsert",
+      sentinel: { name: "测试必须通过", command: "test -f passed.txt", when: "worker_close" },
+    },
+  });
+  const close = { workerId: active.workerId, summary: "done" };
+  await assert.rejects(invoke("ct_close_worker", active.agentId, close), /收工检查「测试必须通过」未通过/);
+  st = (await rpc({ op: "get_status", data: {} })).state as State;
+  assert.equal(st.workers.find((w) => w.workerId === active.workerId)!.status, "active");
+  // A failed gate is the worker's to fix; it does not raise a red alert on its own.
+  assert.equal(st.redAlerts.filter((x) => x.status === "open" && x.source.includes("测试必须通过")).length, 0);
+  writeFileSync(join(home, active.worktree, "passed.txt"), "ok");
+  await invoke("ct_close_worker", active.agentId, close);
+  st = (await rpc({ op: "get_status", data: {} })).state as State;
+  assert.equal(st.workers.find((w) => w.workerId === active.workerId)!.status, "closed");
 });
 
 test("a Chief tombstone is only a proposal unless a FAIL verdict or the user backs it", () => {
@@ -1882,4 +2120,191 @@ test("signals flag delivered-but-unjudged work and reviews that never report; ol
     act(s, { op: "manage_alert", data: { action: "open", severity: "warning", source: "x", summary } });
   act(s, { op: "resolve_all_alerts" });
   assert.equal(s.redAlerts.filter((x) => x.status === "open").length, 0);
+});
+
+test("an acceptance PASS archives the contract out of every prompt; a new revision reopens it", () => {
+  const s = contracted();
+  act(s, { op: "lock_contract", track: "t" });
+  assert.match(instructions(s, "a"), /让排序更贴近真实热度/);
+  // A challenge PASS does not close the track.
+  assert.equal(verdict(s, { ...passing, kind: "challenge" }).overall, "PASS");
+  assert.equal(s.contracts[0].archivedAtUtc, null);
+  assert.equal(verdict(s, passing).overall, "PASS");
+  assert.notEqual(s.contracts[0].archivedAtUtc, null);
+  assert.doesNotMatch(instructions(s, "a"), /让排序更贴近真实热度/);
+  const status = compactStatus(s, "a", null, []);
+  if (!("archivedContractsCount" in status)) throw Error("expected the compact form");
+  assert.equal(status.contracts.length, 0);
+  assert.equal(status.archivedContractsCount, 1);
+  assert.equal(status.latestVerdicts.length, 0);
+  assert.doesNotMatch(brief(s), /让排序更贴近真实热度/);
+  assert.match(brief(s), /"archivedTracks": \[\s*"t"/);
+  // Without requireContract a finished track does not block follow-up work; with it, a new revision is needed.
+  act(s, register);
+  assert.throws(
+    () =>
+      apply(
+        contractedArchived(),
+        actionSchema.parse(register),
+        configSchema.parse({ requireContract: true }),
+      ),
+    /已验收归档/,
+  );
+  // The user can bring it back, or a newly locked revision does.
+  act(s, { op: "unarchive_contract", track: "t" });
+  assert.match(instructions(s, "a"), /让排序更贴近真实热度/);
+  act(s, { op: "archive_contract", track: "t" });
+  act(s, { op: "edit_contract", track: "t", fields: { ...fields, goal: "第二版目标" } });
+  act(s, { op: "lock_contract", track: "t" });
+  assert.equal(s.contracts[0].archivedAtUtc, null);
+  assert.match(instructions(s, "a"), /第二版目标/);
+  // Turning the setting off keeps passed contracts in play.
+  const keep = contracted();
+  act(keep, { op: "lock_contract", track: "t" });
+  seat(keep, "judge");
+  apply(keep, actionSchema.parse({ op: "submit_verdict", data: passing }), configSchema.parse({ archiveOnPass: false }), {
+    callerAgentId: "judge",
+    callerProvider: "codex",
+    workerProviders: ["gemini"],
+  });
+  assert.equal(keep.contracts[0].archivedAtUtc, null);
+});
+function contractedArchived() {
+  const s = contracted();
+  act(s, { op: "lock_contract", track: "t" });
+  verdict(s, passing);
+  return s;
+}
+
+test("closed workers beyond the retention limit are dropped; active ones never are", () => {
+  const s = chief();
+  for (let i = 0; i < MAX_CLOSED + 5; i++) {
+    act(s, {
+      op: "register_worker",
+      data: { ...register.data, agentId: "w" + i, worktree: "tree/" + i, leases: ["L" + i] },
+    });
+    if (i > 0)
+      act(s, { op: "close_worker", data: { workerId: s.workers.at(-1)!.workerId, summary: "done" } });
+  }
+  assert.equal(s.workers.filter((w) => w.status === "closed").length, MAX_CLOSED);
+  assert.equal(s.workers.filter((w) => w.status === "active").length, 1);
+  assert.equal(s.workers[0].agentId, "w0");
+});
+
+test("a reviewer gets its own detached checkout of the commit, with the range to read", async (t) => {
+  const repo = mkdtempSync(join(tmpdir(), "ct-review-repo-")),
+    out = mkdtempSync(join(tmpdir(), "ct-review-out-"));
+  t.after(() => {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(out, { recursive: true, force: true });
+  });
+  const g = (...args: string[]) =>
+    execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  g("init", "-q", "-b", "main");
+  g("config", "user.email", "t@example.com");
+  g("config", "user.name", "t");
+  writeFileSync(join(repo, "a.txt"), "base\n");
+  g("add", ".");
+  g("commit", "-q", "-m", "base");
+  const base = g("rev-parse", "HEAD");
+  g("update-ref", "refs/remotes/origin/main", base);
+  g("checkout", "-q", "-b", "feature");
+  writeFileSync(join(repo, "a.txt"), "delivered\n");
+  g("commit", "-q", "-am", "work");
+  const sha = g("rev-parse", "HEAD");
+  // Uncommitted work in the author's directory is not part of what gets reviewed.
+  writeFileSync(join(repo, "a.txt"), "still editing\n");
+
+  assert.equal(await reviewCheckout(mkdtempSync(join(tmpdir(), "ct-nogit-")), sha, join(out, "x")), null);
+  await assert.rejects(reviewCheckout(repo, "deadbeef", join(out, "y")), /找不到提交/);
+  await assert.rejects(reviewCheckout(repo, "--help", join(out, "y")), /找不到提交/);
+
+  const dir = join(out, "reviews", "r1");
+  const k = (await reviewCheckout(repo, "feature", dir))!;
+  assert.equal(k.sha, sha);
+  assert.equal(k.base, base);
+  assert.equal(k.defaultBranch, "origin/main");
+  assert.equal(readFileSync(join(dir, "a.txt"), "utf8"), "delivered\n");
+  // Detached: nothing the reviewer does there moves a branch.
+  assert.equal(execFileSync("git", ["branch", "--show-current"], { cwd: dir, encoding: "utf8" }).trim(), "");
+  writeFileSync(join(dir, "a.txt"), "reviewer scribble\n");
+  assert.equal(readFileSync(join(repo, "a.txt"), "utf8"), "still editing\n");
+
+  const text = reviewBrief(contractedArchived().contracts[0], {
+    kind: "acceptance",
+    commit: "feature",
+    checkout: k,
+  });
+  assert.ok(text.includes(`git diff ${base}..${sha}`));
+  assert.ok(text.includes(dir));
+  assert.match(text, /干净检出/);
+
+  await removeReviewCheckout(repo, dir);
+  assert.equal(existsSync(dir), false);
+  assert.doesNotMatch(g("worktree", "list"), /r1/);
+});
+
+test("everyday work is the default: no contract, no review; a contract starts only with the user", () => {
+  const s = chief();
+  const prompt = instructions(s, "a");
+  assert.match(prompt, /日常需求默认直接办/);
+  assert.match(prompt, /契约流程只由用户发起/);
+  // Dispatch works straight away, and the delivery is marked as not independently checked.
+  act(s, register);
+  const w = s.workers[0];
+  apply(
+    s,
+    actionSchema.parse({ op: "close_worker", data: { workerId: w.workerId, summary: "done" } }),
+    cfg,
+    { changedFiles: 2, changedLines: 30, worktreeHead: "abc" },
+  );
+  assert.deepEqual([w.unreviewed, w.changedFiles, w.changedLines], [true, 2, 30]);
+  const draft = (track: string) =>
+    apply(s, actionSchema.parse({ op: "draft_contract", data: { track, ...fields } }), cfg, {
+      callerAgentId: "a",
+    });
+  assert.throws(() => draft("t"), /契约流程只由用户发起/);
+  // The user may always write one by hand in the panel.
+  act(s, { op: "edit_contract", track: "manual", fields });
+  act(s, { op: "discard_draft", track: "manual" });
+  // /contract opens the door; the Chief may split the need into several tracks until one is locked.
+  act(s, { op: "start_contract", requirement: "重做排序" });
+  assert.match(instructions(s, "a"), /用户已用 \/contract 发起契约流程，需求原文：重做排序/);
+  draft("t");
+  draft("t2");
+  act(s, { op: "lock_contract", track: "t" });
+  assert.notEqual(s.contractRequest, null);
+  act(s, { op: "lock_contract", track: "t2" });
+  assert.equal(s.contractRequest, null);
+  assert.throws(() => draft("t3"), /契约流程只由用户发起/);
+  // Revising a contract that exists stays the Chief's job.
+  draft("t");
+  // Work on a track with a locked contract is reviewed work.
+  act(s, { op: "register_worker", data: { ...register.data, agentId: "w2", worktree: "tree/B", leases: ["L2"] } });
+  const w2 = s.workers.at(-1)!;
+  act(s, { op: "close_worker", data: { workerId: w2.workerId, summary: "done" } });
+  assert.equal(w2.unreviewed, false);
+});
+
+test("changeSize measures a delivery against where its branch left the default branch", async (t) => {
+  const repo = mkdtempSync(join(tmpdir(), "ct-size-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const g = (...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+      cwd: repo,
+      encoding: "utf8",
+    }).trim();
+  g("init", "-q", "-b", "main");
+  writeFileSync(join(repo, "a.txt"), "1\n2\n3\n");
+  g("add", ".");
+  g("commit", "-q", "-m", "base");
+  g("update-ref", "refs/remotes/origin/main", g("rev-parse", "HEAD"));
+  assert.deepEqual(await changeSize(repo, g("rev-parse", "HEAD")), { files: 0, lines: 0 });
+  g("checkout", "-q", "-b", "feat");
+  writeFileSync(join(repo, "a.txt"), "1\nchanged\n3\n");
+  writeFileSync(join(repo, "b.txt"), "new\n");
+  g("add", ".");
+  g("commit", "-q", "-m", "work");
+  assert.deepEqual(await changeSize(repo, g("rev-parse", "HEAD")), { files: 2, lines: 3 });
+  assert.equal(await changeSize(join(repo, "missing"), "x"), null);
 });

@@ -60,6 +60,10 @@ function Editor({
     auditPaths: initial.auditPaths.join("\n"),
     deniedCommandPatterns: initial.deniedCommandPatterns.join("\n"),
     autoRename: initial.autoRename,
+    autoRotate: initial.autoRotate,
+    archiveOnPass: initial.archiveOnPass,
+    largeChangeFiles: String(initial.largeChangeFiles),
+    largeChangeLines: String(initial.largeChangeLines),
     autoPin: initial.autoPin,
     notifyChief: initial.notifyChief,
     requireContract: initial.requireContract,
@@ -87,6 +91,10 @@ function Editor({
       auditPaths: lines(values.auditPaths),
       deniedCommandPatterns: lines(values.deniedCommandPatterns),
       autoRename: values.autoRename,
+      autoRotate: values.autoRotate,
+      archiveOnPass: values.archiveOnPass,
+      largeChangeFiles: Math.max(1, Math.round(Number(values.largeChangeFiles)) || 5),
+      largeChangeLines: Math.max(1, Math.round(Number(values.largeChangeLines)) || 150),
       autoPin: values.autoPin,
       notifyChief: values.notifyChief,
       requireContract: values.requireContract,
@@ -158,22 +166,16 @@ function Editor({
         <SettingsSection title="大管家换班水位">
           <SettingsCard>
             <SettingsInput
-              label="换班预警轮次"
-              hint="达到后在面板与指令中黄灯提醒"
-              initialValue={values.warnTurns}
-              onChangeText={(v) => set({ ...values, warnTurns: v })}
-            />
-            <SettingsInput
-              label="强制换班轮次上限"
-              hint="达到后硬锁定新派单，须生成简报换班"
-              initialValue={values.hardTurns}
-              onChangeText={(v) => set({ ...values, hardTurns: v })}
-            />
-            <SettingsInput
               label="上下文压缩次数上限"
-              hint="达到后强制要求换班以防记忆衰减"
+              hint="每次压缩后总控台会向大管家补发台账事实；达到上限才换班。对已在任的大管家，下次换班后生效"
               initialValue={values.maxCompacts}
               onChangeText={(v) => set({ ...values, maxCompacts: v })}
+            />
+            <SettingsSwitch
+              label="达到上限后自动换班"
+              hint="大管家当前回合结束后，由总控台按台账事实生成简报并换班，完成后通知你；关闭则锁定大管家并等你在面板手动换班"
+              value={values.autoRotate}
+              onValueChange={(v) => set({ ...values, autoRotate: v })}
             />
           </SettingsCard>
         </SettingsSection>
@@ -250,6 +252,24 @@ function Editor({
               hint="关闭时：只有建了契约的轨道受约束，其余轨道照旧。开启后所有轨道都必须先由你锁定契约"
               value={values.requireContract}
               onValueChange={(v) => set({ ...values, requireContract: v })}
+            />
+            <SettingsSwitch
+              label="验收通过后自动归档契约"
+              hint="归档的契约不再进入大管家的提示词、状态与交接简报；可在总控台恢复，起草并锁定新一版也会重新启用"
+              value={values.archiveOnPass}
+              onValueChange={(v) => set({ ...values, archiveOnPass: v })}
+            />
+            <SettingsInput
+              label="未验收改动的提醒线：文件数"
+              hint="日常需求默认不走契约和验收。一次交付改动的文件数超过它时通知你"
+              initialValue={values.largeChangeFiles}
+              onChangeText={(v) => set({ ...values, largeChangeFiles: v })}
+            />
+            <SettingsInput
+              label="未验收改动的提醒线：行数"
+              hint="新增加删除的总行数超过它时通知你；只提醒，不阻止收工"
+              initialValue={values.largeChangeLines}
+              onChangeText={(v) => set({ ...values, largeChangeLines: v })}
             />
             <SettingsInput
               label="连续几次未通过后暂停派单"

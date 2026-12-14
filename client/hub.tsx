@@ -468,7 +468,7 @@ export function ChiefHubScreen({
                 </Text>
                 <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
                   {[
-                    `契约 ${s.contracts.filter((x) => x.locked).length} 份`,
+                    `契约 ${s.contracts.filter((x) => x.locked && !x.archivedAtUtc).length} 份`,
                     `进行中 ${s.workers.filter((w) => w.status === "active").length} 单`,
                     lastVerdict
                       ? `最近判决 ${lastVerdict.overall}（${lastVerdict.track}）`
