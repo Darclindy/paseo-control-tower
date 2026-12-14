@@ -182,6 +182,7 @@ function findOrCreate(s: State, track: string): Contract {
       revision: 0,
       lockedAtUtc: null,
       postFailRevision: false,
+      autoLocked: false,
       attempts: 0,
       failStreak: 0,
       halted: false,
@@ -261,6 +262,7 @@ export function lockContract(
   c.revision += 1;
   c.lockedAtUtc = now;
   c.postFailRevision = afterFail;
+  c.autoLocked = false;
   // Re-locking is the user's review of a failing streak, so dispatch may resume.
   c.failStreak = 0;
   c.halted = false;

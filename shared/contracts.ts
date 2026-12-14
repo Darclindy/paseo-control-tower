@@ -130,6 +130,8 @@ export const contractSchema = z.object({
   lockedAtUtc: z.string().nullable().default(null),
   // The current revision was locked after a failed verdict on the previous one.
   postFailRevision: z.boolean().default(false),
+  // The current revision took effect without the user typing /lock (auto-lock was on).
+  autoLocked: z.boolean().default(false),
   attempts: z.number().int().nonnegative().default(0),
   failStreak: z.number().int().nonnegative().default(0),
   halted: z.boolean().default(false),
@@ -643,6 +645,7 @@ export const userOnlyOps = [
   "archive_contract",
   "unarchive_contract",
   "start_contract",
+  "set_auto_lock",
   "decide_insight",
   "manage_sentinel",
   "record_sentinel",
@@ -667,6 +670,7 @@ export const actionSchema = z.discriminatedUnion("op", [
     op: z.literal("set_preferences"),
     preferences: z.string().trim().max(4000),
   }),
+  z.object({ op: z.literal("set_auto_lock"), on: z.boolean() }),
   z.object({ op: z.literal("restore_decision"), decisionId: str }),
   z.object({ op: z.literal("confirm_decision"), decisionId: str }),
   z.object({ op: z.literal("resolve_all_alerts") }),
@@ -802,6 +806,8 @@ export const stateSchema = z.object({
   previousChiefAgentId: z.string().nullable().default(null),
   handoffNotes: z.string().default(""),
   projectPreferences: z.string().default(""),
+  // The Chief's drafts take effect at once, without the user typing /lock.
+  autoLock: z.boolean().default(false),
   chief: chiefSchema.nullable(),
   hypotheses: z.array(hypothesis),
   workers: z.array(

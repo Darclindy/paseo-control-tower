@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
+  userOnlyOps,
   verdictSchema,
   configSchema,
   contractSchema,
@@ -2763,4 +2764,34 @@ test("a Worker can stop honestly: blocked, partial or disproved, with the reason
   // What the Worker may be shown of the ledger: deliverables only, failures kept.
   const view = workerView(s);
   assert.deepEqual(view.contracts[0].locked!.evidence.map((e) => e.id), ["D1"]);
+});
+
+test("auto-lock makes the Chief's draft binding at once, except after a failed verdict", () => {
+  const s = chief();
+  const draft = (extra: object = {}) =>
+    apply(
+      s,
+      actionSchema.parse({ op: "draft_contract", data: { track: "t", ...fields, ...extra } }),
+      cfg,
+      { callerAgentId: s.chief!.agentId },
+    );
+  // The switch is the user's, and it does not let the Chief start a contract on its own.
+  assert.ok((userOnlyOps as readonly string[]).includes("set_auto_lock"));
+  act(s, { op: "set_auto_lock", on: true });
+  assert.throws(() => draft(), /契约流程只由用户发起/);
+  act(s, { op: "start_contract", requirement: "把排序改成按真实热度" });
+  draft();
+  const c = s.contracts[0];
+  assert.deepEqual([Boolean(c.locked), c.draft, c.revision, c.autoLocked], [true, null, 1, true]);
+  assert.equal(s.contractRequest, null);
+  assert.match(instructions(s, s.chief!.agentId), /已开启自动锁定[\s\S]*验收未通过之后的修订仍需用户亲自/);
+  // A revision before any failure also takes effect; the old version stays in the history.
+  draft({ goal: "让排序更贴近真实热度（含长尾）" });
+  assert.deepEqual([c.revision, c.history.length, c.autoLocked], [2, 1, true]);
+  // After a failed verdict the goalposts move only when the user says so.
+  c.failStreak = 1;
+  draft({ goal: "放宽一点" });
+  assert.deepEqual([c.revision, c.draft?.goal], [2, "放宽一点"]);
+  act(s, { op: "lock_contract", track: "t" });
+  assert.deepEqual([c.revision, c.autoLocked, c.postFailRevision], [3, false, true]);
 });

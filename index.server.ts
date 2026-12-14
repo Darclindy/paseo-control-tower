@@ -31,6 +31,7 @@ import {
   recheckBrief,
   workerBrief,
   fixBrief,
+  contractText,
   reviewerMode,
   reviewBrief,
   verdictText,
@@ -1301,10 +1302,30 @@ export default function contribute(server: PluginServerContext) {
           "📝 用户要求这件事走契约流程，需求如下：",
           actionToApply.requirement,
           "",
-          "请先弄清目标、使用边界和怎样才算成功（不清楚的地方直接问用户），再用 ct_draft_contract 起草，把工具返回的契约全文原样贴给用户，等他输入 /lock。锁定前不要派单。",
+          "请先弄清目标、使用边界和怎样才算成功（不清楚的地方直接问用户），再用 ct_draft_contract 起草，把工具返回的契约全文原样贴给用户。" +
+            (state.autoLock
+              ? "用户已开启自动锁定：草稿提交后立即生效，贴给用户知悉后直接派单。"
+              : "等他输入 /lock。锁定前不要派单。"),
         ].join("\n"),
         { activeTurnBehavior: "queue" },
       );
+    }
+    if (actionToApply.op === "draft_contract" && caller) {
+      // Nobody typed /lock, so the user is told what just became binding.
+      const c = contractOf(state, inputs.draft_contract.parse(actionToApply.data).track);
+      if (c?.autoLocked && !c.draft && c.locked)
+        try {
+          await server.notifications.send({
+            title: `契约已自动锁定 · ${c.track}（第 ${c.revision} 版）`,
+            body: c.locked.goal.slice(0, 200),
+            key: `autolock:${scopeId}:${c.track}:${c.revision}`,
+            ...(state.chief
+              ? { open: { type: "agent" as const, agentId: state.chief.agentId } }
+              : {}),
+          });
+        } catch (e) {
+          console.warn("Control Tower auto-lock notification", e);
+        }
     }
     if (actionToApply.op === "close_worker") {
       // Unreviewed work is fine while it is small; past that the user should know it happened.
@@ -1404,9 +1425,18 @@ export default function contribute(server: PluginServerContext) {
   /** What the Chief gets back from drafting: the text to show the user, as the plugin laid it out. */
   function draftReply(state: State, data: unknown) {
     const c = contractOf(state, String((data as { track?: string }).track ?? ""));
+    if (c && !c.draft && c.autoLocked && c.locked)
+      return [
+        `契约已生效（第 ${c.revision} 版）：用户开启了自动锁定，不需要等 /lock。请把下面两条分隔线之间的内容原样贴给用户知悉，然后直接按契约派单，不要停下来等确认。`,
+        "-----",
+        contractText(c),
+        "-----",
+      ].join("\n");
     if (!c?.draft) return undefined;
     return [
-      "草稿已保存，尚未生效。请把下面两条分隔线之间的内容原样贴给用户，不要改写、省略或加评价；贴完就停下等用户确认。",
+      state.autoLock
+        ? "草稿已保存，尚未生效：这是验收未通过之后的修订，自动锁定不适用，需要用户亲自输入 /lock。请把下面两条分隔线之间的内容原样贴给用户，不要改写、省略或加评价；贴完就停下等用户确认。"
+        : "草稿已保存，尚未生效。请把下面两条分隔线之间的内容原样贴给用户，不要改写、省略或加评价；贴完就停下等用户确认。",
       "-----",
       draftText(c),
       "-----",

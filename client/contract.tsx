@@ -330,6 +330,14 @@ function ContractCard({
             borderColor={colors.statusWarning}
           />
         )}
+        {contract.autoLocked && contract.locked && (
+          <Pill
+            label="自动锁定"
+            color={colors.foregroundMuted}
+            backgroundColor={colors.surface0}
+            borderColor={colors.border}
+          />
+        )}
         {contract.postFailRevision && (
           <Pill
             label="未通过后修订"
@@ -785,17 +793,35 @@ export function GovernanceSection({
       count={live.length}
       colors={colors}
       action={
-        <ActionButton
-          compact
-          icon="Plus"
-          label="新建契约"
-          colors={colors}
-          disabled={busy || form !== null}
-          onPress={() => {
-            setIsNew(true);
-            setForm(toForm("", null));
-          }}
-        />
+        <View style={{ flexDirection: "row", gap: 6 }}>
+          <ActionButton
+            compact
+            icon={s.autoLock ? "LockOpen" : "Lock"}
+            label={s.autoLock ? "自动锁定：开" : "自动锁定：关"}
+            variant={s.autoLock ? "primary" : "secondary"}
+            colors={colors}
+            disabled={busy}
+            onPress={() =>
+              void run(
+                { op: "set_auto_lock", on: !s.autoLock },
+                s.autoLock
+                  ? "已关闭自动锁定：契约需要你输入 /lock 才生效"
+                  : "已开启自动锁定：大管家起草的契约立即生效，验收未通过后的修订仍需你确认",
+              )
+            }
+          />
+          <ActionButton
+            compact
+            icon="Plus"
+            label="新建契约"
+            colors={colors}
+            disabled={busy || form !== null}
+            onPress={() => {
+              setIsNew(true);
+              setForm(toForm("", null));
+            }}
+          />
+        </View>
       }
     >
       {s.repo && <RepoLine repo={s.repo} colors={colors} />}
