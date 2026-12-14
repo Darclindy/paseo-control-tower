@@ -20,6 +20,7 @@ import {
   overdue,
   brief,
   compactStatus,
+  workerView,
   MAX_CLOSED,
 } from "./model";
 import { auditResult, inspect } from "./audit";
@@ -1785,6 +1786,12 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   assert.match(workerBriefText, /重做排序[\s\S]*让排序更贴近真实热度[\s\S]*不得放宽安全阈值[\s\S]*从 ranking\/ 目录看起/);
   // The acceptance measures are the reviewer's business and are not handed to the Worker.
   assert.doesNotMatch(workerBriefText, /top-30 的 3h 增长/);
+  // Nor can it look them up: the ledger it is shown leaves them out, the Chief's does not.
+  const asWorker = await invoke("ct_get_status", workerId, {});
+  assert.doesNotMatch(asWorker.text + JSON.stringify(asWorker.structuredContent), /top-30 的 3h 增长/);
+  assert.match(asWorker.text, /让排序更贴近真实热度/);
+  const asChief = await invoke("ct_get_status", "chief", {});
+  assert.match(asChief.text, /top-30 的 3h 增长/);
   let board = (await rpc({ op: "get_status", data: {} })).state as State;
   assert.deepEqual(
     board.workers.map((w) => [w.agentId, w.briefed, w.status]),
@@ -2686,4 +2693,42 @@ test("after a second failure the fix brief asks for the common root before any c
     second,
     /把空出的三个月[\s\S]*M2 未达成[\s\S]*连续 2 次没有通过[\s\S]*第 1 次：M1[\s\S]*第 2 次：M2[\s\S]*先不要动手改[\s\S]*D1/,
   );
+});
+
+test("a Worker can stop honestly: blocked, partial or disproved, with the reason on the ledger", () => {
+  const s = chief();
+  act(s, {
+    op: "edit_contract",
+    track: "r",
+    fields: {
+      goal: "验证调仓效应是否存在",
+      boundary: "只写 data/derived/wip，不改动受版本管理的文件",
+      evidence: [
+        { id: "D1", text: "研究报告写入 audits/", kind: "deliverable" },
+        { id: "M1", text: "截断未来数据后结论不变", noopFails: true },
+      ],
+      redLines: [],
+    },
+  });
+  act(s, { op: "lock_contract", track: "r" });
+  act(s, { op: "register_worker", data: { ...register.data, agentId: "w1", track: "r" } });
+  const w = s.workers[0];
+  w.briefed = true;
+  const close = (extra: object) =>
+    apply(
+      s,
+      actionSchema.parse({ op: "close_worker", data: { workerId: w.workerId, summary: "跑完了三期样本", ...extra } }),
+      cfg,
+      { worktreeDirty: 2 },
+    );
+  // The brief no longer tells a research Worker to commit against its own boundary.
+  assert.match(workerBrief(s.contracts[0], { goal: "研究" }), /不允许改动受版本管理的文件[\s\S]*不需要提交[\s\S]*invalidated/);
+  assert.throws(() => close({}), /outcome=blocked \/ partial \/ invalidated/);
+  assert.throws(() => close({ outcome: "invalidated" }), /写明原因/);
+  close({ outcome: "invalidated", reason: "截断未来数据后超额收益消失，效应不成立" });
+  assert.deepEqual([w.status, w.outcome], ["closed", "invalidated"]);
+  assert.match(w.summary, /【前提被推翻】截断未来数据后超额收益消失[\s\S]*跑完了三期样本/);
+  // What the Worker may be shown of the ledger: deliverables only, failures kept.
+  const view = workerView(s);
+  assert.deepEqual(view.contracts[0].locked!.evidence.map((e) => e.id), ["D1"]);
 });

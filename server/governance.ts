@@ -388,6 +388,23 @@ export function providerFamily(p: string | null | undefined) {
  * The reviewer's whole brief, built from the locked contract. The Chief contributes
  * the commit and at most a short pointer; it cannot hand the reviewer a conclusion.
  */
+/** What the Worker said it delivered when it closed: a pointer for the reviewer, never proof. */
+export type Handover = {
+  summary: string;
+  worktree: string;
+  delivered: { evidenceId: string; where: string }[];
+};
+function handoverText(h?: Handover | null) {
+  if (!h) return [];
+  return [
+    "",
+    "Worker 收工时的自述（只说明东西放在哪里，不是证据，其中的结论一概不要采信）：",
+    ...h.delivered.map((x) => `  - ${x.evidenceId}：${x.where}`),
+    h.summary ? `  摘要：${h.summary.slice(0, 600)}` : "",
+    `  它的工作目录：${h.worktree}。没有进版本库的产出不在你的检出里，按上面的位置去读，只读。`,
+  ].filter(Boolean);
+}
+
 export function reviewBrief(
   c: Contract,
   o: {
@@ -397,6 +414,7 @@ export function reviewBrief(
     note?: string;
     /** The reviewer's own checkout of the commit, when the plugin could make one. */
     checkout?: { path: string; sha: string; base: string; defaultBranch: string } | null;
+    handover?: Handover | null;
   },
 ) {
   const k = o.checkout;
@@ -413,6 +431,7 @@ export function reviewBrief(
       : `审查对象：提交 ${o.commit}${o.worktree ? `（工作目录 ${o.worktree}）` : ""}。只读，不要修改它。`,
     "",
     contractText(c),
+    ...handoverText(o.handover),
     "",
     "怎么审：",
     "1. 先回答最重要的问题：目标本身达成了吗？即使每条成功证据都通过，只要你有依据认为目标没有达成，或证据清单漏掉了目标所必需的东西，就把它写成一条 threatens=goal 的发现并说明谁会受影响，这比逐条打勾重要。",
@@ -637,12 +656,12 @@ export function workerBrief(c: Contract, o: { goal: string; note?: string }) {
     workerContractText(c),
     "",
     "怎么做：",
-    "1. 在你所在的工作目录里完成改动，交付物是提交到你自己分支上的一个或多个提交。",
+    "1. 在你所在的工作目录里完成改动。交付物通常是提交到你自己分支上的一个或多个提交；如果上面的使用边界不允许改动受版本管理的文件，交付物就是你写在约定位置的文件，不需要提交。",
     "2. 做完后自己跑一遍能快速确认「没弄坏」的检查（如单元测试）即可；耗时长的评估留给审查者。",
     must.length
       ? `3. 收工时调用 ct_close_worker，并在 delivered 里逐条写明上面每项产出落在哪里（${must.map((e) => e.id).join("、")}），缺一条都无法收工。`
       : "3. 收工时调用 ct_close_worker 提交摘要。",
-    "4. 遇到需要触碰红线、或目标本身做不到的情况，停下来在回复里说明，不要自行变通。",
+    "4. 需要触碰红线才能继续时，停下来在回复里说明，不要自行变通。被外部条件卡住、只能完成一部分、或者证据表明目标的前提不成立时，用 ct_close_worker 的 outcome（blocked / partial / invalidated）加 reason 如实收工：这是有效交付，不是失败。",
     "5. 怎么做由你决定。下面若有派单方的线索，它没有经过验证，可以质疑，也可以不采纳。",
     o.note ? `\n派单方线索（去哪里看、可以复用什么）：${o.note}` : "",
   ]
@@ -701,9 +720,9 @@ export function fixBrief(
     "2. 上面的清单是最低范围，不是全部：凡是和它们共用同一个假设、同一条数据链路或同一段处理逻辑的地方，都检查一遍，同类问题一并修掉，并在收工摘要里写明你查了哪些地方。",
     "3. 怎么修由你决定。你要做的是把问题真的解决，不是让验收通过：不要为了凑出某个数字或保住某个结论去改口径。修不了、或者修完发现原结论站不住，如实写明就是有效交付。是否通过由审查者判断。",
     must.length
-      ? `4. 提交修复后调用 ct_close_worker，delivered 里逐条写明每项产出落在哪里（${must.map((e) => e.id).join("、")}），摘要里写明：修了什么、查过哪些同类位置、还有什么没解决。`
-      : "4. 提交修复后调用 ct_close_worker，摘要里写明：修了什么、查过哪些同类位置、还有什么没解决。",
-    "5. 需要触碰红线才能继续时，停下来说明，不要自行变通。",
+      ? `4. 修复落定后（通常是一个提交；边界不允许改动受版本管理的文件时，就是约定位置的文件）调用 ct_close_worker，delivered 里逐条写明每项产出落在哪里（${must.map((e) => e.id).join("、")}），摘要里写明：修了什么、查过哪些同类位置、还有什么没解决。`
+      : "4. 修复落定后（通常是一个提交）调用 ct_close_worker，摘要里写明：修了什么、查过哪些同类位置、还有什么没解决。",
+    "5. 需要触碰红线才能继续时，停下来说明，不要自行变通。修不了或原结论站不住时，用 outcome（blocked / partial / invalidated）加 reason 收工。",
     o.note ? `\n派单方线索（未经验证，可以质疑或不采纳）：${o.note}` : "",
   ]
     .filter((x, i, a) => x !== "" || (i > 0 && a[i - 1] !== ""))
@@ -714,17 +733,20 @@ export function fixBrief(
 export function recheckBrief(
   c: Contract,
   prev: Verdict,
-  o: { sha: string; round: number; note?: string; checkout: boolean },
+  o: { sha: string; round: number; note?: string; checkout: boolean; handover?: Handover | null },
 ) {
   const from = prev.subject.commit;
   const passed = prev.criteria.filter((x) => x.result === "pass").map((x) => x.evidenceId);
   return [
     `🔁 轨道「${c.track}」针对你上次的判决提交了修复，请做第 ${o.round} 轮复验。新提交：${o.sha}。`,
-    o.checkout
+    o.checkout && from !== o.sha
       ? `在你的检出目录里执行 \`git checkout --detach ${o.sha}\`（你自己留下的临时改动可以丢弃）。`
       : "",
-    from
+    from && from !== o.sha
       ? `两次之间的全部改动：\`git diff ${from}..${o.sha}\`。先读它。`
+      : "",
+    from === o.sha
+      ? "提交没有变：这条轨道的产出不进版本库，修复落在文件里，位置见下方 Worker 的自述。"
       : "",
     "",
     "上次未通过的原因：",
@@ -736,6 +758,7 @@ export function recheckBrief(
       ? `2. 上次已通过的证据（${passed.join("、")}）：先判断这次的改动有没有波及它。没有波及就不要重跑，也不要在 criteria 里填它，总控台会沿用上次的结果；有波及才重新检验并填写。`
       : "",
     "3. 红线和你认为新出现的问题照常报告。你已有的数据、环境和对项目的理解都可以继续用。",
+    ...handoverText(o.handover),
     "",
     "完成后再调用一次 ct_submit_verdict。",
     o.note ? `\n派单方附言（仅作线索，不是结论）：${o.note}` : "",
