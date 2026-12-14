@@ -1503,12 +1503,24 @@ test("only an independent reviewer can submit a verdict", () => {
   act(s, register);
   assert.throws(() => verdict(s, passing, { callerAgentId: "a" }), /大管家不能/);
   assert.throws(() => verdict(s, passing, { callerAgentId: "worker" }), /自己的产出/);
-  assert.throws(() => verdict(s, passing, { callerProvider: "gemini" }), /同一模型来源/);
+  // Sharing a model family with the Worker is refused only when the user asked for that rule.
+  seat(s, "judge");
+  assert.throws(
+    () =>
+      apply(
+        s,
+        actionSchema.parse({ op: "submit_verdict", data: passing }),
+        { ...cfg, reviewerProviderMustDiffer: true },
+        { callerAgentId: "judge", callerProvider: "gemini", workerProviders: ["gemini"] },
+      ),
+    /同一模型来源/,
+  );
   assert.throws(() => verdict(s, { ...passing, track: "none" }), /没有已锁定/);
   // A session nobody dispatched cannot judge, and a dispatched one judges once.
   assert.throws(() => verdict(s, passing, { callerAgentId: "passerby" }), /只有总控台派出/);
   seat(s, "once");
-  verdict(s, passing, { callerAgentId: "once" });
+  // By default the same model family as the Worker is accepted.
+  assert.equal(verdict(s, passing, { callerAgentId: "once", callerProvider: "gemini" }).overall, "PASS");
   assert.throws(() => verdict(s, passing, { callerAgentId: "once" }), /已提交过/);
   assert.equal(s.verdicts.length, 1);
   assert.match(instructions(s, "passerby"), /总控台/);
@@ -1516,19 +1528,18 @@ test("only an independent reviewer can submit a verdict", () => {
   assert.match(instructions(s, "fresh"), /独立审查者[\s\S]*让排序更贴近真实热度/);
 });
 
-test("three failed verdicts in a row halt dispatch until the user reviews; relock is flagged post-fail", () => {
+test("five failed verdicts in a row halt dispatch until the user reviews; relock is flagged post-fail", () => {
   const s = contracted();
   act(s, { op: "lock_contract", track: "t" });
   const fail = {
     ...passing,
     criteria: [{ evidenceId: "E1", result: "fail", measured: "460", baseline: "461" }],
   };
-  verdict(s, fail);
-  verdict(s, fail);
+  for (let i = 0; i < 4; i++) verdict(s, fail);
   assert.equal(s.contracts[0].halted, false);
   verdict(s, fail);
   assert.equal(s.contracts[0].halted, true);
-  assert.throws(() => act(s, register), /连续 3 次未通过/);
+  assert.throws(() => act(s, register), /连续 5 次未通过/);
   assert.match(instructions(s, "a"), /派单暂停/);
   // Moving the goalposts after failing is allowed only for the user, and stays visible.
   act(s, { op: "edit_contract", track: "t", fields: { ...fields, goal: "放宽后的目标" } });
@@ -1690,7 +1701,10 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
     handlers = new Map<string, Function>();
   const notes: { title: string }[] = [];
   const stop = contribute({
-    registerSettings: () => ({ read: async () => ({ status: "ready", values: cfg }) }),
+    // This run opts into the different-model rule, which is off by default.
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", values: { ...cfg, reviewerProviderMustDiffer: true } }),
+    }),
     addHook: (name: string, fn: Function) => hooks.set(name, fn),
     handle: (contract: { name: string }, fn: Function) => handlers.set(contract.name, fn),
     notifications: {

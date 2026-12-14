@@ -130,8 +130,6 @@ export default function contribute(server: PluginServerContext) {
   // their seat, not their directory, says which project they belong to.
   const reviewsDir = join(home, "plugin-data", "paseo-control-tower-reviews");
   const reviewerScope = new Map<string, string>();
-  // First review plus two re-checks; after that a fresh pair of eyes.
-  const MAX_REVIEW_ROUNDS = 3;
   /**
    * Archives the workspace a review ran in. Only ever a workspace whose directory is one of
    * the plugin's own checkouts: a reviewer placed in the Chief's workspace is left alone.
@@ -732,7 +730,9 @@ export default function contribute(server: PluginServerContext) {
         last && last.overall !== "PASS" && last.kind === d.kind
           ? current.reviewers.find((r) => r.verdictId === last.verdictId)
           : undefined;
-      if (last && prevSeat && prevSeat.round < MAX_REVIEW_ROUNDS) {
+      // The same reviewer keeps re-checking for as long as the track is allowed to keep trying:
+      // it carries what it learned in the earlier rounds.
+      if (last && prevSeat && prevSeat.round < cfg.failStreakHalt) {
         let alive = false;
         try {
           const info = await paseo.agents.ref(prevSeat.agentId).refresh();
