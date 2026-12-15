@@ -56,9 +56,11 @@ import {
 import { existsSync, readFileSync } from "node:fs";
 import {
   contractText,
+  draftText,
   recheckBrief,
   reviewBrief,
   reviewerMode,
+  verdictText,
   workerBrief,
   fixBrief,
   workerContractText,
@@ -289,7 +291,7 @@ test("registered hooks, native tools, dispatcher and handoff share workspace aut
     },
     ctx,
   );
-  assert.equal(open.tools.length, 12);
+  assert.equal(open.tools.length, 13);
   assert.match(open.appendSystemPrompt.join(" "), /只做决策/);
   const invoke = (name: string, agentId: string, data: unknown) =>
     open.tools
@@ -3272,4 +3274,400 @@ test("cross-project decision inbox aggregates priorities, deduplicates sentinel 
   );
   // Badge count = 2 blockers + 2 approvals + 1 new insight + 1 attention = 6 (kept insight excluded).
   assert.equal(inbox.badgeCount, 6);
+});
+
+test("full-fidelity verdict bus carries finding details, reach, suggestions and disputed-claim warnings across Chief, Worker and re-check", () => {
+  const s = chief();
+  act(s, { op: "edit_contract", track: "v3-bench", fields });
+  act(s, { op: "lock_contract", track: "v3-bench" });
+  act(s, {
+    op: "register_reviewer",
+    reviewer: {
+      agentId: "judge-1",
+      track: "v3-bench",
+      kind: "acceptance",
+      provider: "claude",
+      commit: "00bb2e4",
+      noteLength: 0,
+    },
+  });
+  apply(
+    s,
+    actionSchema.parse({
+      op: "submit_verdict",
+      data: {
+        track: "v3-bench",
+        commit: "00bb2e4",
+        summary: "脚本逐字节复跑一致，但摘要存在越界断言",
+        criteria: [
+          { evidenceId: "E1", result: "pass", measured: "481", baseline: "461" },
+          { evidenceId: "E2", result: "pass", measured: "0.31%" },
+        ],
+        findings: [
+          {
+            title: "TL;DR 声称在尾窗全面击败线上模型，但数据不支持",
+            detail: "W1C Δρ 置信区间为 [-0.069, +0.005] 跨零，且非大吧吧内排序 0.0903 远低于线上 0.3433",
+            reach: "只读摘要做立项决策的负责人会误判架构优劣",
+            suggestion: "在摘要补齐置信区间跨零与非大吧短板限定条件",
+            threatens: "claim",
+          },
+          {
+            title: "训练集早期快照未做原始日志抽检",
+            detail: "仅校验了 12 月留出窗的 2,441 行",
+            suggestion: "补跑 10–11 月抽样核对",
+            threatens: "none",
+          },
+        ],
+      },
+    }),
+    cfg,
+    { callerAgentId: "judge-1", callerProvider: "claude" },
+  );
+  const v = s.verdicts.at(-1)!;
+  assert.equal(v.overall, "FAIL");
+
+  // 1. Verdict text shown to user & Chief preserves full detail, reach, suggestion, observations & disputed-claim warning.
+  const rendered = verdictText(v);
+  assert.match(rendered, /阻断发现明细（claim）：TL;DR 声称在尾窗全面击败线上模型/);
+  assert.match(rendered, /详情：W1C Δρ 置信区间为 \[-0\.069, \+0\.005\] 跨零/);
+  assert.match(rendered, /影响：只读摘要做立项决策的负责人会误判架构优劣/);
+  assert.match(rendered, /建议：在摘要补齐置信区间跨零与非大吧短板限定条件/);
+  assert.match(rendered, /另有 1 条观察项[\s\S]*训练集早期快照未做原始日志抽检[\s\S]*详情：仅校验了 12 月留出窗/);
+  assert.match(rendered, /报告结论失真警示/);
+
+  // 2. Fix brief handed to the Worker carries the exact refutation detail and suggestion.
+  const c = s.contracts[0];
+  const fix = fixBrief(c, [v], { goal: "收紧报告断言并补齐对照", sameWorker: true });
+  assert.match(fix, /详情：W1C Δρ 置信区间为 \[-0\.069, \+0\.005\] 跨零/);
+  assert.match(fix, /建议：在摘要补齐置信区间跨零与非大吧短板限定条件/);
+  assert.match(fix, /超出实测数据支撑的断言（threatens=claim）/);
+
+  // 3. Recheck brief handed back to the same reviewer retains its blocking finding detail.
+  const recheck = recheckBrief(c, v, { sha: "11cc3f5", round: 2, checkout: true });
+  assert.match(recheck, /详情：W1C Δρ 置信区间为 \[-0\.069, \+0\.005\] 跨零/);
+
+  // 4. Compact status preserves claimDisputed and blockingFindings across Chief compactions.
+  const status = compactStatus(s, s.chief!.agentId, "w", []);
+  assert.ok("latestVerdicts" in status);
+  assert.equal(status.latestVerdicts[0].claimDisputed, true);
+  assert.equal(status.latestVerdicts[0].blockingFindings.length, 1);
+  assert.match(status.latestVerdicts[0].blockingFindings[0].detail, /0\.0903/);
+});
+
+test("study contracts treat rigorous disproof as PASS and empower binding decision tombstones", () => {
+  const s = chief();
+  act(s, { op: "start_contract", requirement: "检验两阶段级联架构是否优于单阶段基线" });
+  apply(
+    s,
+    actionSchema.parse({
+      op: "draft_contract",
+      data: {
+        track: "two-stage-study",
+        kind: "study",
+        goal: "在对称早期快照与无偏人工窗上公平检验两阶段级联假设是否成立",
+        boundary: "仅限离线实验分支，零修改线上代码",
+        evidence: [
+          { id: "D1", text: "交付可复跑对比脚本与报告", kind: "deliverable", noopFails: true },
+          { id: "M1", text: "快照严格因果零泄露，对照基线齐全且结论停在实测数据范围内", kind: "measure", noopFails: true },
+        ],
+        redLines: ["严禁时间穿越与修改线上代码"],
+        tier: "mid",
+      },
+    }),
+    cfg,
+    { callerAgentId: s.chief!.agentId },
+  );
+  const c = s.contracts[0];
+  assert.match(draftText(c), /\*\*类型\*\* 探索证伪/);
+  act(s, { op: "lock_contract", track: "two-stage-study" });
+  assert.equal(c.locked!.kind, "study");
+  assert.match(contractText(c), /探索证伪/);
+  assert.match(workerBrief(c, { goal: "执行两阶段离线证伪对照" }), /证实或推翻原假设都是满分交付/);
+  assert.match(
+    reviewBrief(c, { kind: "acceptance", commit: "5c83e2f" }),
+    /探索证伪契约[\s\S]*切勿因“候选方案未击败基线”或“原假设被数据证伪”判未达成/,
+  );
+
+  // Reviewer verifies the disproof is rigorous and byte-reproducible -> PASS & auto-archive.
+  act(s, {
+    op: "register_reviewer",
+    reviewer: {
+      agentId: "judge-study",
+      track: "two-stage-study",
+      kind: "acceptance",
+      provider: "claude",
+      commit: "5c83e2f",
+      noteLength: 0,
+    },
+  });
+  apply(
+    s,
+    actionSchema.parse({
+      op: "submit_verdict",
+      data: {
+        track: "two-stage-study",
+        commit: "5c83e2f",
+        summary: "复跑一致，证伪成立：无偏窗净阅读显著劣化，不应立项",
+        criteria: [
+          { evidenceId: "D1", result: "pass", measured: "22 files, 5/5 tests", baseline: "none" },
+          { evidenceId: "M1", result: "pass", measured: "99.96% parity, W1A -301.8 [-590,-45]", baseline: "no study" },
+        ],
+      },
+    }),
+    cfg,
+    { callerAgentId: "judge-study", callerProvider: "claude" },
+  );
+  const studyPass = s.verdicts.at(-1)!;
+  assert.equal(studyPass.overall, "PASS");
+  assert.notEqual(c.archivedAtUtc, null);
+
+  // Chief can immediately create an active binding tombstone backed by the study PASS verdict!
+  apply(
+    s,
+    actionSchema.parse({
+      op: "add_decision",
+      data: {
+        decisionId: "no-two-stage-cascade",
+        track: "ranking",
+        verdict: "全池两阶段级联在无偏窗显著损伤净阅读并放大弱帖，正式证伪不立项",
+        evidence: "5c83e2f 独立复跑：W1A 48h Top25% -301.8，弱帖拦截仅 0.52%",
+        ban: "禁止推进全池两阶段适发级联架构",
+        verdictId: studyPass.verdictId,
+      },
+    }),
+    cfg,
+    { callerAgentId: s.chief!.agentId },
+  );
+  assert.deepEqual(
+    [s.decisions[0].status, s.decisions[0].basis],
+    ["active", "verdict:" + studyPass.verdictId],
+  );
+
+  // By contrast, a normal delivery contract's PASS verdict cannot be used by an agent to ban future work.
+  act(s, { op: "edit_contract", track: "ship-it", fields });
+  act(s, { op: "lock_contract", track: "ship-it" });
+  act(s, {
+    op: "register_reviewer",
+    reviewer: {
+      agentId: "judge-ship",
+      track: "ship-it",
+      kind: "acceptance",
+      provider: "codex",
+      commit: "abc",
+      noteLength: 0,
+    },
+  });
+  apply(
+    s,
+    actionSchema.parse({ op: "submit_verdict", data: { ...passing, track: "ship-it" } }),
+    cfg,
+    { callerAgentId: "judge-ship", callerProvider: "codex" },
+  );
+  const deliveryPass = s.verdicts.at(-1)!;
+  assert.equal(deliveryPass.overall, "PASS");
+  assert.throws(
+    () =>
+      apply(
+        s,
+        actionSchema.parse({
+          op: "add_decision",
+          data: {
+            verdict: "封禁某路线",
+            evidence: "无",
+            ban: "禁令",
+            verdictId: deliveryPass.verdictId,
+          },
+        }),
+        cfg,
+        { callerAgentId: s.chief!.agentId },
+      ),
+    /FAIL 的判决，或探索证伪契约/,
+  );
+});
+
+test("shared read-only bases auto-stamp digests, broadcast to Workers and Reviewers, and block overlapping write leases", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "ct-base-")),
+    repo = join(home, "repo"),
+    prevHome = process.env.PASEO_HOME;
+  mkdirSync(join(repo, "evals"), { recursive: true });
+  writeFileSync(join(repo, "evals", "harness.py"), "def score_all(): return True\n");
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevHome;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const handlers = new Map<string, Function>();
+  const hooks = new Map<string, Function>();
+  const sent: { to: string; text: string }[] = [];
+  const stop = contribute({
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: cfg }) }),
+    addHook: (name: string, fn: Function) => hooks.set(name, fn),
+    handle: (contract: { name: string }, fn: Function) => handlers.set(contract.name, fn),
+    notifications: { send: async () => ({}) },
+  } as unknown as PluginServerContext);
+  t.after(stop);
+
+  const ctx = {
+    paseo: {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { provider: id.startsWith("rev") ? "claude" : "gemini", status: "idle" } }),
+          workspaceId: "w",
+          send: async (text: string) => {
+            sent.push({ to: id, text });
+          },
+          timeline: { append: async () => ({ seq: 1, epoch: "e" }) },
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({ projectId: "p-base", projectRootPath: repo, workspaceDirectory: repo }),
+          agents: {
+            create: async ({ agentId }: { agentId: string }) => ({
+              id: agentId,
+              send: async (text: string) => {
+                sent.push({ to: agentId, text });
+              },
+            }),
+          },
+        }),
+      },
+    },
+  };
+  const rpc = (action: unknown) =>
+    handlers.get("tower.control")!({ workspaceId: "w", action: actionSchema.parse(action) }, ctx);
+  await rpc({ op: "crown", agentId: "chief", label: "Chief" });
+  const open = await hooks.get("agent.open.before")!(
+    { request: { workspaceId: "w", agentId: "chief", purpose: "interactive", tools: [] } },
+    ctx,
+  );
+  const invoke = (name: string, agentId: string, data: unknown) =>
+    open.tools
+      .find((tool: { name: string }) => tool.name === name)
+      .execute(data, { ...ctx, agent: { id: agentId, workspaceId: "w" } });
+
+  // Non-Chief cannot register a shared base.
+  await assert.rejects(
+    invoke("ct_manage_base", "stranger", {
+      action: "set",
+      baseId: "eval-harness",
+      title: "统一评测靶场",
+      location: "evals/harness.py",
+      usage: "只读调用 score_all()",
+    }),
+    /大管家/,
+  );
+
+  // Chief registers project-local file base -> SHA-256 prefix auto-computed.
+  await invoke("ct_manage_base", "chief", {
+    action: "set",
+    baseId: "eval-harness",
+    title: "5 模型同窗评测靶场",
+    location: "evals/harness.py",
+    usage: "统一调用 score_all() 输出全臂对照表，禁止各分支私自重写评测脚本",
+  });
+
+  // User locks a shared raw dataset base from the panel -> Chief cannot overwrite or archive it.
+  await rpc({
+    op: "manage_base",
+    data: {
+      action: "set",
+      baseId: "due-15m-raw",
+      title: "入池 +15m 对称快照底表",
+      location: ".work/shared-raw",
+      usage: "所有轨道只读加载，严禁重复从 3000 万行原始日志重建",
+    },
+  });
+  await assert.rejects(
+    invoke("ct_manage_base", "chief", { action: "archive", baseId: "due-15m-raw" }),
+    /用户锁定/,
+  );
+
+  const board = (await rpc({ op: "get_status", data: {} })).state as State;
+  assert.equal(board.bases.length, 2);
+  assert.equal(board.bases[0].digest.length, 16);
+  assert.equal(board.bases[0].basis, "chief");
+  assert.equal(board.bases[1].basis, "user");
+
+  // Write-lease protection: overlapping write leases on either base are refused; disjoint leases succeed.
+  await assert.rejects(
+    invoke("ct_register_worker", "w-bad1", {
+      agentId: "w-bad1",
+      track: "exp-1",
+      goal: "误改靶场",
+      worktree: repo,
+      leases: ["evals/**"],
+    }),
+    /共享只读基座保护[\s\S]*eval-harness/,
+  );
+  await assert.rejects(
+    invoke("ct_register_worker", "w-bad2", {
+      agentId: "w-bad2",
+      track: "exp-2",
+      goal: "误写底表",
+      worktree: repo,
+      leases: [".work/shared-raw/due.parquet"],
+    }),
+    /共享只读基座保护[\s\S]*due-15m-raw/,
+  );
+  await invoke("ct_register_worker", "w-ok", {
+    agentId: "w-ok",
+    track: "exp-ok",
+    goal: "干净实验",
+    worktree: repo,
+    leases: ["experiments/v45/**"],
+  });
+  // Everyday registered Worker's system instructions automatically include the shared bases!
+  const workerOpen = await hooks.get("agent.open.before")!(
+    { request: { workspaceId: "w", agentId: "w-ok", purpose: "interactive", tools: [] } },
+    ctx,
+  );
+  assert.match(
+    workerOpen.appendSystemPrompt.join("\n"),
+    /项目共享只读基座[\s\S]*eval-harness[\s\S]*due-15m-raw/,
+  );
+  const activeBefore = ((await rpc({ op: "get_status", data: {} })).state as State).workers.find(
+    (w) => w.agentId === "w-ok",
+  )!;
+  await invoke("ct_close_worker", "w-ok", { workerId: activeBefore.workerId, summary: "done" });
+
+  // Contracted Worker & Reviewer briefs also receive the shared bases automatically.
+  await rpc({ op: "edit_contract", track: "c-exp", fields: { ...fields, kind: "study" } });
+  await rpc({ op: "lock_contract", track: "c-exp" });
+  await invoke("ct_dispatch_worker", "chief", {
+    track: "c-exp",
+    goal: "跑五方对照",
+    workspaceId: "w",
+    provider: "gemini/pro",
+    leases: ["experiments/c_exp/**"],
+  });
+  const dispatchedText = sent.at(-1)!.text;
+  assert.match(dispatchedText, /项目共享只读基座[\s\S]*eval-harness[\s\S]*校验 [0-9a-f]{16}[\s\S]*due-15m-raw/);
+
+  await invoke("ct_request_review", "chief", {
+    track: "c-exp",
+    commit: "abc1234",
+    provider: "claude/opus",
+  });
+  const reviewerText = sent.at(-1)!.text;
+  assert.match(reviewerText, /项目共享只读基座（审查参照）[\s\S]*eval-harness[\s\S]*due-15m-raw/);
+
+  // Once the user archives due-15m-raw, a dedicated maintenance worker can take a lease on .work/shared-raw.
+  const dispatchedWorker = ((await rpc({ op: "get_status", data: {} })).state as State).workers.find(
+    (w) => w.status === "active",
+  )!;
+  await rpc({
+    op: "close_worker",
+    data: { workerId: dispatchedWorker.workerId, summary: "done", outcome: "partial", reason: "仅用于检验基座下发，先行释放工作区" },
+  });
+  await rpc({ op: "manage_base", data: { action: "archive", baseId: "due-15m-raw" } });
+  await invoke("ct_register_worker", "w-maint", {
+    agentId: "w-maint",
+    track: "refresh-raw",
+    goal: "升级共享底表",
+    worktree: repo,
+    leases: [".work/shared-raw/**"],
+  });
 });

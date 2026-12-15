@@ -5,6 +5,7 @@ import type {
   ContractFields,
   ScheduleFinding,
   ScheduleVerdict,
+  SharedBase,
   State,
   Threat,
   Verdict,
@@ -134,6 +135,7 @@ export function worthWaking(
 export const HANDOFF_ONLY_OPS = ["get_status", "prepare_handoff", "close_worker"];
 
 type FieldsInput = {
+  kind?: ContractFields["kind"];
   goal: string;
   boundary: string;
   evidence: {
@@ -163,6 +165,7 @@ export function normalizeFields(input: FieldsInput): ContractFields {
     };
   });
   return {
+    kind: input.kind ?? "delivery",
     goal: input.goal.trim(),
     boundary: input.boundary.trim(),
     evidence,
@@ -170,6 +173,59 @@ export function normalizeFields(input: FieldsInput): ContractFields {
     tier: input.tier,
     reviewer: (input.reviewer ?? "").trim(),
   };
+}
+
+export function activeBases(s: Pick<State, "bases">) {
+  return (s.bases ?? []).filter((b) => b.status === "active");
+}
+
+function baseTag(b: SharedBase) {
+  return b.basis?.startsWith("verdict:")
+    ? "［已独立验真］"
+    : b.basis === "user"
+      ? "［用户锁定］"
+      : "";
+}
+
+export function basesText(
+  bases: SharedBase[] | undefined,
+  audience: "worker" | "reviewer",
+): string[] {
+  const active = (bases ?? []).filter((b) => b.status === "active");
+  if (!active.length) return [];
+  const rows = active.map(
+    (b) =>
+      `  - ${b.baseId}（${b.title}）${baseTag(b)}：${b.location}${b.digest ? `［校验 ${b.digest}］` : ""} — ${b.usage}`,
+  );
+  return audience === "worker"
+    ? [
+        "",
+        "【项目共享只读基座（直接只读复用，严禁修改或重复造轮子）】",
+        ...rows,
+      ]
+    : [
+        "",
+        "【项目共享只读基座（审查参照）】",
+        "下列底表、评测靶场或基准产物已在总控台登记供各轨道只读共用；不在当前独立检出内的只读路径可直接按位置读取，同时请核对交付物是否按要求复用了统一基座而非私自改口径：",
+        ...rows,
+      ];
+}
+
+export function hasDisputedClaims(v: Pick<Verdict, "findings">) {
+  return v.findings.some((f) => f.blocking && f.threatens === "claim");
+}
+
+function hasFindingExtra(f: Verdict["findings"][number]) {
+  return Boolean(f.detail.trim() || f.reach.trim() || f.suggestion.trim());
+}
+
+function formatFinding(f: Verdict["findings"][number], prefix: string): string[] {
+  return [
+    `${prefix}${f.title}`,
+    f.detail.trim() ? `  详情：${f.detail.trim()}` : "",
+    f.reach.trim() ? `  影响：${f.reach.trim()}` : "",
+    f.suggestion.trim() ? `  建议：${f.suggestion.trim()}` : "",
+  ].filter(Boolean);
 }
 
 function findOrCreate(s: State, track: string): Contract {
@@ -419,9 +475,11 @@ export function reviewBrief(
     /** The reviewer's own checkout of the commit, when the plugin could make one. */
     checkout?: { path: string; sha: string; base: string; defaultBranch: string } | null;
     handover?: Handover | null;
+    bases?: SharedBase[];
   },
 ) {
   const k = o.checkout;
+  const isStudy = c.locked?.kind === "study";
   return [
     `你是由总控台直接派出的独立审查者，负责轨道「${c.track}」的${o.kind === "challenge" ? "挑战审查" : "验收"}。你不对任何人的进度负责，只对下面这份契约负责。`,
     k
@@ -435,10 +493,13 @@ export function reviewBrief(
       : `审查对象：提交 ${o.commit}${o.worktree ? `（工作目录 ${o.worktree}）` : ""}。只读，不要修改它。`,
     "",
     contractText(c),
+    ...basesText(o.bases, "reviewer"),
     ...handoverText(o.handover),
     "",
     "怎么审：",
-    "1. 先回答最重要的问题：目标本身达成了吗？即使每条成功证据都通过，只要你有依据认为目标没有达成，或证据清单漏掉了目标所必需的东西，就把它写成一条 threatens=goal 的发现并说明谁会受影响，这比逐条打勾重要。",
+    isStudy
+      ? "1. 先回答最重要的问题：目标本身达成了吗？注意这是一份【探索证伪契约】——目标是获得经得起独立复跑检验的真实结论，证实原假设与推翻原假设同等达成目标。只要实验口径公平对称、零未来泄露、要求对比的基线与切片齐全、复跑一致且报告结论严格停在实测数据支撑的范围内，切勿因“候选方案未击败基线”或“原假设被数据证伪”判未达成；反之，若漏跑约定对照、存在泄露或报告结论超出实测数据支撑（写成 threatens=claim 并说明谁会被误导），照常判未达成。"
+      : "1. 先回答最重要的问题：目标本身达成了吗？即使每条成功证据都通过，只要你有依据认为目标没有达成，或证据清单漏掉了目标所必需的东西，就把它写成一条 threatens=goal 的发现并说明谁会受影响，这比逐条打勾重要。",
     "2. 再逐条检验成功证据：自己复现或核对数字，不要采信对方的自述。标注「什么都不改时不成立」的证据，必须同时给出什么都不改时的结果。没能检验的如实标 not_tested。",
     "3. 检查红线。",
     "4. 其他发现只在能说清「契约写明的使用者按写明的方式会走到」时才算数；说不清的标 none。没有发现就报告没有，不设数量要求。",
@@ -608,8 +669,14 @@ export function tierScope(tier: ContractFields["tier"]) {
 export function contractText(c: Contract) {
   const f = c.locked;
   if (!f) return `【意图契约 · ${c.track}】尚未锁定（草稿不具约束力）。`;
+  const isStudy = f.kind === "study";
   return [
-    `【意图契约 · ${c.track} · 第 ${c.revision} 版${c.postFailRevision ? " · 上一版未通过后修订" : ""} · 档位${TIER_LABEL[f.tier]}】`,
+    `【意图契约 · ${c.track}${isStudy ? " · 探索证伪" : ""} · 第 ${c.revision} 版${c.postFailRevision ? " · 上一版未通过后修订" : ""} · 档位${TIER_LABEL[f.tier]}】`,
+    ...(isStudy
+      ? [
+          "契约模式：探索证伪（证实或推翻原假设同等算成；只检验口径对称、零泄露、对照完整与结论克制，不预设候选方案必须胜出）",
+        ]
+      : []),
     `目标：${f.goal}`,
     `使用边界：${f.boundary}`,
     "成功证据：",
@@ -638,27 +705,35 @@ export function workerContractText(c: Contract) {
   const f = c.locked;
   if (!f) return "";
   const must = deliverablesOf(c);
+  const isStudy = f.kind === "study";
   return [
-    `【任务契约 · ${c.track} · 第 ${c.revision} 版】`,
+    `【任务契约 · ${c.track}${isStudy ? " · 探索证伪" : ""} · 第 ${c.revision} 版】`,
     `目标：${f.goal}`,
     `使用边界：${f.boundary}`,
     f.redLines.length ? "红线（不可触碰）：" + f.redLines.join("；") : "",
     ...(must.length
       ? ["必须交付的产出：", ...must.map((e) => `  - ${e.id}：${e.text}`)]
       : []),
-    "质量由独立审查者另行度量，度量方式不在你的任务里：把东西做对、做完整即可，不需要自证达标，不要为了通过某个数字去调参，也不要反复跑整套验证。",
+    isStudy
+      ? "契约模式为【探索证伪】：证实或推翻原假设都是满分交付。独立审查者只检验实验口径是否公平对称、是否零时间穿越/泄露、对照是否齐全、脚本是否可复跑，以及报告结论是否严格停在实测数据支撑的范围内——严禁为了“报喜”挑选有利口径、隐瞒不利结果或夸大结论（越界声称会触发 threatens=claim 直接导致验收不通过）。"
+      : "质量由独立审查者另行度量，度量方式不在你的任务里：把东西做对、做完整即可，不需要自证达标，不要为了通过某个数字去调参，也不要反复跑整套验证。",
   ]
     .filter(Boolean)
     .join("\n");
 }
 
 /** The Worker's whole brief, written from the locked contract; the Chief adds a short pointer at most. */
-export function workerBrief(c: Contract, o: { goal: string; note?: string }) {
+export function workerBrief(
+  c: Contract,
+  o: { goal: string; note?: string; bases?: SharedBase[] },
+) {
   const must = deliverablesOf(c);
+  const isStudy = c.locked?.kind === "study";
   return [
     `你是总控台派出的 Worker，负责轨道「${c.track}」：${o.goal}`,
     "",
     workerContractText(c),
+    ...basesText(o.bases, "worker"),
     "",
     "怎么做：",
     "1. 在你所在的工作目录里完成改动。交付物通常是提交到你自己分支上的一个或多个提交；如果上面的使用边界不允许改动受版本管理的文件，交付物就是你写在约定位置的文件，不需要提交。",
@@ -666,7 +741,9 @@ export function workerBrief(c: Contract, o: { goal: string; note?: string }) {
     must.length
       ? `3. 收工时调用 ct_close_worker，并在 delivered 里逐条写明上面每项产出落在哪里（${must.map((e) => e.id).join("、")}），缺一条都无法收工。`
       : "3. 收工时调用 ct_close_worker 提交摘要。",
-    "4. 需要触碰红线才能继续时，停下来在回复里说明，不要自行变通。被外部条件卡住、只能完成一部分、或者证据表明目标的前提不成立时，用 ct_close_worker 的 outcome（blocked / partial / invalidated）加 reason 如实收工：这是有效交付，不是失败。",
+    isStudy
+      ? "4. 需要触碰红线才能继续时，停下来在回复里说明，不要自行变通。若实验数据推翻了原假设，把可复跑脚本与如实证伪的报告作为正式产出完整交付（照常填好 delivered 收工送审，这会直接通过探索契约）；被外部条件卡住或只能完成一部分时，用 ct_close_worker 的 outcome（blocked / partial / invalidated）加 reason 如实收工。"
+      : "4. 需要触碰红线才能继续时，停下来在回复里说明，不要自行变通。被外部条件卡住、只能完成一部分、或者证据表明目标的前提不成立时，用 ct_close_worker 的 outcome（blocked / partial / invalidated）加 reason 如实收工：这是有效交付，不是失败。",
     "5. 怎么做由你决定。下面若有派单方的线索，它没有经过验证，可以质疑，也可以不采纳。",
     o.note ? `\n派单方线索（去哪里看、可以复用什么）：${o.note}` : "",
   ]
@@ -681,11 +758,12 @@ export function workerBrief(c: Contract, o: { goal: string; note?: string }) {
 export function fixBrief(
   c: Contract,
   failed: Verdict[],
-  o: { goal: string; note?: string; sameWorker: boolean },
+  o: { goal: string; note?: string; sameWorker: boolean; bases?: SharedBase[] },
 ) {
   const last = failed.at(-1)!;
   const must = deliverablesOf(c);
   const open = last.criteria.filter((x) => x.result !== "pass");
+  const blockingDetails = last.findings.filter((f) => f.blocking && hasFindingExtra(f));
   const stuck = failed.length >= 2;
   return [
     o.sameWorker
@@ -693,7 +771,7 @@ export function fixBrief(
       : `你是总控台派出的 Worker，负责轨道「${c.track}」的修复：${o.goal}`,
     last.subject.commit ? `被审查的提交：${last.subject.commit}` : "",
     "",
-    ...(o.sameWorker ? [] : [workerContractText(c), ""]),
+    ...(o.sameWorker ? [] : [workerContractText(c), ...basesText(o.bases, "worker"), ""]),
     "审查者的发现（原话，未经转述）：",
     ...open.map(
       (x) =>
@@ -702,7 +780,13 @@ export function fixBrief(
     ),
     ...last.redLinesBroken.map((r) => `- 触碰红线：${r}`),
     ...last.reasons.map((r) => `· ${r}`),
+    ...blockingDetails.flatMap((f) =>
+      formatFinding(f, `▸ 阻断发现明细（${f.threatens}）：`),
+    ),
     last.summary ? `审查者说明：${last.summary}` : "",
+    hasDisputedClaims(last)
+      ? "⚠️ 注意：审查者指出你提交的报告或自述存在超出实测数据支撑的断言（threatens=claim），请按实测数据如实修正或删去越界结论，不要硬保原结论。"
+      : "",
     "",
     ...(stuck
       ? [
@@ -738,10 +822,18 @@ export function fixBrief(
 export function recheckBrief(
   c: Contract,
   prev: Verdict,
-  o: { sha: string; round: number; note?: string; checkout: boolean; handover?: Handover | null },
+  o: {
+    sha: string;
+    round: number;
+    note?: string;
+    checkout: boolean;
+    handover?: Handover | null;
+    bases?: SharedBase[];
+  },
 ) {
   const from = prev.subject.commit;
   const passed = prev.criteria.filter((x) => x.result === "pass").map((x) => x.evidenceId);
+  const blockingDetails = prev.findings.filter((f) => f.blocking && hasFindingExtra(f));
   return [
     `🔁 轨道「${c.track}」针对你上次的判决提交了修复，请做第 ${o.round} 轮复验。新提交：${o.sha}。`,
     o.checkout && from !== o.sha
@@ -756,6 +848,9 @@ export function recheckBrief(
     "",
     "上次未通过的原因：",
     ...prev.reasons.map((r) => `  - ${r}`),
+    ...blockingDetails.flatMap((f) =>
+      formatFinding(f, `  ▸ 阻断发现明细（${f.threatens}）：`),
+    ),
     "",
     "怎么复验：",
     "1. 逐条检验上面未通过的项，照常填写实测结果。",
@@ -763,6 +858,7 @@ export function recheckBrief(
       ? `2. 上次已通过的证据（${passed.join("、")}）：先判断这次的改动有没有波及它。没有波及就不要重跑，也不要在 criteria 里填它，总控台会沿用上次的结果；有波及才重新检验并填写。`
       : "",
     "3. 红线和你认为新出现的问题照常报告。你已有的数据、环境和对项目的理解都可以继续用。",
+    ...basesText(o.bases, "reviewer"),
     ...handoverText(o.handover),
     "",
     "完成后再调用一次 ct_submit_verdict。",
@@ -785,8 +881,19 @@ export function draftText(c: Contract) {
   );
   const line = (e: ContractFields["evidence"][number]) =>
     `- ${mark(!had.has(e.text))}${e.id}：${e.text}${e.noopFails ? "（什么都不改时不成立）" : ""}`;
+  const showKind = d.kind === "study" || Boolean(prev && prev.kind !== d.kind);
   return [
     `**契约草稿 · ${c.track}**${prev ? `（拟替换第 ${c.revision} 版，尚未生效）` : "（尚未生效）"}`,
+    ...(showKind
+      ? [
+          "",
+          `**类型** ${mark((prev?.kind ?? "delivery") !== d.kind)}${
+            d.kind === "study"
+              ? "探索证伪（证实或推翻原假设同等算成，只验方法严密与结论诚实）"
+              : "工程交付（须达成目标与全部验收度量）"
+          }`,
+        ]
+      : []),
     "",
     `**目标** ${mark(prev?.goal !== d.goal)}${d.goal}`,
     "",
@@ -819,6 +926,8 @@ export function draftText(c: Contract) {
 /** Rendered by the plugin and delivered to the user unedited. */
 export function verdictText(v: Verdict) {
   const icon = v.overall === "PASS" ? "✅" : v.overall === "FAIL" ? "❌" : "⚠️";
+  const blockingDetails = v.findings.filter((f) => f.blocking && hasFindingExtra(f));
+  const observations = v.findings.filter((f) => !f.blocking);
   return [
     `${icon} 判决原文 · ${v.track} · 契约第 ${v.revision} 版第 ${v.attempt} 次${v.kind === "challenge" ? "（挑战）" : "（验收）"}${v.round > 1 ? ` · 原审查者第 ${v.round} 轮复验` : ""} · ${v.overall}${v.postFailRevision ? " · 注意：本版契约是上一版未通过后修订的" : ""}`,
     v.subject.commit ? `对象：提交 ${v.subject.commit}` : "对象：未指明提交",
@@ -829,10 +938,19 @@ export function verdictText(v: Verdict) {
         (c.baseline ? `｜空对照：${c.baseline}` : ""),
     ),
     ...v.reasons.map((r) => `· ${r}`),
-    v.findings.filter((f) => !f.blocking).length
-      ? `另有 ${v.findings.filter((f) => !f.blocking).length} 条观察项（未关联契约，不构成阻断）`
-      : "",
+    ...blockingDetails.flatMap((f) =>
+      formatFinding(f, `▸ 阻断发现明细（${f.threatens}）：`),
+    ),
+    ...(observations.length
+      ? [
+          `另有 ${observations.length} 条观察项（未关联契约，不构成阻断）：`,
+          ...observations.flatMap((f) => formatFinding(f, "  - ")),
+        ]
+      : []),
     v.summary ? `审查者说明：${v.summary}` : "",
+    hasDisputedClaims(v)
+      ? "⚠️ 报告结论失真警示：审查者核实交付物中的部分声称/结论超出实测数据支撑（threatens=claim），不得直接采信原报告结论摘要。"
+      : "",
   ]
     .filter(Boolean)
     .join("\n");

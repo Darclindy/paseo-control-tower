@@ -84,6 +84,10 @@ const hypothesis = z.object({
 // ---- Intent contract: owned by the user, read-only for every agent. ----
 export const tierSchema = z.enum(["low", "mid", "high"]);
 export type Tier = z.infer<typeof tierSchema>;
+// delivery: build or ship a target outcome that must meet every threshold.
+// study: test a hypothesis or run a fair comparison; rigorous disproof passes just like confirmation.
+export const contractKindSchema = z.enum(["delivery", "study"]);
+export type ContractKind = z.infer<typeof contractKindSchema>;
 // deliverable: something the work must produce; the Worker is told and answers for it.
 // measure: how quality is judged; only the independent reviewer checks it, and the Worker
 // is not shown it, so it cannot work towards the number.
@@ -98,6 +102,7 @@ const evidenceItem = z.object({
   noopFails: z.boolean().default(false),
 });
 export const contractFieldsSchema = z.object({
+  kind: contractKindSchema.default("delivery"),
   goal: z.string().trim().default(""),
   boundary: z.string().trim().default(""),
   evidence: z.array(evidenceItem).default([]),
@@ -108,6 +113,7 @@ export const contractFieldsSchema = z.object({
 });
 export type ContractFields = z.infer<typeof contractFieldsSchema>;
 const contractFieldsInput = z.object({
+  kind: contractKindSchema.default("delivery"),
   goal: z.string().trim().max(2000),
   boundary: z.string().trim().max(2000),
   evidence: z
@@ -242,9 +248,28 @@ const decisionInputSchema = z.object({
   evidence: str,
   ban: str,
   supersedes: z.array(str).default([]),
-  // A FAIL verdict that proves this dead end; makes the tombstone binding at once.
+  // A FAIL verdict proving a dead end, or a PASS verdict on a study contract; makes the tombstone binding at once.
   verdictId: z.string().trim().optional(),
 });
+
+// ---- Shared bases: verified read-only datasets, benchmark harnesses or baseline bundles. ----
+export const baseStatusSchema = z.enum(["active", "archived"]);
+export type BaseStatus = z.infer<typeof baseStatusSchema>;
+export const baseSchema = z.object({
+  baseId: str,
+  title: str,
+  // File/directory path (project-relative or absolute) or git ref:path.
+  location: str,
+  // What Workers must reuse from it and what they must not rebuild on their own.
+  usage: str,
+  digest: z.string().default(""),
+  status: baseStatusSchema.default("active"),
+  // Provenance: "user", "verdict:<id>", or "chief".
+  basis: z.string().nullable().default(null),
+  createdAtUtc: str,
+  archivedAtUtc: z.string().nullable().default(null),
+});
+export type SharedBase = z.infer<typeof baseSchema>;
 
 export const decisionSchema = z.object({
   decisionId: z.string().trim().min(1).optional(),
@@ -571,6 +596,21 @@ export const inputs = {
     supersededBy: str.optional(),
     reason: str.optional(),
   }),
+  manage_base: z.discriminatedUnion("action", [
+    z.object({
+      action: z.literal("set"),
+      baseId: str.max(80),
+      title: str.max(160),
+      location: str.max(500),
+      usage: str.max(600),
+      digest: z.string().trim().max(128).optional(),
+      verdictId: z.string().trim().optional(),
+    }),
+    z.object({
+      action: z.literal("archive"),
+      baseId: str.max(80),
+    }),
+  ]),
   prepare_handoff: z.object({ notes: z.string().trim().max(4000).optional() }),
   submit_report: z.object({
     scheduleId: str.optional(),
@@ -894,6 +934,7 @@ export const stateSchema = z.object({
   ),
   deniedCommandPatterns: patterns,
   auditPaths: paths.default([]),
+  bases: z.array(baseSchema).default([]),
   decisions: decisionsArraySchema,
   schedules: z.array(scheduleRecordSchema).default([]),
   insights: z.array(insightSchema).default([]),

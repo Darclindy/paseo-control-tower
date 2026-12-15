@@ -11,12 +11,15 @@ import {
 } from "../shared/contracts";
 import { isIssueVerdict, resolveRunFailure } from "./schedules";
 import {
+  activeBases,
   assertDispatchAllowed,
+  basesText,
   classifyReport,
   dedupeFindings,
   contractOf,
   contractText,
   deliverablesOf,
+  hasDisputedClaims,
   liveContracts,
   workerContractText,
   lockContract,
@@ -43,6 +46,7 @@ export function empty(workspaceId: string, defaults: string[] = []): State {
     reviewers: [],
     verdicts: [],
     repo: null,
+    bases: [],
     decisions: [],
     schedules: [],
     insights: [],
@@ -97,6 +101,23 @@ function resource(v: string, root: string) {
 function overlaps(a: string, b: string) {
   return a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
 }
+function stripGlob(v: string) {
+  return v.replace(/(?:\/\*+)+$/, "") || v;
+}
+function baseResourceKey(location: string, root: string): string | null {
+  const trimmed = location.trim();
+  if (!trimmed) return null;
+  // commit:path or scheme:// references are immutable pointers, not mutable local paths.
+  if (trimmed.includes(":") && !/^[a-z]:[\\/]/i.test(trimmed)) return null;
+  try {
+    const key = resource(stripGlob(trimmed), root);
+    const rootKey = root ? resource(root, "") : "";
+    if (!key || key === "." || (rootKey && key === rootKey)) return null;
+    return key;
+  } catch {
+    return null;
+  }
+}
 export function apply(
   s: State,
   a: Action,
@@ -115,6 +136,7 @@ export function apply(
     worktreeHead?: string | null;
     changedFiles?: number | null;
     changedLines?: number | null;
+    resolvedBaseDigest?: string;
   },
 ) {
   const now = new Date().toISOString();
@@ -159,6 +181,14 @@ export function apply(
       const keys = [d.worktree, ...d.leases].map((v) => resource(v, s.root));
       if (keys.some((k) => !k || k === "." || k.split("/").includes("..")))
         throw Error("资源名无效");
+      const leaseKeys = d.leases.map((v) => resource(stripGlob(v), s.root));
+      for (const b of activeBases(s)) {
+        const bKey = baseResourceKey(b.location, s.root);
+        if (bKey && leaseKeys.some((lk) => overlaps(lk, bKey)))
+          throw Error(
+            `共享只读基座保护：租约与生效中的共享基座「${b.baseId}」（${b.location}）重叠；基座仅供各轨道只读复用，确需更新请先归档该基座`,
+          );
+      }
       for (const w of s.workers.filter((w) => w.status === "active")) {
         if (w.agentId === d.agentId)
           throw Error(
@@ -411,13 +441,26 @@ export function apply(
         nextNum++;
         decisionId = `DEC-${nextNum}`;
       }
-      // A tombstone bans future work, so it binds only on proof: a FAIL verdict or the user.
+      // A tombstone bans future work, so it binds only on independent proof:
+      // a FAIL verdict, a PASS verdict on a study/falsification contract, or the user.
       const proof = d.verdictId
         ? s.verdicts.find((v) => v.verdictId === d.verdictId)
         : undefined;
-      if (d.verdictId && proof?.overall !== "FAIL")
+      const proofContract = proof ? contractOf(s, proof.track) : null;
+      const proofKind =
+        (proofContract?.revision === proof?.revision
+          ? proofContract?.locked?.kind
+          : undefined) ??
+        proofContract?.history.find((h) => h.revision === proof?.revision)?.fields.kind ??
+        proofContract?.locked?.kind ??
+        "delivery";
+      const validProof =
+        Boolean(proof) &&
+        (proof!.overall === "FAIL" ||
+          (proof!.overall === "PASS" && proofKind === "study"));
+      if (d.verdictId && !validProof)
         throw Error(
-          "verdictId 必须指向一条结论为 FAIL 的判决；没有判决依据时请省略，墓碑将作为提议等待用户确认",
+          "verdictId 必须指向一条结论为 FAIL 的判决，或探索证伪契约（kind=study）结论为 PASS 的判决；没有判决依据时请省略，墓碑将作为提议等待用户确认",
         );
       const basis = !meta?.callerAgentId
         ? "user"
@@ -464,6 +507,52 @@ export function apply(
       target.supersededBy = d.supersededBy ?? target.supersededBy ?? null;
       target.supersededAtUtc = now;
       target.supersededReason = d.reason ?? target.supersededReason ?? null;
+      return;
+    }
+    case "manage_base": {
+      const d = inputs.manage_base.parse(a.data);
+      if (d.action === "archive") {
+        const target = s.bases.find((b) => b.baseId === d.baseId);
+        if (!target) throw Error("未知共享基座：" + d.baseId);
+        if (meta?.callerAgentId && target.basis === "user")
+          throw Error("该共享基座由用户锁定，只能由用户在总控台归档");
+        target.status = "archived";
+        target.archivedAtUtc = now;
+        prune(s);
+        return;
+      }
+      const existing = s.bases.find((b) => b.baseId === d.baseId);
+      if (
+        meta?.callerAgentId &&
+        existing?.status === "active" &&
+        existing.basis === "user"
+      )
+        throw Error("该共享基座由用户锁定，只能由用户在总控台修改或归档");
+      const proof = d.verdictId
+        ? s.verdicts.find((v) => v.verdictId === d.verdictId)
+        : undefined;
+      if (d.verdictId && proof?.overall !== "PASS")
+        throw Error(
+          "verdictId 必须指向一条已通过（PASS）的判决；尚未经独立验收的基座请省略 verdictId",
+        );
+      const basis = !meta?.callerAgentId
+        ? "user"
+        : proof
+          ? "verdict:" + proof.verdictId
+          : "chief";
+      const next = {
+        baseId: d.baseId,
+        title: d.title,
+        location: d.location,
+        usage: d.usage,
+        digest: meta?.resolvedBaseDigest ?? (d.digest ?? ""),
+        status: "active" as const,
+        basis,
+        createdAtUtc: now,
+        archivedAtUtc: null,
+      };
+      s.bases = [...s.bases.filter((b) => b.baseId !== d.baseId), next];
+      prune(s);
       return;
     }
     case "resolve_all_alerts":
@@ -939,6 +1028,7 @@ function prune(s: State) {
   };
   s.workers = drop(s.workers, (w) => w.status === "closed" && !w.closeNoticePending);
   s.redAlerts = drop(s.redAlerts, (a) => a.status === "resolved");
+  s.bases = drop(s.bases, (b) => b.status === "archived");
 }
 
 export function formatUserPreferences(
@@ -1009,7 +1099,8 @@ export function instructions(
       "  5. 交代复杂度与测试盲区：汇报方案、实验通过或准备上线时，顺带说清这次比原来新增了什么复杂度，以及当前验证没覆盖哪些盲区。",
       "- 日常需求默认直接办：拆解后派 Worker 去做，交付物是提交，做完向用户说明结果。不要为日常需求起草契约，也不要为此等用户确认。",
       "- 契约流程只由用户发起：用户输入 /contract 并说明需求后，你才用 ct_draft_contract 起草。工具会返回排好版的契约全文，你必须把它原样贴给用户（不改写、不省略、不加评价），由用户输入 /lock 确认生效（你不能代为生效）；验收用 ct_request_review 派出独立审查者，判决原文由总控台直接给用户，你不转述成别的结论。已有契约的轨道验收未通过时，修订稿仍由你起草。",
-      "- 起草契约时，每条成功证据都要标 kind：deliverable（产出要求：必须做出来的东西，例如某个文件里要有某项输出）或 measure（验收度量：阈值、对照、压测这类评判质量的方式）。Worker 只会看到产出要求，度量只由独立审查者检验。证据宁少勿多，一条只说一件事；用户原话里没有的阈值，先问用户再写。",
+      "- 起草契约时区分两种类型（kind）：工程开发与上线门禁用 delivery（默认，须达成目标与全部度量）；算法探索、假设检验、根因归因与公平横评用 study（探索证伪：成功证据只考核数据口径对称、零时间穿越/泄露、对照齐全、脚本可复跑与结论克制，严禁预设某方案必须赢过基线——证实或证伪同样通过验收，且通过后可凭 PASS 的 verdictId 调用 ct_add_decision 立下生效墓碑）。每条成功证据都要标 kind：deliverable（产出要求：交给 Worker）或 measure（验收度量：只由独立审查者检验）。证据宁少勿多，一条只说一件事；用户原话里没有的阈值，先问用户再写。",
+      "- 多条轨道需要共用同一份清洗底表、冻结评测靶场或基准产物时，调用 ct_manage_base 登记为【共享只读基座】：总控台会自动下发给所有 Worker 与独立审查者，并拦截覆盖该路径的写租约，避免各分支重复造轮子或口径漂移。",
       ...(s.autoLock
         ? [
             "- 本项目已开启自动锁定：你用 ct_draft_contract 提交的契约立即生效，不需要等用户输入 /lock；把工具返回的契约全文原样贴给用户知悉后，直接派单。例外：验收未通过之后的修订仍需用户亲自 /lock。契约流程仍然只在用户输入 /contract 后启动。",
@@ -1064,6 +1155,7 @@ export function instructions(
       ...liveContracts(s)
         .filter((x) => x.track === worker.track && x.locked)
         .map(workerContractText),
+      ...basesText(s.bases, "worker"),
       "- Worker 汇报格式：Header 用 1–3 行写清状态、关键产物路径、核心验证或反证；Body 自由表达洞察，长日志写入磁盘产物。（若派单明确要求严格 JSON 等结构化格式，以派单要求为准。）",
       ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
     ].join("\n");
@@ -1244,6 +1336,7 @@ export function compactStatus(
       contracts: s.contracts,
       verdicts: s.verdicts,
       repo: s.repo,
+      bases: s.bases,
       workers: s.workers,
       redAlerts: s.redAlerts,
       schedules: s.schedules,
@@ -1281,11 +1374,30 @@ export function compactStatus(
         revision: v.revision,
         attempt: v.attempt,
         overall: v.overall,
+        claimDisputed: hasDisputedClaims(v),
         reasons: v.reasons,
+        blockingFindings: v.findings
+          .filter((f) => f.blocking)
+          .map((f) => ({
+            threatens: f.threatens,
+            title: f.title,
+            detail: f.detail,
+            reach: f.reach,
+            suggestion: f.suggestion,
+          })),
         commit: v.subject.commit,
         submittedAtUtc: v.submittedAtUtc,
       })),
     repo: s.repo,
+    bases: activeBases(s).map((b) => ({
+      baseId: b.baseId,
+      title: b.title,
+      location: b.location,
+      usage: b.usage,
+      digest: b.digest,
+      basis: b.basis,
+    })),
+    archivedBasesCount: s.bases.length - activeBases(s).length,
     uncommittedClosures: s.workers
       .filter((w) => w.uncommittedAtClose)
       .slice(-5)
@@ -1422,6 +1534,14 @@ export function brief(
             null,
         })),
         repo: s.repo,
+        bases: activeBases(s).map((b) => ({
+          baseId: b.baseId,
+          title: b.title,
+          location: b.location,
+          usage: b.usage,
+          digest: b.digest,
+          basis: b.basis,
+        })),
         workers: activeWorkers,
         recentClosedWorkers,
         alerts: s.redAlerts.filter((a) => a.status === "open"),
