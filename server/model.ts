@@ -1048,6 +1048,45 @@ export function formatUserPreferences(
   ].join("\n");
 }
 
+/** Metadata key the plugin stamps on sessions it manages, so they stay managed across reopen. */
+export const ROLE_KEY = "controlTower.role";
+export const PARENT_LABEL = "paseo.parent-agent-id";
+export type TowerRole =
+  | "chief"
+  | "former-chief"
+  | "reviewer"
+  | "worker"
+  | "schedule"
+  | "delegated";
+
+/**
+ * Which Control Tower role a session plays, or null for a session the user opened by hand.
+ * Only managed sessions get the plugin's tools and role text; hand-opened ones are left alone.
+ */
+export function towerRole(
+  s: State,
+  agentId: string,
+  labels: Readonly<Record<string, string>> = {},
+  metadata: Readonly<Record<string, unknown>> = {},
+): TowerRole | null {
+  if (s.chief?.agentId === agentId) return "chief";
+  if (s.previousChiefAgentId === agentId) return "former-chief";
+  if (s.reviewers.some((r) => r.agentId === agentId)) return "reviewer";
+  if (s.workers.some((w) => w.agentId === agentId && w.status === "active"))
+    return "worker";
+  if (labels["paseo.schedule-id"]) return "schedule";
+  const stamped = metadata[ROLE_KEY];
+  if (stamped === "worker" || stamped === "reviewer" || stamped === "delegated")
+    return stamped;
+  // A session spawned by the Chief (or by a session the Chief manages) belongs to the tower.
+  const parent = labels[PARENT_LABEL]?.trim();
+  if (parent && parent !== agentId) {
+    const parentRole = towerRole(s, parent);
+    if (parentRole && parentRole !== "schedule") return "delegated";
+  }
+  return null;
+}
+
 export function instructions(
   s: State,
   id: string,
@@ -1174,7 +1213,7 @@ export function instructions(
     ].join("\n");
   }
   return [
-    "本项目已启用总控台（大管家在值）。",
+    "你是本项目大管家派出的会话（总控台已启用）。",
     "- 只读任务（代码审稿、独立审计、巡检、纯问答）无需登记独占租约，直接执行即可。",
     "- 若你是被派发修改代码或占用独占资源的 Worker：先调用 ct_get_status 查看 self.worker；若大管家已为你预登记则直接复用，未登记再调用 ct_register_worker 锁定工作目录与独占资源。",
     "- Worker 汇报格式：Header 1–3 行写状态、产物路径、关键验证/反证；Body 自由表达，长日志落盘。（若派单要求严格 JSON 等特定格式，以派单为准。）",

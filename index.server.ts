@@ -56,6 +56,8 @@ import {
   crown,
   overdue,
   instructions,
+  towerRole,
+  ROLE_KEY,
   crownGreeting,
   compactStatus,
   workerView,
@@ -1301,6 +1303,16 @@ export default function contribute(server: PluginServerContext) {
         }
     }
 
+    if (actionToApply.op === "off" || (actionToApply.op === "crown" && newBinding)) {
+      // Tools and role text are fixed when a session opens: reopen it so a hand-opened session
+      // picks them up on /chief and drops them again on /chief off.
+      try {
+        await paseo.agents.ref(actionToApply.agentId).reload();
+      } catch (e) {
+        console.warn("Control Tower reload session", actionToApply.agentId, e);
+      }
+    }
+
     if (actionToApply.op === "crown") {
       if (newBinding)
         await paseo.agents
@@ -1734,12 +1746,19 @@ export default function contribute(server: PluginServerContext) {
         runId: scheduleRunId,
       });
     }
+    const role = towerRole(s, request.agentId, request.labels, request.metadata);
+    // A session the user opened by hand is not the tower's: no tools, no role text.
+    if (!role) return;
     const prompt = instructions(s, request.agentId, {
       scheduleId,
       hostPreferences: cfg.chiefPreferences,
     });
+    const sticky = role === "worker" || role === "reviewer" || role === "delegated";
     return {
       ...request,
+      ...(sticky && request.metadata?.[ROLE_KEY] !== role
+        ? { metadata: { ...request.metadata, [ROLE_KEY]: role } }
+        : {}),
       tools: [...request.tools, ...tools],
       appendSystemPrompt: prompt
         ? [...(request.appendSystemPrompt ?? []), prompt]

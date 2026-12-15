@@ -469,7 +469,7 @@ test("project-scoped sharing allows cross-worktree workers, custom alertId, self
     },
     ctx,
   );
-  assert.equal(unpoluted.appendSystemPrompt, undefined);
+  assert.equal(unpoluted, undefined);
 
   // 2. Crown chief in main workspace
   const rpc = (workspaceId: string, action: unknown) =>
@@ -486,7 +486,7 @@ test("project-scoped sharing allows cross-worktree workers, custom alertId, self
   assert.equal(crowned.state.chief.workspaceId, "wks_main");
   assert.match(sent.at(-1)!, /你已就任本项目大管家/);
 
-  // 3. Open session for read-only reviewer in worktree -> gets read-only exemption prompt
+  // 3. A session the Chief spawned in a worktree -> gets read-only exemption prompt
   const wtOpen = await hooks.get("agent.open.before")!(
     {
       request: {
@@ -494,6 +494,7 @@ test("project-scoped sharing allows cross-worktree workers, custom alertId, self
         agentId: "reviewer1",
         purpose: "interactive",
         tools: [],
+        labels: { "paseo.parent-agent-id": "chief1" },
       },
     },
     ctx,
@@ -3670,4 +3671,76 @@ test("shared read-only bases auto-stamp digests, broadcast to Workers and Review
     worktree: repo,
     leases: [".work/shared-raw/**"],
   });
+});
+
+test("hand-opened sessions get no tools or role text; Chief-spawned sessions do", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "ct-hand-")),
+    previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const hooks = new Map<string, Function>(),
+    handlers = new Map<string, Function>();
+  const stop = contribute({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", values: cfg }),
+    }),
+    addHook: (name: string, fn: Function) => hooks.set(name, fn),
+    handle: (contract: { name: string }, fn: Function) => handlers.set(contract.name, fn),
+  } as unknown as PluginServerContext);
+  t.after(stop);
+  const reloaded: string[] = [];
+  const ctx = {
+    paseo: {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { provider: "test", model: "m", status: "idle" } }),
+          workspaceId: "w",
+          archivedAt: null,
+          send: async () => {},
+          reload: async () => {
+            reloaded.push(id);
+            return null;
+          },
+        }),
+      },
+      workspaces: {
+        ref: () => ({ refresh: async () => ({ workspaceDirectory: home }) }),
+      },
+    },
+  };
+  const rpc = (action: unknown) =>
+    handlers.get("tower.control")!({ workspaceId: "w", action: actionSchema.parse(action) }, ctx);
+  const open = (agentId: string, extra: Record<string, unknown> = {}) =>
+    hooks.get("agent.open.before")!(
+      { request: { workspaceId: "w", agentId, purpose: "interactive", tools: [], ...extra } },
+      ctx,
+    );
+
+  // /chief reopens the hand-opened session so it picks up the tools and the Chief role text.
+  await rpc({ op: "crown", agentId: "chief", label: "Chief" });
+  assert.deepEqual(reloaded, ["chief"]);
+  const chief = await open("chief");
+  assert.ok(chief.tools.length > 0);
+  assert.match(chief.appendSystemPrompt.join("\n"), /大管家/);
+
+  // A session the user opens by hand, while the Chief is on duty: untouched.
+  assert.equal(await open("mine"), undefined);
+  // A session the user spawns from their own session: still theirs.
+  assert.equal(await open("mine-child", { labels: { "paseo.parent-agent-id": "mine" } }), undefined);
+
+  // A session the Chief spawns: tools, the delegated role text, and a sticky marker.
+  const child = await open("kid", { labels: { "paseo.parent-agent-id": "chief" }, metadata: {} });
+  assert.ok(child.tools.length > 0);
+  assert.match(child.appendSystemPrompt.join("\n"), /大管家派出的会话/);
+  assert.equal(child.metadata["controlTower.role"], "delegated");
+  // Reopened after the Chief stepped down, the marker keeps it a tower session.
+  await rpc({ op: "off", agentId: "chief" });
+  assert.deepEqual(reloaded, ["chief", "chief"]);
+  assert.ok((await open("kid", { metadata: { "controlTower.role": "delegated" } })).tools.length > 0);
+  // The former Chief, reopened by /chief off, is a plain session again.
+  assert.equal(await open("chief"), undefined);
 });
