@@ -168,6 +168,7 @@ export function isVisibleProject(s: State) {
     s.chief ||
       s.contracts.some((c) => !c.archivedAtUtc || c.draft) ||
       s.workers.some((w) => w.status === "active") ||
+      s.bases.some((b) => b.status === "active") ||
       s.sentinels.length ||
       s.schedules.length ||
       s.redAlerts.some((a) => a.status === "open") ||

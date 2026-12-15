@@ -5,7 +5,9 @@ import {
   type Action,
   type Contract,
   type ContractFields,
+  type ContractKind,
   type RepoState,
+  type SharedBase,
   type State,
   type Tier,
   type Verdict,
@@ -35,6 +37,7 @@ const kindLabel = (k?: "deliverable" | "measure") =>
   k === "deliverable" ? "产出要求" : "验收度量";
 type Form = {
   track: string;
+  kind: ContractKind;
   goal: string;
   boundary: string;
   evidence: EvidenceRow[];
@@ -42,6 +45,23 @@ type Form = {
   tier: Tier;
   reviewer: string;
 };
+
+type BaseForm = {
+  baseId: string;
+  title: string;
+  location: string;
+  usage: string;
+  digest: string;
+};
+
+const CONTRACT_KINDS: { value: ContractKind; label: string; hint: string }[] = [
+  { value: "delivery", label: "工程交付", hint: "须达成目标与全部验收度量才算通过" },
+  {
+    value: "study",
+    label: "探索证伪",
+    hint: "证实或推翻原假设同等算成；只验口径对称、零泄露、对照完整与结论克制",
+  },
+];
 
 const TIERS: { value: Tier; label: string; hint: string }[] = [
   { value: "low", label: "低", hint: "只验目标与红线，其余都是观察项" },
@@ -52,6 +72,7 @@ const TIERS: { value: Tier; label: string; hint: string }[] = [
 function toForm(track: string, f: ContractFields | null): Form {
   return {
     track,
+    kind: f?.kind ?? "delivery",
     goal: f?.goal ?? "",
     boundary: f?.boundary ?? "",
     evidence: f?.evidence.length
@@ -65,6 +86,7 @@ function toForm(track: string, f: ContractFields | null): Form {
 
 function fromForm(form: Form) {
   return {
+    kind: form.kind,
     goal: form.goal,
     boundary: form.boundary,
     evidence: form.evidence
@@ -157,7 +179,11 @@ function Check({
 
 export function VerdictView({ v, colors }: { v: Verdict; colors: Colors }) {
   const color = overallColor(v.overall, colors);
+  const blockingDetails = v.findings.filter(
+    (f) => f.blocking && Boolean(f.detail.trim() || f.reach.trim() || f.suggestion.trim()),
+  );
   const observations = v.findings.filter((f) => !f.blocking);
+  const claimDisputed = v.findings.some((f) => f.blocking && f.threatens === "claim");
   const mark = { pass: "✓", fail: "✗", not_tested: "?" } as const;
   return (
     <ItemCard colors={colors} accentColor={color}>
@@ -174,6 +200,14 @@ export function VerdictView({ v, colors }: { v: Verdict; colors: Colors }) {
           {v.track} · 契约第 {v.revision} 版 · 第 {v.attempt} 次
           {v.kind === "challenge" ? "挑战" : "验收"}
         </Text>
+        {claimDisputed && (
+          <Pill
+            label="报告结论失真"
+            color={colors.statusDanger}
+            backgroundColor={colors.surface0}
+            borderColor={colors.statusDanger}
+          />
+        )}
         {v.postFailRevision && (
           <Pill
             label="契约为未通过后修订"
@@ -224,12 +258,35 @@ export function VerdictView({ v, colors }: { v: Verdict; colors: Colors }) {
           ))}
         </View>
       )}
+      {blockingDetails.map((f, i) => (
+        <View key={i} style={{ gap: 2, paddingLeft: 8 }}>
+          <Text style={{ color, fontSize: 12, fontWeight: "600" }}>
+            ▸ ［{f.threatens}］{f.title}
+          </Text>
+          {f.detail.trim() !== "" && <Label colors={colors} text={`详情：${f.detail}`} />}
+          {f.reach.trim() !== "" && <Label colors={colors} text={`影响：${f.reach}`} />}
+          {f.suggestion.trim() !== "" && <Label colors={colors} text={`建议：${f.suggestion}`} />}
+        </View>
+      ))}
       {v.summary !== "" && <Label colors={colors} text={`审查者说明：${v.summary}`} />}
       {observations.length > 0 && (
-        <Label
-          colors={colors}
-          text={`观察项 ${observations.length} 条（未关联契约，不构成阻断）：${observations.map((f) => f.title).join("；")}`}
-        />
+        <View style={{ gap: 2 }}>
+          <Label
+            colors={colors}
+            text={`观察项 ${observations.length} 条（未关联契约，不构成阻断）：`}
+          />
+          {observations.map((f, i) => (
+            <Label
+              key={i}
+              colors={colors}
+              text={
+                `  - ${f.title}` +
+                (f.detail.trim() ? `｜${f.detail.trim()}` : "") +
+                (f.suggestion.trim() ? `（建议：${f.suggestion.trim()}）` : "")
+              }
+            />
+          ))}
+        </View>
       )}
     </ItemCard>
   );
@@ -333,6 +390,14 @@ function ContractCard({
             borderColor={colors.statusWarning}
           />
         )}
+        {f?.kind === "study" && (
+          <Pill
+            label="探索证伪"
+            color={colors.accent}
+            backgroundColor={colors.surface0}
+            borderColor={colors.accent}
+          />
+        )}
         {contract.autoLocked && contract.locked && (
           <Pill
             label="自动锁定"
@@ -406,6 +471,9 @@ function ContractCard({
           </Text>
           {contract.draftNote !== "" && (
             <Label colors={colors} text={`理由：${contract.draftNote}`} />
+          )}
+          {draft.kind === "study" && (
+            <Label colors={colors} text="类型：探索证伪（证实或推翻原假设同等算成）" />
           )}
           <Body colors={colors} text={`目标：${draft.goal || "（空）"}`} />
           <Body colors={colors} text={`使用边界：${draft.boundary || "（空）"}`} />
@@ -637,6 +705,27 @@ function ContractEditor({
           {form.track}
         </Text>
       )}
+      <View style={{ gap: 6 }}>
+        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
+          契约类型 — 这条轨道是交付上线还是检验假设
+        </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+          {CONTRACT_KINDS.map((k) => (
+            <ActionButton
+              key={k.value}
+              compact
+              label={k.label}
+              variant={form.kind === k.value ? "primary" : "secondary"}
+              colors={colors}
+              onPress={() => setForm({ ...form, kind: k.value })}
+            />
+          ))}
+        </View>
+        <Label
+          colors={colors}
+          text={CONTRACT_KINDS.find((k) => k.value === form.kind)!.hint}
+        />
+      </View>
       <FormField
         label="目标 — 做成了，对谁有什么不同"
         placeholder="一句话。写结果，不写做法。"
@@ -766,6 +855,24 @@ function ContractEditor({
   );
 }
 
+function BaseBadge({ b, colors }: { b: SharedBase; colors: Colors }) {
+  const verified = b.basis?.startsWith("verdict:");
+  const byUser = b.basis === "user";
+  const color = verified
+    ? colors.statusSuccess
+    : byUser
+      ? colors.accent
+      : colors.foregroundMuted;
+  return (
+    <Pill
+      label={verified ? "已独立验真" : byUser ? "用户锁定" : "大管家登记"}
+      color={color}
+      backgroundColor={colors.surface0}
+      borderColor={verified || byUser ? color : colors.border}
+    />
+  );
+}
+
 export function GovernanceSection({
   s,
   colors,
@@ -781,9 +888,11 @@ export function GovernanceSection({
 }) {
   const [form, setForm] = useState<Form | null>(null);
   const [isNew, setIsNew] = useState(false);
+  const [baseForm, setBaseForm] = useState<BaseForm | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const live = s.contracts.filter((c) => !c.archivedAtUtc);
   const archived = s.contracts.filter((c) => c.archivedAtUtc);
+  const activeBases = s.bases.filter((b) => b.status === "active");
   const uncommitted = s.workers.filter(
     (w) => (w.status === "active" && (w.repoDirty ?? 0) > 0) || w.uncommittedAtClose,
   );
@@ -796,6 +905,24 @@ export function GovernanceSection({
     if (lock && !(await run({ op: "lock_contract", track }, "契约已锁定"))) return;
     setForm(null);
   }
+  async function saveBase() {
+    if (!baseForm) return;
+    const ok = await run(
+      {
+        op: "manage_base",
+        data: {
+          action: "set",
+          baseId: baseForm.baseId.trim(),
+          title: baseForm.title.trim(),
+          location: baseForm.location.trim(),
+          usage: baseForm.usage.trim(),
+          ...(baseForm.digest.trim() ? { digest: baseForm.digest.trim() } : {}),
+        },
+      },
+      "共享只读基座已锁定",
+    );
+    if (ok) setBaseForm(null);
+  }
   return (
     <SectionCard
       icon="FileCheck"
@@ -803,7 +930,7 @@ export function GovernanceSection({
       count={live.length}
       colors={colors}
       action={
-        <View style={{ flexDirection: "row", gap: 6 }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
           <ActionButton
             compact
             icon={s.autoLock ? "LockOpen" : "Lock"}
@@ -822,6 +949,22 @@ export function GovernanceSection({
           />
           <ActionButton
             compact
+            icon="Database"
+            label="共享基座"
+            colors={colors}
+            disabled={busy || baseForm !== null}
+            onPress={() =>
+              setBaseForm({
+                baseId: "",
+                title: "",
+                location: "",
+                usage: "",
+                digest: "",
+              })
+            }
+          />
+          <ActionButton
+            compact
             icon="Plus"
             label="新建契约"
             colors={colors}
@@ -835,6 +978,135 @@ export function GovernanceSection({
       }
     >
       {s.repo && <RepoLine repo={s.repo} colors={colors} />}
+      {(activeBases.length > 0 || baseForm !== null) && (
+        <ItemCard colors={colors} accentColor={colors.accent}>
+          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700" }}>
+            共享只读基座（{activeBases.length}）
+          </Text>
+          <Label
+            colors={colors}
+            text="自动下发给所有 Worker 与独立审查者只读复用，并拦截覆盖该路径的写租约，防止各分支重复造轮子或口径漂移。"
+          />
+          {activeBases.map((b) => (
+            <View
+              key={b.baseId}
+              style={{
+                borderColor: colors.border,
+                borderWidth: 1,
+                borderRadius: 8,
+                padding: 10,
+                gap: 4,
+              }}
+            >
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                  {b.baseId} · {b.title}
+                </Text>
+                <BaseBadge b={b} colors={colors} />
+              </View>
+              <Label
+                colors={colors}
+                text={`位置：${b.location}${b.digest ? ` · 校验 ${b.digest}` : ""}`}
+              />
+              <Body colors={colors} text={b.usage} />
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <ActionButton
+                  compact
+                  label="编辑"
+                  variant="secondary"
+                  colors={colors}
+                  disabled={busy}
+                  onPress={() =>
+                    setBaseForm({
+                      baseId: b.baseId,
+                      title: b.title,
+                      location: b.location,
+                      usage: b.usage,
+                      digest: b.digest,
+                    })
+                  }
+                />
+                <ActionButton
+                  compact
+                  label="归档"
+                  variant="ghost"
+                  colors={colors}
+                  disabled={busy}
+                  onPress={() =>
+                    void run(
+                      { op: "manage_base", data: { action: "archive", baseId: b.baseId } },
+                      "共享基座已归档",
+                    )
+                  }
+                />
+              </View>
+            </View>
+          ))}
+          {baseForm && (
+            <View style={{ gap: 8 }}>
+              <FormField
+                label="基座编号（baseId）"
+                placeholder="例如 due-15m-snapshot / rtb-heat-eval-v1"
+                value={baseForm.baseId}
+                onChangeText={(baseId) => setBaseForm({ ...baseForm, baseId })}
+                colors={colors}
+              />
+              <FormField
+                label="名称"
+                placeholder="例如 入池 +15m 对称快照底表与统一评测靶场"
+                value={baseForm.title}
+                onChangeText={(title) => setBaseForm({ ...baseForm, title })}
+                colors={colors}
+              />
+              <FormField
+                label="路径或 commit:路径"
+                placeholder="例如 .work/heat_v4/due.parquet 或 00bb2e4:evals/harness.py"
+                value={baseForm.location}
+                onChangeText={(location) => setBaseForm({ ...baseForm, location })}
+                colors={colors}
+              />
+              <FormField
+                label="复用规范（告诉 Worker 复用什么、不要重复重建什么）"
+                placeholder="例如 直接只读加载并输出全臂对比表，禁止各分支重复从原始日志重建快照"
+                value={baseForm.usage}
+                onChangeText={(usage) => setBaseForm({ ...baseForm, usage })}
+                colors={colors}
+                multiline
+              />
+              <FormField
+                label="校验哈希 / 提交（可选，项目内文件或 commit:路径会自动填充）"
+                placeholder="SHA-256 或 commit SHA"
+                value={baseForm.digest}
+                onChangeText={(digest) => setBaseForm({ ...baseForm, digest })}
+                colors={colors}
+              />
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <ActionButton
+                  compact
+                  label="锁定基座"
+                  variant="primary"
+                  colors={colors}
+                  disabled={
+                    busy ||
+                    !baseForm.baseId.trim() ||
+                    !baseForm.title.trim() ||
+                    !baseForm.location.trim() ||
+                    !baseForm.usage.trim()
+                  }
+                  onPress={() => void saveBase()}
+                />
+                <ActionButton
+                  compact
+                  label="取消"
+                  variant="ghost"
+                  colors={colors}
+                  onPress={() => setBaseForm(null)}
+                />
+              </View>
+            </View>
+          )}
+        </ItemCard>
+      )}
       {uncommitted.length > 0 && (
         <ItemCard colors={colors} accentColor={colors.statusWarning}>
           <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>

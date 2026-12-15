@@ -23,9 +23,11 @@ import {
 } from "./shared/contracts";
 import {
   HANDOFF_ONLY_OPS,
+  activeBases,
   contractOf,
   draftText,
   dedupeFindings,
+  hasDisputedClaims,
   insightText,
   liveContracts,
   providerFamily,
@@ -54,6 +56,8 @@ import {
   crown,
   overdue,
   instructions,
+  towerRole,
+  ROLE_KEY,
   crownGreeting,
   compactStatus,
   workerView,
@@ -718,9 +722,10 @@ export default function contribute(server: PluginServerContext) {
         const w = s.workers.find((x) => x.agentId === agentId && x.status === "active");
         if (w) w.briefed = true;
       });
+      const bases = activeBases(current);
       const text = failed.length
-        ? fixBrief(c, failed, { goal: d.goal, note: d.note, sameWorker })
-        : workerBrief(c, d);
+        ? fixBrief(c, failed, { goal: d.goal, note: d.note, sameWorker, bases })
+        : workerBrief(c, { ...d, bases });
       try {
         if (sameWorker)
           await paseo.agents.ref(agentId).send(text, { activeTurnBehavior: "queue" });
@@ -842,6 +847,7 @@ export default function contribute(server: PluginServerContext) {
                 note: d.note,
                 checkout: Boolean(prevSeat.worktree),
                 handover,
+                bases: activeBases(current),
               }),
               { activeTurnBehavior: "queue" },
             );
@@ -968,7 +974,9 @@ export default function contribute(server: PluginServerContext) {
             reviewer = await paseo.agents.create({ ...options, cwd: checkout.path });
           }
         }
-        await reviewer.send(reviewBrief(c, { ...d, checkout, handover }));
+        await reviewer.send(
+          reviewBrief(c, { ...d, checkout, handover, bases: activeBases(current) }),
+        );
       } catch (e) {
         const made = store.read(scopeId).reviewers.find((r) => r.agentId === agentId)?.workspaceId;
         if (made)
@@ -1052,7 +1060,27 @@ export default function contribute(server: PluginServerContext) {
     let actionToApply: Action = a;
     let inspectedAudit: State["auditFiles"][number] | null = null;
     let normalizedReportPath: string | null | undefined;
+    let resolvedBaseDigest: string | undefined;
     const schedMeta = caller ? agentScheduleMeta.get(caller) : undefined;
+
+    if (a.op === "manage_base") {
+      const d = inputs.manage_base.parse(a.data);
+      const rootDir = store.read(scopeId).root || resolvedRoot;
+      if (d.action === "set" && !d.digest && rootDir) {
+        const loc = d.location.trim();
+        if (loc.includes(":") && !/^[a-z]:[\\/]/i.test(loc)) {
+          const sha = await resolveCommit(rootDir, loc.split(":")[0]);
+          if (sha) resolvedBaseDigest = sha.slice(0, 12);
+        } else {
+          try {
+            const found = await inspect(rootDir, normalizeAuditPath(rootDir, loc));
+            resolvedBaseDigest = found.sha256.slice(0, 16);
+          } catch {
+            // Directories, external read-only paths or large datasets keep an empty digest unless supplied.
+          }
+        }
+      }
+    }
 
     let insightsBefore = new Set<string>();
     if (a.op === "submit_report") {
@@ -1185,6 +1213,7 @@ export default function contribute(server: PluginServerContext) {
           worktreeHead,
           changedFiles: changed?.files ?? null,
           changedLines: changed?.lines ?? null,
+          resolvedBaseDigest,
         });
       },
       cfg.deniedCommandPatterns,
@@ -1215,8 +1244,14 @@ export default function contribute(server: PluginServerContext) {
                 text,
                 "",
                 "以上判决原文已由总控台直接展示给用户。请基于原文向用户说明下一步，不要改写结论。",
+                hasDisputedClaims(v)
+                  ? "⚠️ 报告结论失真警示：审查者已核实交付物中的部分声称/结论超出实测数据支撑（threatens=claim）。严禁直接采信或向用户转述 Worker 原报告中的摘要与结论，一切汇报与后续立项只能以审查者核实的实测数据和上述阻断发现明细为准。"
+                  : "",
                 c?.halted
                   ? `该轨道已连续 ${c.failStreak} 次未通过，派单已暂停：请把原始目标和当前状态摆给用户，由用户决定是修订契约、继续还是放弃。`
+                  : "",
+                v.overall === "PASS" && c?.locked?.kind === "study"
+                  ? `该探索证伪契约已通过独立复核（verdictId=${v.verdictId}）。若实验确立了新的路线禁令或工程纪律，可凭此 verdictId 调用 ct_add_decision 直接立下生效墓碑。`
                   : "",
                 c?.archivedAtUtc
                   ? "该轨道已通过验收，契约已自动归档，不再出现在你的台账里；这条轨道上若有新需求，请起草新一版契约。"
@@ -1266,6 +1301,16 @@ export default function contribute(server: PluginServerContext) {
         } catch (e) {
           console.warn("Control Tower contract notify chief", e);
         }
+    }
+
+    if (actionToApply.op === "off" || (actionToApply.op === "crown" && newBinding)) {
+      // Tools and role text are fixed when a session opens: reopen it so a hand-opened session
+      // picks them up on /chief and drops them again on /chief off.
+      try {
+        await paseo.agents.ref(actionToApply.agentId).reload();
+      } catch (e) {
+        console.warn("Control Tower reload session", actionToApply.agentId, e);
+      }
     }
 
     if (actionToApply.op === "crown") {
@@ -1613,7 +1658,7 @@ export default function contribute(server: PluginServerContext) {
           close_worker:
             "Record outcome summary and release the worker's exclusive resource leases. Rejected while the worker's own worktree has uncommitted changes: the deliverable is normally a commit (files in an agreed, untracked location when the boundary forbids touching tracked files). A Worker dispatched by Control Tower must list, in delivered, where each deliverable of its contract ended up. To stop honestly without them, set outcome to blocked, partial or invalidated (the premise was disproved) and give the reason: that is a valid delivery.",
           draft_contract:
-            "Chief only. Draft or propose a revision of a track's intent contract (goal, usage boundary, success evidence, red lines, tier). Optionally set reviewer to the model that should review this track (e.g. codex/gpt-5.4); pick one from a different source than the model you plan to give the Worker. Drafts are not binding and you cannot make one effective. The tool returns the full draft laid out for reading: paste it to the user verbatim in your reply. The user makes it effective by typing /lock; do not ask them to open the panel.",
+            "Chief only. Draft or propose a revision of a track's intent contract (kind: 'delivery' default or 'study' for hypothesis/attribution studies where rigorous disproof passes equally; goal, usage boundary, success evidence, red lines, tier). Optionally set reviewer to the model that should review this track (e.g. codex/gpt-5.4); pick one from a different source than the model you plan to give the Worker. Drafts are not binding and you cannot make one effective. The tool returns the full draft laid out for reading: paste it to the user verbatim in your reply. The user makes it effective by typing /lock; do not ask them to open the panel.",
           dispatch_worker:
             "Chief only, for a track with a locked contract. Control Tower creates the Worker in the workspace you name and writes its brief from the contract (goal, boundary, red lines, deliverables; the acceptance measures are withheld). Give a one-line goal, the workspaceId, the provider and leases; note (max 500 chars) may only point at where to look or what to reuse. Do not restate the contract. After a failed verdict, call it again to dispatch the fix (name the previous Worker's workspace to hand it back to that Worker): Control Tower gives the Worker the reviewer's findings verbatim, so do not retell the verdict, prescribe the root cause or the fix, state expected numbers, or demand a pass.",
           request_review:
@@ -1627,9 +1672,11 @@ export default function contribute(server: PluginServerContext) {
           ack_audit:
             "Acknowledge an audit report by path and exact SHA-256 hash after reading it (supports tracked or project-local report paths).",
           add_decision:
-            "Append an immutable, evidence-backed decision tombstone and ban rule. Optionally pass track and supersedes: [oldDecisionId] to archive outdated decisions superseded by this one.",
+            "Append an immutable, evidence-backed decision tombstone and ban rule (pass verdictId of a FAIL verdict or a study contract's PASS verdict to make it active at once). Optionally pass track and supersedes: [oldDecisionId] to archive outdated decisions superseded by this one.",
           supersede_decision:
             "Mark an outdated decision tombstone as superseded (keeps audit history intact while removing it from active context and handoff briefs).",
+          manage_base:
+            "Chief only. Register or archive a shared read-only project base (cleaned dataset, frozen benchmark harness, or baseline bundle) so every Worker and independent reviewer reuses the exact same foundation and write leases overlapping its path are blocked. Optionally pass verdictId of a PASS verdict that verified it.",
           prepare_handoff:
             "Generate the handoff brief for rotating to a new Chief. The brief is built by Control Tower from recorded facts (contracts, verdicts, active workers, repo state); notes you pass are kept for the record but are not sent to your successor.",
           submit_report:
@@ -1699,12 +1746,19 @@ export default function contribute(server: PluginServerContext) {
         runId: scheduleRunId,
       });
     }
+    const role = towerRole(s, request.agentId, request.labels, request.metadata);
+    // A session the user opened by hand is not the tower's: no tools, no role text.
+    if (!role) return;
     const prompt = instructions(s, request.agentId, {
       scheduleId,
       hostPreferences: cfg.chiefPreferences,
     });
+    const sticky = role === "worker" || role === "reviewer" || role === "delegated";
     return {
       ...request,
+      ...(sticky && request.metadata?.[ROLE_KEY] !== role
+        ? { metadata: { ...request.metadata, [ROLE_KEY]: role } }
+        : {}),
       tools: [...request.tools, ...tools],
       appendSystemPrompt: prompt
         ? [...(request.appendSystemPrompt ?? []), prompt]
