@@ -1545,18 +1545,33 @@ export default function contribute(server: PluginServerContext) {
 
   function readOverviewStates(): State[] {
     const allStates = store.all();
+    const normReviews = normRoot(reviewsDir);
     const projectRoots = new Set(
       allStates
         .filter((s) => s.workspaceId.startsWith("project:") && s.root)
         .map((s) => normRoot(s.root)),
     );
     return allStates
-      .filter(
-        (s) =>
+      .filter((s) => {
+        // Drop empty orphan review-checkout states left over from detached reviewer dirs.
+        if (
+          s.root &&
+          (normRoot(s.root) === normReviews ||
+            normRoot(s.root).startsWith(normReviews + "/")) &&
+          !s.chief &&
+          !s.contracts.length &&
+          !s.workers.length &&
+          !s.schedules.length &&
+          !s.sentinels.length
+        ) {
+          return false;
+        }
+        return (
           s.workspaceId.startsWith("project:") ||
           !s.root ||
-          !projectRoots.has(normRoot(s.root)),
-      )
+          !projectRoots.has(normRoot(s.root))
+        );
+      })
       .sort((a, b) => {
         const ac = a.chief ? 1 : 0;
         const bc = b.chief ? 1 : 0;

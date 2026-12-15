@@ -34,6 +34,7 @@ import {
 } from "./schedules";
 import { Store } from "./store";
 import { computeSignals } from "../shared/signals";
+import { buildInbox, isVisibleProject } from "../shared/inbox";
 import { execFileSync } from "node:child_process";
 import {
   classifyReport,
@@ -3164,4 +3165,111 @@ test("archived contracts do not leak into patrols; job schedules skip read-only 
     await rpc({ op: "sync_schedules" });
     assert.equal(pushed.slice(pushBefore).length, 1);
   }
+});
+
+test("cross-project decision inbox aggregates priorities, deduplicates sentinel alerts, and drops empty review projects", () => {
+  const s1 = chief();
+  s1.workspaceId = "project:p1";
+  s1.root = "/repo/meme-quant";
+  s1.chief!.workspaceId = "wks_mq";
+  // Failing critical sentinel + its mirrored sentinel:<id> red alert -> must appear ONCE (as sentinel, not duplicate alert).
+  act(s1, {
+    op: "manage_sentinel",
+    data: {
+      action: "upsert",
+      sentinel: { sentinelId: "s-bak", name: "备份新鲜度", command: "exit 1", severity: "critical" },
+    },
+  });
+  act(s1, { op: "record_sentinel", sentinelId: "s-bak", ok: false, output: "FAIL: stale 12h" });
+  // Separate non-sentinel warning alert -> appears in attention.
+  act(s1, {
+    op: "manage_alert",
+    data: { action: "open", alertId: "a-old", severity: "warning", source: "ops", summary: "旧待办" },
+  });
+  // Proposed decision tombstone -> approval.
+  apply(
+    s1,
+    actionSchema.parse({
+      op: "add_decision",
+      data: { verdict: "淘汰方案 X", evidence: "回测全亏", ban: "禁止重启 X" },
+    }),
+    cfg,
+    { callerAgentId: "a" },
+  );
+  // New insight (in badge) + kept insight (visible in inbox, excluded from red badge).
+  act(s1, {
+    op: "submit_report",
+    data: {
+      scheduleId: "p-1",
+      verdict: "HEALTHY",
+      summary: "ok",
+      insights: [
+        {
+          headline: "只做主板比含创业板更稳",
+          observed: "9/9 胜",
+          implication: "门槛更低",
+          suggestion: "锁定主板规则",
+          confidence: "confident",
+        },
+        {
+          headline: "次要观察方向",
+          observed: "样本偏少",
+          implication: "待后续验证",
+          suggestion: "先留着",
+          confidence: "guess",
+        },
+      ],
+    },
+  });
+  act(s1, { op: "decide_insight", insightId: s1.insights[1].insightId, decision: "keep" });
+
+  // Second project: draft contract + repo error.
+  const s2 = chief();
+  s2.workspaceId = "project:p2";
+  s2.root = "/repo/app-factory";
+  s2.chief!.workspaceId = "wks_af";
+  act(s2, { op: "edit_contract", track: "ux", fields });
+  s2.repo = {
+    checkedAtUtc: "2026-12-15T00:00:00Z",
+    branch: "main",
+    defaultBranch: "origin/main",
+    behind: 0,
+    ahead: 0,
+    dirty: 0,
+    lastSyncAtUtc: null,
+    lastSyncResult: "",
+    syncBlocked: "",
+    error: "fetch 失败：鉴权错误",
+  };
+
+  // Empty orphan state (no chief, no contracts, no sentinels) must be hidden from Hub.
+  const ghost = empty("project:ghost");
+  ghost.root = "/tmp/orphan";
+  assert.equal(isVisibleProject(ghost), false);
+
+  const inbox = buildInbox([s1, s2, ghost]);
+  assert.deepEqual(
+    inbox.projects.map((p) => p.name),
+    ["app-factory", "meme-quant"],
+  );
+  // Blockers: s1 failing critical sentinel + s2 repo error (no duplicate sentinel red alert!).
+  assert.deepEqual(
+    inbox.byGroup.blocker.map((x) => `${x.projectName}:${x.kind}`),
+    ["app-factory:repo_error", "meme-quant:sentinel"],
+  );
+  // Approvals: s2 contract draft + s1 proposed decision.
+  assert.deepEqual(
+    inbox.byGroup.approval.map((x) => `${x.projectName}:${x.kind}`),
+    ["app-factory:contract_draft", "meme-quant:decision_proposed"],
+  );
+  // Insights: both new and kept appear in group, new comes first, only new counts in badge.
+  assert.equal(inbox.byGroup.insight.length, 2);
+  assert.equal(inbox.newInsightCount, 1);
+  // Attention: only non-sentinel warning alert a-old (sentinel:s-bak was deduplicated).
+  assert.deepEqual(
+    inbox.byGroup.attention.map((x) => `${x.projectName}:${x.kind}`),
+    ["meme-quant:alert"],
+  );
+  // Badge count = 2 blockers + 2 approvals + 1 new insight + 1 attention = 6 (kept insight excluded).
+  assert.equal(inbox.badgeCount, 6);
 });
