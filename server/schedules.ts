@@ -5,12 +5,14 @@ import type {
   FindingSeverity,
   NotifyPolicy,
   ScheduleFinding,
+  ScheduleKind,
   ScheduleRecord,
   ScheduleReport,
   ScheduleTier,
   ScheduleVerdict,
 } from "../shared/contracts";
 import { normalizeAuditPath } from "./audit";
+import { fingerprint, type Seen } from "./governance";
 
 export interface RawScheduleRun {
   id: string;
@@ -66,9 +68,30 @@ export function shouldNotifyChief(
   return isIssueVerdict(verdict);
 }
 
+export const RUN_FAILED_TITLE = "定时任务运行失败";
+const RUN_FAILED_KEY = fingerprint({ category: "ops", title: RUN_FAILED_TITLE });
+
+/** Closes an open run-failure ledger entry once a later run succeeds, so future failures count as reopened. */
+export function resolveRunFailure(seen: Seen | undefined, now: string): Seen | undefined {
+  const entry = seen?.[RUN_FAILED_KEY];
+  if (!entry || entry.status === "closed" || entry.status === "dismissed") return seen;
+  return {
+    ...seen,
+    [RUN_FAILED_KEY]: {
+      ...entry,
+      title: entry.title ?? RUN_FAILED_TITLE,
+      category: entry.category ?? "ops",
+      status: "closed",
+      evidence: "后续定时运行已恢复成功",
+      closedAtUtc: now,
+    },
+  };
+}
+
 export function formatScheduleAlert(opts: {
   name: string;
   tier?: ScheduleTier;
+  kind?: ScheduleKind;
   verdict: string;
   summary: string;
   findings: ScheduleFinding[];
@@ -76,7 +99,10 @@ export function formatScheduleAlert(opts: {
   error: string | null;
 }) {
   // One kind of patrol: the tier split was never used and is ignored.
-  const header = `⏰ [定时巡检汇报] ${opts.name} · ${opts.verdict}`;
+  const header =
+    opts.kind === "job"
+      ? `⏰ [定时任务汇报] ${opts.name} · ${opts.verdict}`
+      : `⏰ [定时巡检汇报] ${opts.name} · ${opts.verdict}`;
   const maxFindings = 5;
   const footer =
     "以上为巡检原文。请核实后用人话向用户说明；标注为已连续多轮的问题，要么处理，要么请用户明确接受。";
@@ -324,15 +350,12 @@ async function runPaseoCli(
   return res.stdout;
 }
 
-export async function fetchProjectSchedules(
-  root: string,
+export async function fetchAllSchedules(
   home: string,
 ): Promise<RawScheduleDetail[]> {
-  if (!root) return [];
   const lsRaw = await runPaseoCli(["schedule", "ls", "--json"], home);
   const items = JSON.parse(lsRaw) as Array<{ id: string }>;
   if (!Array.isArray(items) || !items.length) return [];
-  const targetRoot = normPath(root);
   const results: RawScheduleDetail[] = [];
   for (const item of items) {
     if (!item?.id) continue;
@@ -341,18 +364,34 @@ export async function fetchProjectSchedules(
         ["schedule", "inspect", item.id, "--json"],
         home,
       );
-      const detail = JSON.parse(raw) as RawScheduleDetail;
-      const cwd = detail.target?.config?.cwd;
-      if (!cwd) continue;
-      const normCwd = normPath(cwd);
-      if (normCwd === targetRoot || normCwd.startsWith(targetRoot + "/")) {
-        results.push(detail);
-      }
+      results.push(JSON.parse(raw) as RawScheduleDetail);
     } catch (e) {
       console.warn("Control Tower schedule inspect", item.id, e);
     }
   }
   return results;
+}
+
+export function filterSchedulesForRoot(
+  details: RawScheduleDetail[],
+  root: string,
+): RawScheduleDetail[] {
+  if (!root) return [];
+  const targetRoot = normPath(root);
+  return details.filter((detail) => {
+    const cwd = detail.target?.config?.cwd;
+    if (!cwd) return false;
+    const normCwd = normPath(cwd);
+    return normCwd === targetRoot || normCwd.startsWith(targetRoot + "/");
+  });
+}
+
+export async function fetchProjectSchedules(
+  root: string,
+  home: string,
+): Promise<RawScheduleDetail[]> {
+  if (!root) return [];
+  return filterSchedulesForRoot(await fetchAllSchedules(home), root);
 }
 
 export function mergeScheduleRecord(
@@ -397,7 +436,7 @@ export function mergeScheduleRecord(
             id: "run-failed",
             severity: "critical",
             category: "ops",
-            title: "定时任务运行失败",
+            title: RUN_FAILED_TITLE,
             detail: errMsg,
             suggestion: "点击「查看巡检会话」确认失败原因，或点击「立即运行」重试。",
             status: "open",
@@ -446,6 +485,7 @@ export function mergeScheduleRecord(
     scheduleId: detail.id,
     name: detail.name || detail.id,
     tier: existing?.tier ?? "liveness",
+    kind: existing?.kind ?? "patrol",
     cron: detail.cadence?.expression || "",
     timezone: detail.cadence?.timezone || "Asia/Shanghai",
     provider,

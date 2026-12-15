@@ -26,9 +26,11 @@ import {
 } from "./model";
 import { auditResult, inspect } from "./audit";
 import {
+  filterSchedulesForRoot,
   parseScheduleOutput,
   mergeScheduleRecord,
   formatScheduleAlert,
+  resolveRunFailure,
 } from "./schedules";
 import { Store } from "./store";
 import { computeSignals } from "../shared/signals";
@@ -1699,7 +1701,7 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   });
   const hooks = new Map<string, Function>(),
     handlers = new Map<string, Function>();
-  const notes: { title: string }[] = [];
+  const notes: { title: string; body?: string }[] = [];
   const stop = contribute({
     // This run opts into the different-model rule, which is off by default.
     registerSettings: () => ({
@@ -1708,7 +1710,7 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
     addHook: (name: string, fn: Function) => hooks.set(name, fn),
     handle: (contract: { name: string }, fn: Function) => handlers.set(contract.name, fn),
     notifications: {
-      send: async (n: { title: string }) => {
+      send: async (n: { title: string; body?: string }) => {
         notes.push(n);
         return { status: "sent", notificationId: "n" };
       },
@@ -2024,8 +2026,10 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   st = (await rpc({ op: "manage_sentinel", data: { action: "run", sentinelId: sid } })).state as State;
   assert.equal(st.sentinels[0].lastOk, false);
   assert.match(st.sentinels[0].lastOutput, /backup is 30h old/);
+  assert.doesNotMatch(st.sentinels[0].lastOutput, /Command failed:/);
   assert.equal(st.redAlerts.filter((x) => x.alertId === "sentinel:" + sid && x.status === "open").length, 1);
   assert.match(notes.at(-1)!.title, /哨兵未通过 · 备份新鲜度/);
+  assert.equal(notes.at(-1)!.body, "backup is 30h old");
   assert.match(toChief().at(-1)!, /🔴 哨兵「备份新鲜度」未通过/);
   // Still failing: no second alert, no second notification.
   const quiet = [notes.length, toChief().length];
@@ -2890,4 +2894,274 @@ test("the reviewer model comes from the contract, then the caller, then the defa
   await open("c", "gemini/flash");
   await review("c", "codex/gpt");
   assert.equal(created.at(-1)!.provider, "codex/gpt");
+});
+
+test("archived contracts do not leak into patrols; job schedules skip read-only injection and contract downgrade", async (t) => {
+  // 1. Pure state checks: schedule kind, archived contract isolation, auto-ack, run-failure recovery.
+  const s = contracted();
+  act(s, { op: "lock_contract", track: "t" });
+  s.schedules.push(
+    scheduleRecordSchema.parse({
+      scheduleId: "patrol-1",
+      name: "live-ops",
+      cron: "0 10 * * *",
+    }),
+    scheduleRecordSchema.parse({
+      scheduleId: "job-1",
+      name: "red-verdict-12h",
+      kind: "job",
+      cron: "0 10 * * *",
+    }),
+  );
+  // While contract t is live: patrol sees it; job does NOT get read-only override or contract scope.
+  const patrolWhileLive = instructions(s, "p1", { scheduleId: "patrol-1" });
+  assert.match(patrolWhileLive, /只读，不要修复任何东西/);
+  assert.match(patrolWhileLive, /让排序更贴近真实热度/);
+  const jobWhileLive = instructions(s, "j1", { scheduleId: "job-1" });
+  assert.match(jobWhileLive, /定时流水线任务 Agent/);
+  assert.doesNotMatch(jobWhileLive, /只读，不要修复任何东西/);
+  assert.doesNotMatch(jobWhileLive, /让排序更贴近真实热度/);
+
+  // Job report is never downgraded by live contracts when reporting milestones without threatens/reach.
+  act(s, {
+    op: "submit_report",
+    data: {
+      scheduleId: "job-1",
+      verdict: "WARNING",
+      summary: "新项目通关",
+      findings: [{ title: "需人工核验实盘前置门槛", severity: "warning" }],
+      notifyChief: true,
+    },
+  });
+  assert.equal(s.schedules.find((x) => x.scheduleId === "job-1")!.lastReport!.verdict, "WARNING");
+
+  // Kind persists across mergeScheduleRecord and can be toggled via manage_schedule update.
+  const mergedJob = mergeScheduleRecord(
+    { id: "job-1", name: "red-verdict-12h", status: "active" },
+    s.schedules.find((x) => x.scheduleId === "job-1"),
+    "/repo",
+  );
+  assert.equal(mergedJob.kind, "job");
+  act(s, {
+    op: "manage_schedule",
+    data: { action: "update", scheduleId: "patrol-1", kind: "job" },
+  });
+  assert.equal(s.schedules.find((x) => x.scheduleId === "patrol-1")!.kind, "job");
+  act(s, {
+    op: "manage_schedule",
+    data: { action: "update", scheduleId: "patrol-1", kind: "patrol" },
+  });
+  assert.equal(s.schedules.find((x) => x.scheduleId === "patrol-1")!.kind, "patrol");
+
+  // Once contract t passes and is archived: patrol prompt no longer contains it, and patrol WARNING stays WARNING.
+  assert.equal(verdict(s, passing).overall, "PASS");
+  assert.notEqual(s.contracts[0].archivedAtUtc, null);
+  const patrolAfterArchive = instructions(s, "p2", { scheduleId: "patrol-1" });
+  assert.doesNotMatch(patrolAfterArchive, /让排序更贴近真实热度/);
+  act(s, {
+    op: "submit_report",
+    data: {
+      scheduleId: "patrol-1",
+      verdict: "WARNING",
+      summary: "线上返回 500",
+      findings: [{ id: "f-http", title: "首页返回 500", severity: "critical" }],
+      notifyChief: true,
+    },
+  });
+  const patrolSched = s.schedules.find((x) => x.scheduleId === "patrol-1")!;
+  assert.equal(patrolSched.lastReport!.verdict, "WARNING");
+  assert.equal(patrolSched.lastReport!.acked, false);
+
+  // Resolving the last open finding auto-acks the report; reopening un-acks it.
+  act(s, {
+    op: "manage_schedule",
+    data: { action: "set_finding_status", scheduleId: "patrol-1", findingId: "f-http", status: "resolved" },
+  });
+  assert.equal(patrolSched.lastReport!.acked, true);
+  act(s, {
+    op: "manage_schedule",
+    data: { action: "set_finding_status", scheduleId: "patrol-1", findingId: "f-http", status: "open" },
+  });
+  assert.equal(patrolSched.lastReport!.acked, false);
+  // Another patrol closing it via `resolved` also auto-acks the source schedule.
+  act(s, {
+    op: "submit_report",
+    data: {
+      scheduleId: "patrol-2",
+      verdict: "HEALTHY",
+      summary: "复测已恢复",
+      resolved: [{ title: "首页返回 500", evidence: "连续 3 次 curl 返回 HTTP 200" }],
+    },
+  });
+  assert.equal(patrolSched.lastReport!.acked, true);
+
+  // Run-failure recovery closes the run-failed seen entry so a later failure wakes as reopened.
+  const failed = mergeScheduleRecord(
+    {
+      id: "job-1",
+      name: "red-verdict-12h",
+      status: "active",
+      runs: [{ id: "r1", status: "failed", error: "Authentication required" }],
+    },
+    undefined,
+    "/repo",
+  );
+  const firstFail = dedupeFindings(undefined, failed.lastReport!.findings, "r1", "2026-12-13T01:15:00Z");
+  const afterSuccess = resolveRunFailure(firstFail.seen, "2026-12-15T01:24:00Z");
+  const nextFail = dedupeFindings(afterSuccess, failed.lastReport!.findings, "r2", "2026-12-16T01:15:00Z");
+  assert.equal(nextFail.findings[0].reopened, true);
+  assert.equal(worthWaking(nextFail.findings), true);
+
+  // filterSchedulesForRoot isolates schedules per project root without extra CLI calls.
+  const filtered = filterSchedulesForRoot(
+    [
+      { id: "a", target: { config: { cwd: "/home/pc/projects/app-factory" } } },
+      { id: "b", target: { config: { cwd: "/home/pc/projects/app-factory/apps/web" } } },
+      { id: "c", target: { config: { cwd: "/home/pc/projects/meme-quant" } } },
+    ],
+    "/home/pc/projects/app-factory/",
+  );
+  assert.deepEqual(filtered.map((x) => x.id), ["a", "b"]);
+
+  // 2. End-to-end server routing: archived contract does NOT swallow notifyChief=true on patrol WARNING.
+  const home = mkdtempSync(join(tmpdir(), "ct-sched-live-"));
+  const prevHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevHome;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const handlers = new Map<string, Function>();
+  const hooks = new Map<string, Function>();
+  const sent: { to: string; text: string }[] = [];
+  const pushed: { title: string; body: string; key: string }[] = [];
+  const stop = contribute({
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: cfg }) }),
+    addHook: (name: string, fn: Function) => hooks.set(name, fn),
+    handle: (contract: { name: string }, fn: Function) => handlers.set(contract.name, fn),
+    notifications: {
+      send: async (n: { title: string; body: string; key: string }) => {
+        pushed.push(n);
+        return {};
+      },
+    },
+  } as unknown as PluginServerContext);
+  t.after(stop);
+  const ctx = {
+    paseo: {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { provider: id === "judge" ? "codex" : "gemini" } }),
+          workspaceId: "w",
+          send: async (text: string) => {
+            sent.push({ to: id, text });
+          },
+          timeline: { append: async () => ({ seq: 1, epoch: "e" }) },
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({ workspaceDirectory: home }),
+          agents: {
+            create: async ({ agentId }: { agentId: string }) => ({
+              id: agentId,
+              send: async () => {},
+            }),
+          },
+        }),
+      },
+    },
+  };
+  const rpc = (action: unknown) =>
+    handlers.get("tower.control")!({ workspaceId: "w", action: actionSchema.parse(action) }, ctx);
+  await rpc({ op: "crown", agentId: "chief", label: "Chief" });
+  await rpc({ op: "edit_contract", track: "t", fields });
+  await rpc({ op: "lock_contract", track: "t" });
+  await rpc({
+    op: "register_reviewer",
+    reviewer: { agentId: "judge", track: "t", kind: "acceptance", provider: "codex", commit: "c1", noteLength: 0 },
+  });
+  const openRes = await hooks.get("agent.open.before")!(
+    {
+      request: {
+        workspaceId: "w",
+        agentId: "judge",
+        purpose: "interactive",
+        tools: [],
+      },
+    },
+    ctx,
+  );
+  const tool = (name: string) => openRes.tools.find((x: { name: string }) => x.name === name);
+  // Pass & archive contract t.
+  await tool("ct_submit_verdict").execute(passing, { ...ctx, agent: { id: "judge", workspaceId: "w" } });
+  const beforeCount = sent.length;
+  // Now patrol submits WARNING without threatens/reach — must NOT be swallowed by archived contract t.
+  await hooks.get("agent.open.before")!(
+    {
+      request: {
+        workspaceId: "w",
+        agentId: "live-ops-agent",
+        purpose: "interactive",
+        tools: [],
+        labels: { "paseo.schedule-id": "live-ops-1", "paseo.schedule-run": "run-500" },
+      },
+    },
+    ctx,
+  );
+  await tool("ct_submit_report").execute(
+    {
+      verdict: "WARNING",
+      summary: "线上站点不可访问",
+      findings: [{ severity: "critical", category: "ops", title: "kerfcheck.com 返回 502" }],
+      notifyChief: true,
+    },
+    { ...ctx, agent: { id: "live-ops-agent", workspaceId: "w" } },
+  );
+  const newToChief = sent.slice(beforeCount).filter((m) => m.to === "chief");
+  assert.equal(newToChief.length, 1);
+  assert.match(newToChief[0].text, /kerfcheck\.com 返回 502/);
+
+  // 3. Direct push notification on FAILED schedule run, even when no Chief is active.
+  if (process.platform !== "win32") {
+    const binDir = mkdtempSync(join(tmpdir(), "ct-paseo-bin-"));
+    const prevPath = process.env.PATH ?? "";
+    const detailJson = JSON.stringify({
+      id: "sched-auth-fail",
+      name: "blue-discovery-12h",
+      status: "active",
+      target: { type: "new-agent", config: { cwd: home } },
+      runs: [
+        {
+          id: "run-auth-1",
+          status: "failed",
+          startedAt: new Date().toISOString(),
+          endedAt: new Date().toISOString(),
+          error: "Authentication required",
+        },
+      ],
+    });
+    const stubPath = join(binDir, "paseo");
+    writeFileSync(
+      stubPath,
+      `#!/bin/sh\nif [ "$2" = "ls" ]; then\n  printf '%s' '[{"id":"sched-auth-fail"}]'\nelse\n  printf '%s' '${detailJson.replace(/'/g, "'\\''")}'\nfi\n`,
+      { mode: 0o755 },
+    );
+    process.env.PATH = `${binDir}:${prevPath}`;
+    t.after(() => {
+      process.env.PATH = prevPath;
+      rmSync(binDir, { recursive: true, force: true });
+    });
+    await rpc({ op: "off", agentId: "chief" });
+    const pushBefore = pushed.length;
+    await rpc({ op: "sync_schedules" });
+    const failPush = pushed.slice(pushBefore);
+    assert.equal(failPush.length, 1);
+    assert.match(failPush[0].title, /定时任务运行失败 · blue-discovery-12h/);
+    assert.match(failPush[0].body, /Authentication required/);
+    // Second sync for the same failed run does not spam duplicate push notifications.
+    await rpc({ op: "sync_schedules" });
+    assert.equal(pushed.slice(pushBefore).length, 1);
+  }
 });

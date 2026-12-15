@@ -9,7 +9,7 @@ import {
   type ScheduleReport,
   type State,
 } from "../shared/contracts";
-import { isIssueVerdict } from "./schedules";
+import { isIssueVerdict, resolveRunFailure } from "./schedules";
 import {
   assertDispatchAllowed,
   classifyReport,
@@ -536,7 +536,12 @@ export function apply(
             },
       );
       const known = s.schedules.find((x) => x.scheduleId === scheduleId);
-      const deduped = dedupeFindings(known?.seen, normalizedFindings, runId, now);
+      const deduped = dedupeFindings(
+        resolveRunFailure(known?.seen, now),
+        normalizedFindings,
+        runId,
+        now,
+      );
       if (known) known.seen = deduped.seen;
       // A patrol may close what it verified as resolved, by the title the ledger gave it.
       const reportedNow = new Set(normalizedFindings.map((f) => titleKey(f.title)));
@@ -560,6 +565,14 @@ export function apply(
           }
           for (const f of sc?.lastReport?.findings ?? [])
             if (titleKey(f.title) === key && f.status === "open") f.status = "resolved";
+          if (
+            sc?.lastReport &&
+            sc.lastReport.findings.length > 0 &&
+            sc.lastReport.findings.every(
+              (f) => f.status === "resolved" || f.status === "dismissed",
+            )
+          )
+            sc.lastReport.acked = true;
         }
         if (!matched)
           throw Error(
@@ -580,8 +593,11 @@ export function apply(
         });
       }
       pruneInsights(s);
+      const applyContractFilter =
+        (known?.kind ?? "patrol") !== "job" &&
+        liveContracts(s).some((c) => c.locked);
       const classified = classifyReport(
-        s.contracts.some((c) => c.locked),
+        applyContractFilter,
         d.verdict,
         deduped.findings,
       );
@@ -609,6 +625,7 @@ export function apply(
           scheduleId,
           name: scheduleId,
           tier: "liveness",
+          kind: "patrol",
           cron: "",
           timezone: "Asia/Shanghai",
           provider: "",
@@ -630,11 +647,12 @@ export function apply(
         const target = s.schedules.find((x) => x.scheduleId === d.scheduleId);
         if (!target) throw Error("未知定时计划：" + d.scheduleId);
         if (target.lastReport) target.lastReport.acked = true;
-      } else if (d.action === "update" && (d.notifyPolicy || d.tier)) {
+      } else if (d.action === "update" && (d.notifyPolicy || d.tier || d.kind)) {
         const target = s.schedules.find((x) => x.scheduleId === d.scheduleId);
         if (target) {
           if (d.notifyPolicy) target.notifyPolicy = d.notifyPolicy;
           if (d.tier) target.tier = d.tier;
+          if (d.kind) target.kind = d.kind;
         }
       } else if (d.action === "delete") {
         s.schedules = s.schedules.filter((x) => x.scheduleId !== d.scheduleId);
@@ -702,6 +720,20 @@ export function apply(
           if (d.status === "resolved") {
             entry.evidence = "用户在总控台标记为已解决";
             entry.closedAtUtc = now;
+          }
+        }
+        if (target?.lastReport && target.lastReport.findings.length > 0) {
+          if (
+            target.lastReport.findings.every(
+              (x) => x.status === "resolved" || x.status === "dismissed",
+            )
+          ) {
+            target.lastReport.acked = true;
+          } else if (
+            d.status === "open" &&
+            isIssueVerdict(target.lastReport.verdict)
+          ) {
+            target.lastReport.acked = false;
           }
         }
       } else if (d.action === "delete_finding") {
@@ -936,6 +968,15 @@ export function instructions(
   if (opts?.scheduleId) {
     const sched = s.schedules.find((x) => x.scheduleId === opts.scheduleId);
     const label = sched?.name ? `${sched.name} (${opts.scheduleId})` : opts.scheduleId;
+    if (sched?.kind === "job") {
+      return [
+        `你是本项目的【定时流水线任务 Agent】（计划：${label}）。`,
+        "- 你属于计划内的有状态自动化任务（非只读巡检）：请严格按本次任务 Prompt 规定的写入白名单、交接文件、台账更新与清理步骤执行，不要误套只读巡检约束而跳过规定落盘或清理。",
+        "- 无需调用 ct_register_worker（除非任务 Prompt 明确要求申请独占写代码租约）；严禁越出任务 Prompt 允许的写入范围。",
+        "- 完成后请调用 ct_submit_report 提交结构化 JSON 结论（verdict、人话 summary、findings 对象数组与可选 reportPath）；如有值得用户改变决定的重要发现，也可附带最多 2 条 insights（说人话，不出现内部 ID、提交哈希、反引号或工具名）。",
+        ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
+      ].join("\n");
+    }
     return [
       `你是本项目的【定时巡检/审计 Agent】（计划：${label}）。`,
       "- 你属于定时只读/巡检任务，无需调用 ct_register_worker 登记独占租约。",
@@ -1049,9 +1090,9 @@ export function instructions(
   ].join("\n");
 }
 
-/** What a reviewer may raise, derived from the locked contracts rather than from taste. */
+/** What a reviewer may raise, derived from the live locked contracts rather than from taste. */
 function reviewScope(s: State) {
-  const locked = s.contracts.filter((x) => x.locked);
+  const locked = liveContracts(s).filter((x) => x.locked);
   if (!locked.length) return [];
   return [
     "- 审查范围由契约决定：每条发现必须填 threatens（goal=目标没达成 / claim=声称不属实 / boundary=契约写明的用户按写明的方式使用会出问题 / redline=触碰红线 / none=其他）与 reach（谁、以什么方式会走到）。",
@@ -1171,6 +1212,7 @@ export function compactStatus(
   const scheduleSummaries = s.schedules.map((sc) => ({
     scheduleId: sc.scheduleId,
     name: sc.name,
+    kind: sc.kind,
     status: sc.status,
     cron: sc.cron,
     notifyPolicy: sc.notifyPolicy,
