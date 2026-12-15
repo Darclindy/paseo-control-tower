@@ -27,6 +27,7 @@ import {
   type FindingStatus,
   type NotifyPolicy,
   type ScheduleFinding,
+  type ScheduleKind,
   type ScheduleRecord,
   type ScheduleTier,
   type ScheduleVerdict,
@@ -98,8 +99,10 @@ function policyLabel(p: NotifyPolicy) {
       : "异常提醒大管家";
 }
 
-function tierMeta(_tier: ScheduleTier | undefined, colors: Colors) {
-  return { label: "巡检", color: colors.foregroundMuted, icon: "Activity" as const };
+function kindMeta(kind: ScheduleKind | undefined, colors: Colors) {
+  return kind === "job"
+    ? { label: "定时任务", color: colors.accent, icon: "Wrench" as const }
+    : { label: "只读巡检", color: colors.foregroundMuted, icon: "Activity" as const };
 }
 
 const SCHEDULE_PRESETS: {
@@ -639,7 +642,7 @@ function ScheduleCard({
   onDeleteFinding: (findingId: string) => void;
 }) {
   const rep = schedule.lastReport;
-  const tm = tierMeta(schedule.tier, colors);
+  const tm = kindMeta(schedule.kind, colors);
   const vm = rep ? verdictMeta(rep.verdict, colors) : null;
   const hasIssue = Boolean(rep && isScheduleIssue(rep.verdict));
   const needsAck = Boolean(rep && hasIssue && !rep.acked);
@@ -1098,6 +1101,7 @@ export function TowerBoard({
   const [fields, setFields] = useState<Record<string, string>>({});
   const [schedulePolicy, setSchedulePolicy] = useState<NotifyPolicy>("on_issue");
   const [scheduleTier, setScheduleTier] = useState<ScheduleTier>("liveness");
+  const [scheduleKind, setScheduleKind] = useState<ScheduleKind>("patrol");
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(
     null,
   );
@@ -1428,6 +1432,7 @@ export function TowerBoard({
                 onPress={() => {
                   setEditingScheduleId(null);
                   setScheduleTier("liveness");
+                  setScheduleKind("patrol");
                   setSchedulePolicy("on_issue");
                   openModal("schedule", {
                     timezone: "Asia/Shanghai",
@@ -1476,6 +1481,7 @@ export function TowerBoard({
               onEdit={() => {
                 setEditingScheduleId(sc.scheduleId);
                 setScheduleTier(sc.tier ?? "liveness");
+                setScheduleKind(sc.kind ?? "patrol");
                 setSchedulePolicy(sc.notifyPolicy);
                 openModal("schedule", {
                   name: sc.name,
@@ -2472,6 +2478,48 @@ export function TowerBoard({
       >
         <Modal.Content>
           <View style={{ gap: 6 }}>
+            <Text
+              style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}
+            >
+              运行类型
+            </Text>
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              {(
+                [
+                  ["patrol", "只读巡检（自动去重 + 契约过滤）"],
+                  ["job", "定时任务（允许按 Prompt 白名单写入）"],
+                ] as const
+              ).map(([k, label]) => {
+                const selected = scheduleKind === k;
+                return (
+                  <Pressable
+                    key={k}
+                    accessibilityRole="button"
+                    onPress={() => setScheduleKind(k)}
+                    style={{
+                      flex: 1,
+                      paddingVertical: 7,
+                      paddingHorizontal: 8,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: selected ? c.accent : c.border,
+                      backgroundColor: selected ? c.surface2 : c.surface0,
+                      alignItems: "center",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: selected ? c.accent : c.foregroundMuted,
+                        fontSize: 12,
+                        fontWeight: selected ? "700" : "500",
+                      }}
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
             <View
               style={{
                 flexDirection: "row",
@@ -2488,9 +2536,11 @@ export function TowerBoard({
                   flex: 1,
                 }}
               >
-                只读巡检；发现由总控台按历史去重后再通知大管家
+                {scheduleKind === "job"
+                  ? "有状态定时流水线：总控台不注入只读覆盖，按 Prompt 白名单执行并支持 ct_submit_report 汇报"
+                  : "只读巡检：总控台注入只读约束与历史记忆，发现按历史去重后再通知大管家"}
               </Text>
-              {!editingScheduleId && (
+              {!editingScheduleId && scheduleKind === "patrol" && (
                 <ActionButton
                   icon="Sparkles"
                   label="套用模板"
@@ -2622,6 +2672,7 @@ export function TowerBoard({
                         scheduleId: editingScheduleId,
                         name: fields.name,
                         tier: scheduleTier,
+                        kind: scheduleKind,
                         cron: fields.cron,
                         timezone: fields.timezone || "Asia/Shanghai",
                         ...(fields.provider?.trim()
@@ -2641,6 +2692,7 @@ export function TowerBoard({
                         action: "create",
                         name: fields.name,
                         tier: scheduleTier,
+                        kind: scheduleKind,
                         cron: fields.cron,
                         timezone: fields.timezone || "Asia/Shanghai",
                         ...(fields.provider?.trim()

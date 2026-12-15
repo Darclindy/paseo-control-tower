@@ -27,6 +27,7 @@ import {
   draftText,
   dedupeFindings,
   insightText,
+  liveContracts,
   providerFamily,
   recheckBrief,
   workerBrief,
@@ -65,10 +66,14 @@ import {
   cliControlSchedule,
   cliCreateSchedule,
   cliUpdateSchedule,
+  fetchAllSchedules,
   fetchProjectSchedules,
+  filterSchedulesForRoot,
   formatScheduleAlert,
   mergeScheduleRecord,
+  resolveRunFailure,
   shouldNotifyChief,
+  type RawScheduleDetail,
 } from "./server/schedules";
 
 function normRoot(p: string) {
@@ -160,8 +165,9 @@ export default function contribute(server: PluginServerContext) {
 
   async function syncProjectSchedules(
     scopeId: string,
-    paseo: PluginHandlerContext["paseo"],
+    paseo: PluginHandlerContext["paseo"] | undefined,
     rootOverride?: string,
+    preloaded?: RawScheduleDetail[],
   ) {
     if (syncingSchedules.has(scopeId)) return store.read(scopeId);
     const current = store.read(scopeId);
@@ -169,12 +175,22 @@ export default function contribute(server: PluginServerContext) {
     if (!root) return current;
     syncingSchedules.add(scopeId);
     try {
-      const details = await fetchProjectSchedules(root, home);
+      const details =
+        preloaded !== undefined
+          ? filterSchedulesForRoot(preloaded, root)
+          : await fetchProjectSchedules(root, home);
       const notifications: Array<{
         chiefAgentId: string;
         message: string;
       }> = [];
+      const userNotifications: Array<{
+        title: string;
+        body: string;
+        key: string;
+        open?: { type: "agent"; agentId: string };
+      }> = [];
       const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
       const updated = store.update(scopeId, (s) => {
         if (!s.root && root) s.root = root;
         const prevMap = new Map(s.schedules.map((sc) => [sc.scheduleId, sc]));
@@ -184,11 +200,15 @@ export default function contribute(server: PluginServerContext) {
           merged.seen = prev?.seen;
           const rep = merged.lastReport;
           if (rep?.runId && rep.runId !== prev?.lastReport?.runId) {
+            const baseSeen =
+              rep.verdict !== "FAILED" && rep.status !== "failed"
+                ? resolveRunFailure(prev?.seen, nowIso)
+                : prev?.seen;
             const deduped = dedupeFindings(
-              prev?.seen,
+              baseSeen,
               rep.findings,
               rep.runId,
-              new Date(nowMs).toISOString(),
+              nowIso,
             );
             rep.findings = deduped.findings;
             merged.seen = deduped.seen;
@@ -200,25 +220,50 @@ export default function contribute(server: PluginServerContext) {
             if (isHistoricalFirstDiscovery) {
               // Avoid spamming Chief on first sync of older runs; still visible in panel.
               merged.lastNotifiedRunId = rep.runId;
-            } else if (
-              s.chief &&
-              shouldNotifyChief(merged.notifyPolicy, rep.verdict) &&
-              // Nothing new and nothing newly persistent: stays in the panel only.
-              (!rep.findings.length || worthWaking(rep.findings))
-            ) {
-              merged.lastNotifiedRunId = rep.runId;
-              notifications.push({
-                chiefAgentId: s.chief.agentId,
-                message: formatScheduleAlert({
-                  name: merged.name || merged.scheduleId,
-                  tier: merged.tier,
-                  verdict: rep.verdict,
-                  summary: rep.summary,
-                  findings: rep.findings,
-                  reportPath: rep.reportPath,
-                  error: rep.error,
-                }),
-              });
+            } else {
+              const isFailure = rep.verdict === "FAILED";
+              const failureTransition =
+                isFailure &&
+                (prev?.lastReport?.verdict !== "FAILED" ||
+                  (prev?.lastReport?.error ?? "") !== (rep.error ?? ""));
+              const shouldWake =
+                !rep.findings.length ||
+                worthWaking(rep.findings) ||
+                failureTransition;
+              let notified = false;
+              if (isFailure && merged.notifyPolicy !== "off" && shouldWake) {
+                userNotifications.push({
+                  title: `定时任务运行失败 · ${merged.name || merged.scheduleId}`,
+                  body: (rep.error || rep.summary || "定时任务执行失败").slice(0, 200),
+                  key: `schedule-failed:${scopeId}:${merged.scheduleId}:${rep.runId}`,
+                  ...(s.chief
+                    ? { open: { type: "agent" as const, agentId: s.chief.agentId } }
+                    : {}),
+                });
+                notified = true;
+              }
+              if (
+                s.chief &&
+                paseo &&
+                shouldNotifyChief(merged.notifyPolicy, rep.verdict) &&
+                shouldWake
+              ) {
+                notifications.push({
+                  chiefAgentId: s.chief.agentId,
+                  message: formatScheduleAlert({
+                    name: merged.name || merged.scheduleId,
+                    tier: merged.tier,
+                    kind: merged.kind,
+                    verdict: rep.verdict,
+                    summary: rep.summary,
+                    findings: rep.findings,
+                    reportPath: rep.reportPath,
+                    error: rep.error,
+                  }),
+                });
+                notified = true;
+              }
+              if (notified) merged.lastNotifiedRunId = rep.runId;
             }
           }
           return merged;
@@ -236,13 +281,22 @@ export default function contribute(server: PluginServerContext) {
         }
         s.schedules = nextList;
       });
-      for (const n of notifications) {
+      for (const u of userNotifications) {
         try {
-          await paseo.agents
-            .ref(n.chiefAgentId)
-            .send(n.message, { activeTurnBehavior: "queue" });
+          await server.notifications.send(u);
         } catch (e) {
-          console.warn("Control Tower schedule notify chief", e);
+          console.warn("Control Tower schedule failure notification", e);
+        }
+      }
+      if (paseo) {
+        for (const n of notifications) {
+          try {
+            await paseo.agents
+              .ref(n.chiefAgentId)
+              .send(n.message, { activeTurnBehavior: "queue" });
+          } catch (e) {
+            console.warn("Control Tower schedule notify chief", e);
+          }
         }
       }
       return updated;
@@ -270,13 +324,13 @@ export default function contribute(server: PluginServerContext) {
       return { ok: true, output: (r.stdout + r.stderr).trim().slice(-1500) };
     } catch (e) {
       const err = e as { stdout?: string; stderr?: string; message?: string };
+      const out = [err.stdout, err.stderr]
+        .map((v) => v?.trim())
+        .filter(Boolean)
+        .join("\n");
       return {
         ok: false,
-        output: [err.stdout, err.stderr, err.message]
-          .filter(Boolean)
-          .join("\n")
-          .trim()
-          .slice(-1500),
+        output: (out || err.message || "").trim().slice(-1500),
       };
     }
   }
@@ -544,6 +598,7 @@ export default function contribute(server: PluginServerContext) {
             scheduleId: createdId,
             name: d.name,
             tier: d.tier,
+            kind: d.kind,
             cron: d.cron,
             timezone: d.timezone,
             provider: d.provider ?? "",
@@ -568,7 +623,7 @@ export default function contribute(server: PluginServerContext) {
           provider: d.provider,
           prompt: d.prompt,
         });
-        if (d.notifyPolicy || d.tier) {
+        if (d.notifyPolicy || d.tier || d.kind) {
           store.update(scopeId, (s) => apply(s, a, cfg));
         }
         const synced = await syncProjectSchedules(scopeId, paseo, rootDir);
@@ -1260,7 +1315,9 @@ export default function contribute(server: PluginServerContext) {
       const sid = d.scheduleId ?? schedMeta?.scheduleId ?? "manual-audit";
       const sched = state.schedules.find((x) => x.scheduleId === sid);
       const rep = sched?.lastReport;
-      const contractMode = state.contracts.some((c) => c.locked);
+      const contractMode =
+        (sched?.kind ?? "patrol") !== "job" &&
+        liveContracts(state).some((c) => c.locked);
       const blocking = rep?.findings.filter((f) => f.blocking) ?? [];
       const effectiveVerdict = rep?.verdict ?? d.verdict;
       // Under a contract, observations are archived and never wake the Chief.
@@ -1291,6 +1348,7 @@ export default function contribute(server: PluginServerContext) {
               formatScheduleAlert({
                 name: sched?.name || sid,
                 tier: sched?.tier,
+                kind: sched?.kind,
                 verdict: effectiveVerdict,
                 summary: d.summary,
                 findings: contractMode ? blocking : rep.findings,
@@ -1487,18 +1545,33 @@ export default function contribute(server: PluginServerContext) {
 
   function readOverviewStates(): State[] {
     const allStates = store.all();
+    const normReviews = normRoot(reviewsDir);
     const projectRoots = new Set(
       allStates
         .filter((s) => s.workspaceId.startsWith("project:") && s.root)
         .map((s) => normRoot(s.root)),
     );
     return allStates
-      .filter(
-        (s) =>
+      .filter((s) => {
+        // Drop empty orphan review-checkout states left over from detached reviewer dirs.
+        if (
+          s.root &&
+          (normRoot(s.root) === normReviews ||
+            normRoot(s.root).startsWith(normReviews + "/")) &&
+          !s.chief &&
+          !s.contracts.length &&
+          !s.workers.length &&
+          !s.schedules.length &&
+          !s.sentinels.length
+        ) {
+          return false;
+        }
+        return (
           s.workspaceId.startsWith("project:") ||
           !s.root ||
-          !projectRoots.has(normRoot(s.root)),
-      )
+          !projectRoots.has(normRoot(s.root))
+        );
+      })
       .sort((a, b) => {
         const ac = a.chief ? 1 : 0;
         const bc = b.chief ? 1 : 0;
@@ -1798,6 +1871,11 @@ export default function contribute(server: PluginServerContext) {
           .filter((s) => s.workspaceId.startsWith("project:") && s.root)
           .map((s) => normRoot(s.root)),
       );
+      const scheduleTargets: Array<{
+        workspaceId: string;
+        root: string;
+        paseo: PluginHandlerContext["paseo"] | undefined;
+      }> = [];
 
       for (const s of allStates) {
         // Skip legacy workspace files superseded by a migrated project scope.
@@ -1969,9 +2047,12 @@ export default function contribute(server: PluginServerContext) {
             console.warn("Control Tower repo hygiene", s.root, e);
           }
         }
-        if (paseo && scanTick % 2 === 1) {
-          await syncProjectSchedules(s.workspaceId, paseo, s.root);
-          if (closed) return;
+        if (scanTick % 2 === 1) {
+          scheduleTargets.push({
+            workspaceId: s.workspaceId,
+            root: s.root,
+            paseo,
+          });
         }
         const pathsToWatch = effectiveAuditPaths(s, cfg.auditPaths);
         for (const path of pathsToWatch) {
@@ -2018,6 +2099,24 @@ export default function contribute(server: PluginServerContext) {
             if ((e as NodeJS.ErrnoException).code !== "ENOENT")
               console.error("Audit", path, e);
           }
+        }
+      }
+      // Sync schedules after urgent Worker/sentinel checks, fetching host schedules once per tick.
+      if (scheduleTargets.length && !closed) {
+        try {
+          const allSchedules = await fetchAllSchedules(home);
+          if (closed) return;
+          for (const target of scheduleTargets) {
+            await syncProjectSchedules(
+              target.workspaceId,
+              target.paseo,
+              target.root,
+              allSchedules,
+            );
+            if (closed) return;
+          }
+        } catch (e) {
+          console.warn("Control Tower schedule list", e);
         }
       }
     } catch (e) {

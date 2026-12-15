@@ -289,6 +289,8 @@ export type NotifyPolicy = z.infer<typeof notifyPolicySchema>;
 
 export const scheduleTierSchema = z.enum(["liveness", "quality", "meta"]);
 export type ScheduleTier = z.infer<typeof scheduleTierSchema>;
+export const scheduleKindSchema = z.enum(["patrol", "job"]);
+export type ScheduleKind = z.infer<typeof scheduleKindSchema>;
 
 export const findingSeveritySchema = z.enum(["critical", "warning", "info"]);
 export type FindingSeverity = z.infer<typeof findingSeveritySchema>;
@@ -373,6 +375,9 @@ export const scheduleRecordSchema = z.object({
   scheduleId: str,
   name: z.string().default(""),
   tier: scheduleTierSchema.default("liveness"),
+  // patrol: read-only audit/patrol with ledger memory & contract review filter.
+  // job: stateful scheduled workflow allowed to follow its prompt's own write allowlist.
+  kind: scheduleKindSchema.default("patrol"),
   cron: z.string().default(""),
   timezone: z.string().default("Asia/Shanghai"),
   provider: z.string().default(""),
@@ -738,6 +743,7 @@ export const actionSchema = z.discriminatedUnion("op", [
         action: z.literal("create"),
         name: str,
         tier: scheduleTierSchema.default("liveness"),
+        kind: scheduleKindSchema.default("patrol"),
         cron: str,
         timezone: str.default("Asia/Shanghai"),
         provider: z.string().trim().optional(),
@@ -749,6 +755,7 @@ export const actionSchema = z.discriminatedUnion("op", [
         scheduleId: str,
         name: str.optional(),
         tier: scheduleTierSchema.optional(),
+        kind: scheduleKindSchema.optional(),
         cron: str.optional(),
         timezone: str.optional(),
         provider: z.string().trim().optional(),
