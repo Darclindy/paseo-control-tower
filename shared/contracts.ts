@@ -894,6 +894,8 @@ export const stateSchema = z.object({
         noteLength: z.number().int().nonnegative().default(0),
         createdAtUtc: str,
         verdictId: z.string().nullable().default(null),
+        // Set when the reviewer session died or was archived before submitting a verdict.
+        closedReason: z.string().nullable().optional(),
         // The reviewer's own checkout of the commit under review; removed once it is done.
         worktree: z.string().nullable().default(null),
         // The Paseo workspace made for the checkout, inside the project; archived with it.

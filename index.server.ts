@@ -47,6 +47,7 @@ import {
   defaultRemoteBranch,
   fetchRemote,
   inspectRepo,
+  isCommitMerged,
   remoteBaseRef,
   removeReviewCheckout,
   resolveCommit,
@@ -1275,6 +1276,23 @@ export default function contribute(server: PluginServerContext) {
           }
         }
         if (!autoFixed) {
+          let unmergedHint = "";
+          if (
+            v.overall === "PASS" &&
+            c?.locked?.kind !== "study" &&
+            v.subject.commit
+          ) {
+            const rootDir = state.root || resolvedRoot;
+            const merged = rootDir
+              ? await isCommitMerged(rootDir, v.subject.commit)
+              : null;
+            if (merged === false) {
+              const wt = state.workers
+                .filter((w) => w.track === v.track && w.status === "closed")
+                .at(-1)?.worktree;
+              unmergedHint = `📌 提交 ${v.subject.commit.slice(0, 12)} 尚未合入主干${wt ? `（工作区 ${wt}）` : ""}，请尽快合入并清理工作区。`;
+            }
+          }
           if (state.chief) {
             const chiefRef = paseo.agents.ref(state.chief.agentId);
             try {
@@ -1298,6 +1316,7 @@ export default function contribute(server: PluginServerContext) {
                   c?.archivedAtUtc
                     ? "该轨道已通过验收，契约已自动归档，不再出现在你的台账里；这条轨道上若有新需求，请起草新一版契约。"
                     : "",
+                  unmergedHint,
                 ]
                   .filter(Boolean)
                   .join("\n"),
@@ -2091,6 +2110,51 @@ export default function contribute(server: PluginServerContext) {
               console.warn("Worker liveness check", w.agentId, e);
             }
           }
+          // Reviewer liveness watcher: detect dead/archived reviewers before they stall a track or leak checkouts.
+          for (const r of s.reviewers.filter((x) => !x.verdictId && !x.closedReason)) {
+            if (closed) return;
+            try {
+              const info = await paseo.agents.ref(r.agentId).refresh();
+              let reason: string | null = null;
+              if (!info) reason = "找不到对应会话";
+              else if (info.agent.archivedAt) reason = "会话已归档";
+              else if (info.agent.status === "closed" || info.agent.status === "error")
+                reason = `会话状态为 ${info.agent.status}`;
+              if (!reason) continue;
+              if (r.worktree && s.root) {
+                try {
+                  await removeReviewCheckout(s.root, r.worktree);
+                } catch (e) {
+                  console.warn("Control Tower dead reviewer checkout cleanup", r.worktree, e);
+                }
+              }
+              try {
+                await archiveReviewWorkspace(paseo, r);
+              } catch (e) {
+                console.warn("Control Tower dead reviewer workspace cleanup", r.agentId, e);
+              }
+              const updated = store.update(s.workspaceId, (x) => {
+                for (const seat of x.reviewers) {
+                  if (seat.agentId === r.agentId && !seat.verdictId && !seat.closedReason) {
+                    seat.closedReason = reason;
+                    seat.worktree = null;
+                    seat.tidied = true;
+                  }
+                }
+              });
+              reviewerScope.delete(r.agentId);
+              if (updated.chief) {
+                await paseo.agents
+                  .ref(updated.chief.agentId)
+                  .send(
+                    `⚠️ 独立审查者异常结束 [${r.track}]（agentId=${r.agentId}，第 ${r.round} 轮）：${reason}，尚未提交判决。已清理审查检出目录，请重新调用 ct_request_review 派出审查者。`,
+                    { activeTurnBehavior: "queue" },
+                  );
+              }
+            } catch (e) {
+              console.warn("Reviewer liveness check", r.agentId, e);
+            }
+          }
         }
 
         if (!s.root) continue;
@@ -2108,7 +2172,9 @@ export default function contribute(server: PluginServerContext) {
         // Reviews from before workspaces were filed under the project: their checkout is already
         // gone, but the stray workspace named after its id is still in the sidebar.
         if (paseo)
-          for (const r of s.reviewers.filter((x) => !x.worktree && !x.tidied && x.verdictId)) {
+          for (const r of s.reviewers.filter(
+            (x) => !x.worktree && !x.tidied && (x.verdictId || x.closedReason),
+          )) {
             try {
               await archiveReviewWorkspace(paseo, r);
             } catch (e) {

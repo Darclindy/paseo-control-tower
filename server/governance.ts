@@ -880,7 +880,7 @@ export function recheckBrief(
     passed.length
       ? `2. 上次已通过的证据（${passed.join("、")}）：先判断这次的改动有没有波及它。没有波及就不要重跑，也不要在 criteria 里填它，总控台会沿用上次的结果；有波及才重新检验并填写。`
       : "",
-    "3. 红线和你认为新出现的问题照常报告。你已有的数据、环境和对项目的理解都可以继续用。",
+    "3. 复验轮只对三类问题判阻断：① 上轮未通过项仍未解决；② 本次 git diff 新引入的回归；③ 红线违规。首轮本就存在、此前未提出的生僻边角记为 threatens=none 观察项，不要在复验轮无限追加新阻断。你已有的数据、环境和对项目的理解都可以继续用。",
     ...basesText(o.bases, "reviewer"),
     ...handoverText(o.handover),
     "",
@@ -1001,8 +1001,9 @@ export function shouldAutoReview(
   if (!w.deliveredCommit) return false;
   const c = contractOf(s, w.track);
   if (!c?.locked || c.archivedAtUtc || c.halted) return false;
-  // Do not double-dispatch if a reviewer is already active on this track.
-  if (s.reviewers.some((r) => r.track === w.track && !r.verdictId)) return false;
+  // Do not double-dispatch if an active reviewer is already open on this track.
+  if (s.reviewers.some((r) => r.track === w.track && !r.verdictId && !r.closedReason))
+    return false;
   return true;
 }
 

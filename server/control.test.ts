@@ -49,6 +49,7 @@ import {
   canFastForward,
   changeSize,
   inspectRepo,
+  isCommitMerged,
   remoteBaseRef,
   removeReviewCheckout,
   reviewCheckout,
@@ -2705,7 +2706,16 @@ test("auto-lock makes the Chief's draft binding at once, except after a failed v
   draft();
   const c = s.contracts[0];
   assert.deepEqual([Boolean(c.locked), c.draft, c.revision, c.autoLocked], [true, null, 1, true]);
+  // In autoLock mode, contractRequest stays open so the Chief can split into parallel small contracts,
+  // then closes as soon as the first Worker is registered on an auto-locked track.
+  draft({ track: "t-split" });
+  assert.equal(s.contracts.length, 2);
+  act(s, {
+    op: "register_worker",
+    data: { agentId: "w-auto", track: "t", goal: "落地", worktree: "wt/t", leases: ["src/t.ts"] },
+  });
   assert.equal(s.contractRequest, null);
+  assert.throws(() => draft({ track: "t-late" }), /契约流程只由用户发起/);
   assert.match(instructions(s, s.chief!.agentId), /已开启自动锁定[\s\S]*验收未通过之后的修订仍需用户亲自/);
   // A revision before any failure also takes effect; the old version stays in the history.
   draft({ goal: "让排序更贴近真实热度（含长尾）" });
@@ -4026,4 +4036,118 @@ test("plugin-brokered Worker <-> Reviewer loop runs round 1 review and fix inter
     "Round 2 FAIL exceeding autoFixRounds must wake Chief",
   );
   assert.equal(notifications.length, 1);
+});
+
+test("recheckBrief stops moving goalposts, dead reviewers unblock auto-review, decisions scope/compact, and isCommitMerged detects unmerged branches", async (t) => {
+  // 1. recheckBrief explicitly scopes blocking findings on re-check rounds.
+  const s = chief();
+  act(s, { op: "edit_contract", track: "rc", fields });
+  act(s, { op: "lock_contract", track: "rc" });
+  const v = verdictSchema.parse({
+    verdictId: "v-rc",
+    track: "rc",
+    revision: 1,
+    attempt: 1,
+    kind: "acceptance",
+    reviewerAgentId: "rev-rc",
+    reviewerProvider: "claude/opus",
+    subject: { commit: "1111111" },
+    criteria: [{ evidenceId: "E1", text: "ok", result: "fail", measured: "x" }],
+    findings: [],
+    summary: "fail",
+    overall: "FAIL",
+    reasons: ["E1 未达成"],
+    submittedAtUtc: "2026-12-16T00:00:00Z",
+  });
+  const rb = recheckBrief(s.contracts[0], v, { sha: "2222222", round: 2, checkout: true });
+  assert.match(rb, /复验轮只对三类问题判阻断/);
+  assert.match(rb, /不要在复验轮无限追加新阻断/);
+
+  // 2. A dead reviewer seat (closedReason set) does not block shouldAutoReview.
+  const wClosed = {
+    workerId: "w-rc",
+    agentId: "wa-rc",
+    track: "rc",
+    goal: "done",
+    worktree: "/tmp/wt",
+    workspaceId: "ws",
+    provider: "codex/gpt-5.4",
+    leases: ["a.ts"],
+    status: "closed" as const,
+    startedAtUtc: "2026-12-16T00:00:00Z",
+    endedAtUtc: "2026-12-16T00:05:00Z",
+    summary: "done",
+    briefed: true,
+    deliveredCommit: "2222222",
+  };
+  s.workers.push(wClosed);
+  s.reviewers.push({
+    agentId: "rev-dead",
+    track: "rc",
+    revision: 1,
+    kind: "acceptance",
+    provider: "claude/opus",
+    commit: "2222222",
+    noteLength: 0,
+    createdAtUtc: "2026-12-16T00:06:00Z",
+    verdictId: null,
+    worktree: null,
+    workspaceId: null,
+    tidied: false,
+    previousVerdictId: null,
+    round: 1,
+  });
+  assert.equal(shouldAutoReview(s, wClosed), false);
+  s.reviewers[0].closedReason = "会话已归档";
+  assert.equal(shouldAutoReview(s, wClosed), true);
+
+  // 3. compactStatus scopes decisions for Workers and compacts (>10) for Chief.
+  for (let i = 1; i <= 12; i++) {
+    act(s, {
+      op: "add_decision",
+      data: {
+        track: i === 1 ? "global" : i === 2 ? "track-a" : `other-${i}`,
+        verdict: `详细结论 ${i}`,
+        evidence: `证据 ${i}`,
+        ban: `禁令 ${i}`,
+      },
+    });
+  }
+  act(s, {
+    op: "register_worker",
+    data: { agentId: "w-scoped", track: "track-a", goal: "g", worktree: "wt/a", leases: ["a.ts"] },
+  });
+  const chiefStatus = compactStatus(s, s.chief!.agentId, null, []);
+  assert.ok("decisions" in chiefStatus && !("chiefPreferences" in chiefStatus));
+  assert.equal(chiefStatus.decisions.length, 12);
+  assert.equal("verdict" in chiefStatus.decisions[0], false);
+  assert.equal(chiefStatus.decisions[0].ban, "禁令 1");
+
+  const workerStatus = compactStatus(s, "w-scoped", null, []);
+  assert.ok("decisions" in workerStatus);
+  assert.deepEqual(
+    workerStatus.decisions.map((d) => d.track).sort(),
+    ["global", "track-a"],
+  );
+
+  // 4. isCommitMerged detects unmerged feature commits vs merged commits.
+  const repo = mkdtempSync(join(tmpdir(), "ct-merge-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "-b", "main");
+  git("config", "user.email", "t@example.com");
+  git("config", "user.name", "t");
+  writeFileSync(join(repo, "f.txt"), "1\n");
+  git("add", ".");
+  git("commit", "-m", "init");
+  git("checkout", "-b", "feat/x");
+  writeFileSync(join(repo, "f.txt"), "2\n");
+  git("add", ".");
+  git("commit", "-m", "feat");
+  const featSha = git("rev-parse", "HEAD");
+  git("checkout", "main");
+  assert.equal(await isCommitMerged(repo, featSha), false);
+  git("merge", "--ff-only", "feat/x");
+  assert.equal(await isCommitMerged(repo, featSha), true);
 });

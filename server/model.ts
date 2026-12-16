@@ -205,6 +205,13 @@ export function apply(
         staleReason: null,
         lastObservedStatus: meta?.workerStatus ?? null,
       });
+      if (
+        s.autoLock &&
+        s.contractRequest &&
+        !s.contracts.some((c) => c.draft) &&
+        contractOf(s, d.track)?.autoLocked
+      )
+        s.contractRequest = null;
       return;
     }
     case "close_worker": {
@@ -283,7 +290,6 @@ export function apply(
       if (s.autoLock && meta?.callerAgentId && drafted && drafted.failStreak === 0) {
         lockContract(s, track, now, "自动锁定");
         drafted.autoLocked = true;
-        if (!s.contracts.some((c) => c.draft)) s.contractRequest = null;
       }
       return;
     }
@@ -1136,7 +1142,9 @@ export function instructions(
       .filter(Boolean)
       .join("\n");
   }
-  const seat = s.reviewers.find((r) => r.agentId === id && !r.verdictId);
+  const seat = s.reviewers.find(
+    (r) => r.agentId === id && !r.verdictId && !r.closedReason,
+  );
   if (seat) {
     const c = s.contracts.find((x) => x.track === seat.track);
     return [
@@ -1339,6 +1347,13 @@ export function compactStatus(
     };
   }
   const activeDecisions = s.decisions.filter((d) => d.status === "active");
+  const visibleDecisions =
+    self.role === "worker" && self.worker
+      ? activeDecisions.filter(
+          (d) => d.track === "global" || d.track === self.worker!.track,
+        )
+      : activeDecisions;
+  const compactDecisions = visibleDecisions.length > 10;
   return {
     self,
     root: s.root,
@@ -1412,18 +1427,22 @@ export function compactStatus(
     ).length,
     unackedAudits: s.auditFiles.filter((a) => a.unacked),
     trackedAuditsCount: s.auditFiles.length,
-    decisionsCount: activeDecisions.length,
+    decisionsCount: visibleDecisions.length,
     supersededDecisionsCount: s.decisions.filter(
       (d) => d.status === "superseded",
     ).length,
     proposedDecisionsCount: s.decisions.filter((d) => d.status === "proposed")
       .length,
-    decisions: activeDecisions.map((d) => ({
-      decisionId: d.decisionId,
-      track: d.track,
-      verdict: d.verdict,
-      ban: d.ban,
-    })),
+    decisions: visibleDecisions.map((d) =>
+      compactDecisions
+        ? { decisionId: d.decisionId, track: d.track, ban: d.ban }
+        : {
+            decisionId: d.decisionId,
+            track: d.track,
+            verdict: d.verdict,
+            ban: d.ban,
+          },
+    ),
     deniedCommandPatterns: s.deniedCommandPatterns,
   };
 }

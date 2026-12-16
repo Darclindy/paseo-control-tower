@@ -282,3 +282,25 @@ export async function changeSize(worktree: string, head: string) {
     return null;
   }
 }
+
+/** Whether a commit is already reachable from the default branch (or HEAD when there is no remote). */
+export async function isCommitMerged(
+  root: string,
+  commit: string,
+): Promise<boolean | null> {
+  const sha = commit.trim();
+  if (!root || !existsSync(root) || !sha || sha.startsWith("-")) return null;
+  try {
+    const target = (await defaultRemoteBranch(root)) || "HEAD";
+    const resolved = await git(root, ["rev-parse", "--verify", "--quiet", `${sha}^{commit}`]);
+    if (!resolved) return null;
+    try {
+      await git(root, ["merge-base", "--is-ancestor", resolved, target]);
+      return true;
+    } catch {
+      return false;
+    }
+  } catch {
+    return null;
+  }
+}
