@@ -144,7 +144,7 @@ function Editor({
           <SettingsCard>
             <SettingsRow
               label="个人偏好与环境约束（软性参考）"
-              hint="仅注入给本机所有项目的大管家，作为软性参考（不覆盖项目规范、安全红线和墓碑禁令）；可在各项目总控台再做项目级补充"
+              hint="仅注入给本机所有项目的大管家，作为软性参考（不覆盖项目规范、安全红线和墓碑禁令）"
             >
               <TextInput
                 multiline
@@ -191,8 +191,8 @@ function Editor({
         <SettingsSection title="审计监听与命令红线">
           <SettingsCard>
             <SettingsRow
-              label="全局默认审计监听路径"
-              hint="每行一条工作区相对路径，留空关闭；推荐优先在各项目「总控台」面板按项目单独配置"
+              label="审计监听路径"
+              hint="每行一条工作区相对路径，对所有项目生效；留空关闭"
             >
               <TextInput
                 multiline

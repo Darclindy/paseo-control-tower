@@ -427,7 +427,6 @@ export default function contribute(server: PluginServerContext) {
           candidates.find((s) => s.chief !== null) ??
           candidates.find(
             (s) =>
-              s.hypotheses.length ||
               s.decisions.length ||
               s.redAlerts.length ||
               s.workers.some((w) => w.status === "active"),
@@ -455,10 +454,6 @@ export default function contribute(server: PluginServerContext) {
       );
     }
     return { scopeId, root };
-  }
-
-  function effectiveAuditPaths(s: State, globalPaths: string[]) {
-    return Array.from(new Set([...globalPaths, ...s.auditPaths]));
   }
 
   const title = "👑 大管家 | Control Tower";
@@ -1516,9 +1511,6 @@ export default function contribute(server: PluginServerContext) {
       if (!t) throw Error("未知哨兵：" + id);
       return { state: await checkSentinel(scopeId, t, cfg) };
     }
-    if (actionToApply.op === "set_audit_paths") {
-      void scan();
-    }
     return {
       state,
       brief:
@@ -1652,7 +1644,7 @@ export default function contribute(server: PluginServerContext) {
       description: (
         {
           get_status:
-            "Read your own role/workerId (self), chief thresholds, active workers, open alerts, hypotheses, pending audits, and decisions. Pass verbose=true for full history.",
+            "Read your own role/workerId (self), chief thresholds, active workers, open alerts, pending audits, and decisions. Pass verbose=true for full history.",
           register_worker:
             "Register a write/exclusive-resource Worker (same project, including worktrees) and reserve exclusive leases. Read-only reviewers/auditors do NOT need to register.",
           close_worker:
@@ -1665,8 +1657,6 @@ export default function contribute(server: PluginServerContext) {
             "Chief only. Ask Control Tower to dispatch an independent reviewer for a track with a locked contract. Give the commit under review; the reviewer model is the contract's reviewer if set, else your provider, else the default from the settings (when reviewer and Worker must differ, the first of these that does is used); the plugin writes the reviewer's brief from the contract. note (max 300 chars) may only point at where to look. After a failed verdict, call it again with the fix commit: the same reviewer re-checks only what did not pass.",
           submit_verdict:
             "Only for the reviewer session Control Tower dispatched via ct_request_review. Submit the acceptance/challenge verdict against the locked contract: one entry per evidence id with pass/fail/not_tested, the measured result, and the do-nothing baseline where the evidence requires it. The plugin computes the overall verdict and shows it to the user verbatim.",
-          manage_hypothesis:
-            "Set or remove a primary track hypothesis and its falsification (kill) criteria.",
           manage_alert:
             "Open (optionally with a readable custom alertId) or resolve a governance red alert.",
           ack_audit:
@@ -1705,7 +1695,7 @@ export default function contribute(server: PluginServerContext) {
             result.state,
             ctx.agent.id,
             ctx.agent.workspaceId,
-            effectiveAuditPaths(result.state, cfg.auditPaths),
+            cfg.auditPaths,
             verbose,
             cfg.chiefPreferences,
           );
@@ -1835,7 +1825,7 @@ export default function contribute(server: PluginServerContext) {
             refresher(
               state,
               agent.id,
-              effectiveAuditPaths(state, cfg.auditPaths),
+              cfg.auditPaths,
               cfg.chiefPreferences,
             ),
             { activeTurnBehavior: "queue" },
@@ -2108,7 +2098,7 @@ export default function contribute(server: PluginServerContext) {
             paseo,
           });
         }
-        const pathsToWatch = effectiveAuditPaths(s, cfg.auditPaths);
+        const pathsToWatch = cfg.auditPaths;
         for (const path of pathsToWatch) {
           try {
             const a = await inspect(s.root, path);

@@ -74,12 +74,6 @@ const workerFields = {
   worktree: str,
   leases: z.array(str).min(1),
 };
-const hypothesis = z.object({
-  track: str,
-  key: str,
-  claim: str,
-  killCriteria: str,
-});
 
 // ---- Intent contract: owned by the user, read-only for every agent. ----
 export const tierSchema = z.enum(["low", "mid", "high"]);
@@ -577,10 +571,6 @@ export const inputs = {
     findings: z.array(verdictFindingInput).default([]),
     summary: str,
   }),
-  manage_hypothesis: z.discriminatedUnion("action", [
-    hypothesis.extend({ action: z.literal("set") }),
-    z.object({ action: z.literal("remove"), track: str, key: str }),
-  ]),
   manage_alert: z.discriminatedUnion("action", [
     z.object({
       action: z.literal("open"),
@@ -630,8 +620,8 @@ export const inputs = {
 };
 // Provider function tools require an object at the root. The action parser
 // below still enforces the required fields for each operation.
-// Hypotheses and red alerts are retired as agent tools: the contract carries what they held.
-const { manage_hypothesis: _h, manage_alert: _a, ...agentInputs } = inputs;
+// Red alerts are retired as an agent tool: the contract carries what they held.
+const { manage_alert: _a, ...agentInputs } = inputs;
 export const toolInputs = {
   ...agentInputs,
   // An agent drafting a contract has to say, for every item, whether the Worker must
@@ -681,7 +671,6 @@ export const toolInputs = {
 };
 // User-only contract operations: reachable from the panel RPC, never exposed as agent tools.
 export const userOnlyOps = [
-  "resolve_all_alerts",
   "register_reviewer",
   "confirm_decision",
   "reject_decision",
@@ -714,15 +703,9 @@ export const actionSchema = z.discriminatedUnion("op", [
     archivePrevious: z.boolean().optional(),
   }),
   z.object({ op: z.literal("rules"), patterns }),
-  z.object({ op: z.literal("set_audit_paths"), paths }),
-  z.object({
-    op: z.literal("set_preferences"),
-    preferences: z.string().trim().max(4000),
-  }),
   z.object({ op: z.literal("set_auto_lock"), on: z.boolean() }),
   z.object({ op: z.literal("restore_decision"), decisionId: str }),
   z.object({ op: z.literal("confirm_decision"), decisionId: str }),
-  z.object({ op: z.literal("resolve_all_alerts") }),
   z.object({
     op: z.literal("register_reviewer"),
     reviewer: z.object({
@@ -856,11 +839,9 @@ export const stateSchema = z.object({
   generation: z.number().int().nonnegative().default(1),
   previousChiefAgentId: z.string().nullable().default(null),
   handoffNotes: z.string().default(""),
-  projectPreferences: z.string().default(""),
   // The Chief's drafts take effect at once, without the user typing /lock.
   autoLock: z.boolean().default(false),
   chief: chiefSchema.nullable(),
-  hypotheses: z.array(hypothesis),
   workers: z.array(
     z.object({
       ...workerFields,
@@ -933,7 +914,6 @@ export const stateSchema = z.object({
     }),
   ),
   deniedCommandPatterns: patterns,
-  auditPaths: paths.default([]),
   bases: z.array(baseSchema).default([]),
   decisions: decisionsArraySchema,
   schedules: z.array(scheduleRecordSchema).default([]),
