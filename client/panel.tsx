@@ -1231,7 +1231,7 @@ export function TowerBoard({
                   lineHeight: 19,
                 }}
               >
-                在任意会话输入框下方点击「设为大管家」，或输入 /chief 启用项目级总控台。
+                在任意会话输入框下方点「总控台」→「设为大管家」，或输入 /chief 启用项目级总控台。
               </Text>
             </View>
           </View>

@@ -9,7 +9,13 @@ import { control, changes, type State } from "../shared/contracts";
 export function installPills(client: PluginClientContext) {
   const pills = new Map<
     string,
-    { workspaceId: string; agentTitle: string; reg: PluginButtonRegistration }
+    {
+      workspaceId: string;
+      agentTitle: string;
+      reg: PluginButtonRegistration;
+      // Shown on the Chief's composer only while a contract draft waits for the user's lock.
+      lock: PluginButtonRegistration;
+    }
   >();
   const headerButtons = new Map<string, PluginButtonRegistration>();
   const streams = new Map<string, () => void>(),
@@ -37,40 +43,97 @@ export function installPills(client: PluginClientContext) {
         (w) => w.status === "active" && w.agentId === id,
       ),
       hasOtherChief = Boolean(state.chief && !chief);
-    const label = chief
-      ? "大管家"
-      : worker
-        ? "Worker"
-        : hasOtherChief
-          ? "总控台"
-          : "设为大管家";
+    const label = chief ? "大管家" : worker ? "Worker" : "总控台";
     const title = chief
       ? "当前为大管家，点击打开总控台"
       : worker
         ? "当前为活跃 Worker，点击打开总控台"
         : hasOtherChief
           ? "本项目已有大管家在值，点击打开总控台"
-          : "将当前会话设为大管家";
+          : "打开总控台，或把当前会话设为大管家";
     pill.reg.update({
       icon: worker ? "Wrench" : "Crown",
       label,
       title,
       disabled: false,
+      // Opening the tower is one click; becoming Chief is a deliberate second step.
+      behavior:
+        chief || worker || hasOtherChief
+          ? { kind: "action", onPress: () => openTower(workspaceId) }
+          : {
+              kind: "menu",
+              items: [
+                {
+                  kind: "item",
+                  id: "open",
+                  title: "打开总控台",
+                  icon: "LayoutDashboard",
+                  behavior: { kind: "action", onPress: () => openTower(workspaceId) },
+                },
+                {
+                  kind: "item",
+                  id: "crown",
+                  title: "设为大管家",
+                  icon: "Crown",
+                  behavior: {
+                    kind: "action",
+                    async onPress() {
+                      await client.rpc(control, {
+                        workspaceId,
+                        action: {
+                          op: "crown",
+                          agentId: id,
+                          label: pill.agentTitle || id,
+                          workspaceId,
+                        },
+                      });
+                      openTower(workspaceId);
+                    },
+                  },
+                },
+              ],
+            },
+    });
+    renderLock(id, workspaceId, chief ? state : null);
+  }
+
+  function renderLock(id: string, workspaceId: string, state: State | null) {
+    const pill = pills.get(id);
+    if (!pill) return;
+    const drafts = state ? state.contracts.filter((c) => c.draft) : [];
+    if (!drafts.length) {
+      pill.lock.update({ visible: false });
+      return;
+    }
+    const lock = (track: string) =>
+      client.rpc(control, { workspaceId, action: { op: "lock_contract", track } });
+    pill.lock.update({
+      visible: true,
+      disabled: false,
+      icon: "Lock",
+      label: drafts.length === 1 ? `锁定契约 · ${drafts[0].track}` : `锁定契约（${drafts.length}）`,
+      title: "大管家起草的契约等你确认生效",
+      // A menu, not a bare action: locking binds the Worker and the reviewer, so it takes a
+      // second, explicit click.
       behavior: {
-        kind: "action",
-        async onPress() {
-          if (!chief && !worker && !hasOtherChief)
-            await client.rpc(control, {
-              workspaceId,
-              action: {
-                op: "crown",
-                agentId: id,
-                label: pill.agentTitle || id,
-                workspaceId,
-              },
-            });
-          openTower(workspaceId);
-        },
+        kind: "menu",
+        items: [
+          ...drafts.map((c) => ({
+            kind: "item" as const,
+            id: "lock-" + c.track,
+            title: `确认生效：「${c.track}」`,
+            icon: "Lock",
+            behavior: { kind: "action" as const, onPress: () => lock(c.track).then(() => {}) },
+          })),
+          { kind: "separator" as const, id: "sep" },
+          {
+            kind: "item" as const,
+            id: "review",
+            title: "先去总控台看看草稿",
+            icon: "LayoutDashboard",
+            behavior: { kind: "action" as const, onPress: () => openTower(workspaceId) },
+          },
+        ],
       },
     });
   }
@@ -131,6 +194,17 @@ export function installPills(client: PluginClientContext) {
                   behavior: { kind: "action", onPress() {} },
                 },
               }),
+              lock: client.addComposerPill({
+                id: "ct-lock-" + id,
+                workspaceId,
+                agentId: id,
+                button: {
+                  icon: "Lock",
+                  title: "锁定契约",
+                  visible: false,
+                  behavior: { kind: "action", onPress() {} },
+                },
+              }),
             });
             render(id);
           }
@@ -154,6 +228,7 @@ export function installPills(client: PluginClientContext) {
       for (const [id, p] of pills)
         if (!seen.has(id)) {
           p.reg.remove();
+          p.lock.remove();
           pills.delete(id);
         }
       for (const [id, reg] of headerButtons)
@@ -178,7 +253,10 @@ export function installPills(client: PluginClientContext) {
   return () => {
     stopped = true;
     clearInterval(timer);
-    for (const p of pills.values()) p.reg.remove();
+    for (const p of pills.values()) {
+      p.reg.remove();
+      p.lock.remove();
+    }
     for (const reg of headerButtons.values()) reg.remove();
     for (const stop of streams.values()) stop();
   };
