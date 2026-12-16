@@ -33,7 +33,6 @@ import {
   resolveRunFailure,
 } from "./schedules";
 import { Store } from "./store";
-import { computeSignals } from "../shared/signals";
 import { buildInbox, isVisibleProject } from "../shared/inbox";
 import { execFileSync } from "node:child_process";
 import {
@@ -178,24 +177,13 @@ test("state transactions survive restart and publish only committed changes", (t
   assert.equal(commits, 1);
   assert.deepEqual(store.read("two").workers, []);
 });
-test("brief carries decisions, explicit kill criteria, outstanding work", () => {
+test("brief carries decisions and outstanding work", () => {
   const s = chief();
-  act(s, {
-    op: "manage_hypothesis",
-    data: {
-      action: "set",
-      key: "a",
-      track: "b",
-      claim: "claim",
-      killCriteria: "threshold",
-    },
-  });
   act(s, {
     op: "add_decision",
     data: { verdict: "v", evidence: "log", ban: "repeat" },
   });
   act(s, register);
-  assert.match(brief(s), /threshold/);
   assert.match(brief(s), /repeat/);
   assert.match(brief(s), /DB\/Orders/);
 });
@@ -580,13 +568,6 @@ test("project-scoped sharing allows cross-worktree workers, custom alertId, self
   const afterAck = await rpc("wks_main", { op: "get_status", data: {} });
   assert.equal(afterAck.state.auditFiles.length, 1);
   assert.equal(afterAck.state.auditFiles[0].unacked, false);
-
-  // 8. Project-level audit paths setting
-  const withPaths = await rpc("wks_main", {
-    op: "set_audit_paths",
-    paths: ["2026-01-01_audit.md"],
-  });
-  assert.deepEqual(withPaths.state.auditPaths, ["2026-01-01_audit.md"]);
 });
 
 test("legacy workspace state migrates seamlessly to project scope", (t) => {
@@ -1162,25 +1143,14 @@ test("tower.overview subscription streams all host Chiefs live and deduplicates 
   assert.equal(latest[0].chief?.agentId, "chief_alpha");
 });
 
-test("two-tier user preferences inject softly into chief only and hot-reload via ct_get_status", async (t) => {
+test("host preferences inject softly into chief only and hot-reload via ct_get_status", async (t) => {
   const s = chief();
-  act(s, {
-    op: "set_preferences",
-    preferences: "本项目前端编码优先 Claude，单测优先 Codex",
-  });
-  assert.equal(
-    s.projectPreferences,
-    "本项目前端编码优先 Claude，单测优先 Codex",
-  );
   act(s, register);
 
   const hostPref = "检查类工作优先派给 Codex GPT，复杂编码优先派给 Claude";
   const chiefPrompt = instructions(s, "a", { hostPreferences: hostPref });
   assert.match(chiefPrompt, /软性参考/);
-  assert.match(chiefPrompt, /\[全局偏好（本机）\]/);
   assert.match(chiefPrompt, /Codex GPT/);
-  assert.match(chiefPrompt, /\[本项目补充偏好\]/);
-  assert.match(chiefPrompt, /本项目前端编码优先 Claude/);
 
   // Must NOT leak into worker, observer, or scheduled patrol prompts
   const workerPrompt = instructions(s, "worker", { hostPreferences: hostPref });
@@ -1262,16 +1232,6 @@ test("two-tier user preferences inject softly into chief only and hot-reload via
     },
     ctx,
   );
-  await handlers.get("tower.control")!(
-    {
-      workspaceId: "wks_p",
-      action: actionSchema.parse({
-        op: "set_preferences",
-        preferences: "本项目测试走隔离容器",
-      }),
-    },
-    ctx,
-  );
 
   const openChief = await hooks.get("agent.open.before")!(
     {
@@ -1286,7 +1246,6 @@ test("two-tier user preferences inject softly into chief only and hot-reload via
     ctx,
   );
   assert.match(openChief.appendSystemPrompt.join("\n"), /Codex GPT/);
-  assert.match(openChief.appendSystemPrompt.join("\n"), /本项目测试走隔离容器/);
 
   const getStatusTool = openChief.tools.find(
     (tool: { name: string }) => tool.name === "ct_get_status",
@@ -1296,7 +1255,7 @@ test("two-tier user preferences inject softly into chief only and hot-reload via
     { ...ctx, agent: { id: "chief_p", workspaceId: "wks_p" } },
   );
   assert.match(chiefStatus.text, /"userPreferences"/);
-  assert.match(chiefStatus.text, /本项目测试走隔离容器/);
+  assert.match(chiefStatus.text, /Codex GPT/);
 
   const observerStatus = await getStatusTool.execute(
     {},
@@ -1775,7 +1734,7 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   const names = open.tools.map((x: { name: string }) => x.name);
   for (const op of ["lock_contract", "edit_contract", "resume_contract", "delete_contract"])
     assert.equal(names.includes("ct_" + op), false);
-  for (const op of ["manage_hypothesis", "manage_alert", "register_reviewer"])
+  for (const op of ["manage_alert", "register_reviewer"])
     assert.equal(names.includes("ct_" + op), false);
   const invoke = (name: string, agentId: string, data: unknown) =>
     open.tools
@@ -2169,14 +2128,6 @@ test("a Chief tombstone is only a proposal unless a FAIL verdict or the user bac
   assert.equal(s.decisions.length, 3);
 });
 
-test("agents can no longer write free-text hypotheses; the user still can", () => {
-  const s = chief();
-  const h = { op: "manage_hypothesis", data: { action: "set", track: "t", key: "k", claim: "c", killCriteria: "x" } };
-  assert.throws(() => apply(s, actionSchema.parse(h), cfg, { callerAgentId: "a" }), /意图契约/);
-  act(s, h);
-  assert.equal(s.hypotheses.length, 1);
-});
-
 test("repeated patrol findings are recognised by the plugin, whatever the reporter calls them", () => {
   assert.equal(
     fingerprint({ category: "ops", title: "safety-shadow 穿透 12 条（本轮新增）" }),
@@ -2227,59 +2178,6 @@ test("repeated patrol findings are recognised by the plugin, whatever the report
     }),
     /已连续第 2 轮/,
   );
-});
-
-test("health signals come from the plugin's own records", () => {
-  assert.deepEqual(computeSignals(empty("x")), []);
-  const s = contracted();
-  act(s, { op: "lock_contract", track: "t" });
-  act(s, register);
-  const fail = {
-    ...passing,
-    criteria: [{ evidenceId: "E1", result: "fail", measured: "1", baseline: "2" }],
-  };
-  verdict(s, fail);
-  verdict(s, fail);
-  act(s, { op: "edit_contract", track: "t", fields: { ...fields, goal: "放宽" } });
-  act(s, { op: "lock_contract", track: "t" });
-  apply(
-    s,
-    actionSchema.parse({ op: "add_decision", data: { verdict: "v", evidence: "e", ban: "b" } }),
-    cfg,
-    { callerAgentId: "a" },
-  );
-  const by = Object.fromEntries(computeSignals(s).map((x) => [x.key, x]));
-  assert.equal(by.uncontracted.level, "ok");
-  assert.match(by.revisions.value, /未通过后修订 1 次/);
-  assert.equal(by.revisions.level, "warn");
-  assert.equal(by.verdicts.level, "bad");
-  assert.match(by.tombstones.value, /待你确认 1/);
-  assert.match(by["review-notes"].value, /平均 0 字/);
-  // Work on a track nobody wrote a contract for is the first thing to show.
-  act(s, {
-    op: "register_worker",
-    data: { ...register.data, agentId: "w2", worktree: "tree/B", leases: ["x"], track: "side" },
-  });
-  assert.match(computeSignals(s).find((x) => x.key === "uncontracted")!.value, /2 单中 1 单/);
-});
-
-test("signals flag delivered-but-unjudged work and reviews that never report; old alerts clear in one go", () => {
-  const s = contracted();
-  act(s, { op: "lock_contract", track: "t" });
-  act(s, register);
-  act(s, { op: "close_worker", data: { workerId: s.workers[0].workerId, summary: "done" } });
-  let keys = computeSignals(s).map((x) => x.key);
-  assert.ok(keys.includes("unjudged:t"));
-  seat(s, "slow");
-  s.reviewers[0].createdAtUtc = new Date(Date.now() + 1000).toISOString();
-  keys = computeSignals(s).map((x) => x.key);
-  assert.equal(keys.includes("unjudged:t"), false);
-  assert.equal(keys.includes("review-stuck"), false);
-  assert.ok(computeSignals(s, Date.now() + 2 * 3600000).some((x) => x.key === "review-stuck"));
-  for (const summary of ["a", "b"])
-    act(s, { op: "manage_alert", data: { action: "open", severity: "warning", source: "x", summary } });
-  act(s, { op: "resolve_all_alerts" });
-  assert.equal(s.redAlerts.filter((x) => x.status === "open").length, 0);
 });
 
 test("an acceptance PASS archives the contract out of every prompt; a new revision reopens it", () => {

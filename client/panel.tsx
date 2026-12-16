@@ -2,7 +2,6 @@ import { useState, type ReactNode } from "react";
 import { Text, View, Pressable } from "react-native";
 import {
   useAgent,
-  useSettings,
   useSubscription,
   useRpc,
   useWorkspaceLayout,
@@ -20,7 +19,6 @@ import {
 import {
   changes,
   control,
-  settings,
   type State,
   type Action,
   type FindingSeverity,
@@ -42,7 +40,7 @@ import {
   SectionCard,
   type Colors,
 } from "./ui";
-import { GovernanceSection, SignalsSection } from "./contract";
+import { GovernanceSection } from "./contract";
 import { InsightSection, SentinelSection } from "./insights";
 
 function shortId(id: string) {
@@ -232,7 +230,6 @@ function ChiefHeroCard({
   generation: number;
   summary: {
     workers: number;
-    hypotheses: number;
     alerts: number;
     schedules: number;
     scheduleIssues: number;
@@ -1069,8 +1066,6 @@ type ModalKind =
   | ""
   | "decision"
   | "supersede"
-  | "auditPaths"
-  | "preferences"
   | "rotate"
   | "schedule"
   ;
@@ -1086,11 +1081,6 @@ export function TowerBoard({
   "workspaceId" | "theme" | "layout" | "navigation"
 > & { headerSlot?: ReactNode }) {
   const { s, error } = useStateStream(workspaceId);
-  const hostSettingsDoc = useSettings(settings);
-  const hostPreferences =
-    hostSettingsDoc.status === "ready"
-      ? hostSettingsDoc.values.chiefPreferences.trim()
-      : "";
   const call = useRpc(control);
   const toast = useToast();
   const workspaceLayout = useWorkspaceLayout(workspaceId);
@@ -1177,7 +1167,6 @@ export function TowerBoard({
             generation={s.generation || 1}
             summary={{
               workers: activeWorkers.length,
-              hypotheses: s.hypotheses.length,
               alerts: openAlerts.length,
               schedules: s.schedules.length,
               scheduleIssues: unackedScheduleIssues,
@@ -1274,7 +1263,6 @@ export function TowerBoard({
         {(chief || s.sentinels.length > 0) && (
           <SentinelSection s={s} colors={c} busy={busy} run={run} />
         )}
-        {chief && <SignalsSection s={s} colors={c} />}
 
         {/* 2. Active Workers & Leases */}
         <SectionCard
@@ -1375,34 +1363,6 @@ export function TowerBoard({
             </View>
           )}
         </SectionCard>
-
-        {/* 3. Legacy red alerts: the feature is retired; what is left can be cleared in one go. */}
-        {openAlerts.length > 0 && (
-          <ItemCard colors={c} accentColor={c.statusWarning}>
-            <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>
-              旧版红牌 {openAlerts.length} 条未闭环（该功能已停用）
-            </Text>
-            <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-              {openAlerts
-                .slice(0, 5)
-                .map((a) => a.summary)
-                .join("；")}
-              {openAlerts.length > 5 ? " …" : ""}
-            </Text>
-            <View style={{ flexDirection: "row" }}>
-              <ActionButton
-                compact
-                icon="Check"
-                label="全部标记为已解决"
-                disabled={busy}
-                colors={c}
-                onPress={() =>
-                  void run({ op: "resolve_all_alerts" }, "旧红牌已全部归档")
-                }
-              />
-            </View>
-          </ItemCard>
-        )}
 
         {/* 5. Project Schedules & Patrol Findings */}
         <SectionCard
@@ -1556,50 +1516,14 @@ export function TowerBoard({
         </SectionCard>
 
         {/* 6. External audit reports: only for projects that actually track report files */}
-        {(s.auditPaths.length > 0 || s.auditFiles.length > 0) && (
+        {s.auditFiles.length > 0 && (
           <>
         <SectionCard
           icon="ClipboardCheck"
           title="外部审计报告"
           count={s.auditFiles.length}
           colors={c}
-          action={
-            <ActionButton
-              icon="SlidersHorizontal"
-              label="配置监听路径"
-              compact
-              variant="secondary"
-              disabled={busy}
-              onPress={() =>
-                openModal("auditPaths", {
-                  auditPaths: s.auditPaths.join("\n"),
-                })
-              }
-              colors={c}
-            />
-          }
         >
-          {s.auditPaths.length > 0 && (
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-              {s.auditPaths.map((p) => (
-                <Pill
-                  key={p}
-                  icon="Eye"
-                  label={p}
-                  color={c.foregroundMuted}
-                  backgroundColor={c.surface0}
-                  borderColor={c.border}
-                />
-              ))}
-            </View>
-          )}
-          {!s.auditFiles.length && (
-            <EmptyBox
-              text="暂无监听到的审计报告"
-              hint="点击右上角「配置监听路径」为本项目添加相对路径（例如 docs/audits/LATEST_REPORT.md）。"
-              colors={c}
-            />
-          )}
           {s.auditFiles.map((a) => {
             const stale = Date.now() - Date.parse(a.mtimeUtc) > 4 * 3600000;
             const verdictColor =
@@ -2038,122 +1962,6 @@ export function TowerBoard({
           )}
         </SectionCard>
 
-        {/* 8. Preferences: shown once something is configured (global ones live in plugin settings) */}
-        {(Boolean(hostPreferences) || Boolean(s.projectPreferences)) && (
-          <SectionCard
-          icon="SlidersHorizontal"
-          title="大管家偏好与派单倾向"
-          colors={c}
-          action={
-            <ActionButton
-              icon="Pencil"
-              label={s.projectPreferences ? "编辑本项目偏好" : "配置本项目偏好"}
-              compact
-              variant="secondary"
-              disabled={busy}
-              onPress={() =>
-                openModal("preferences", {
-                  preferences: s.projectPreferences || "",
-                })
-              }
-              colors={c}
-            />
-          }
-        >
-          {!hostPreferences && !s.projectPreferences ? (
-            <EmptyBox
-              text="尚未配置个人偏好或派单倾向"
-              hint="适合填写个人选模型习惯（如检查派 Codex、编码派 Claude）、本机环境约束或汇报偏好。作为软性参考仅注入大管家，不覆盖项目规范与硬性红线；本机全局偏好可在插件设置页配置。"
-              colors={c}
-            />
-          ) : (
-            <View style={{ gap: 10 }}>
-              {Boolean(hostPreferences) && (
-                <ItemCard colors={c}>
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <Pill
-                      icon="Server"
-                      label="本机全局偏好（生效中）"
-                      color={c.foregroundMuted}
-                      backgroundColor={c.surface1}
-                      borderColor={c.border}
-                    />
-                    <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
-                      在插件设置页修改，对本机所有项目大管家生效
-                    </Text>
-                  </View>
-                  <Text
-                    style={{
-                      color: c.foreground,
-                      fontSize: 12,
-                      lineHeight: 18,
-                    }}
-                  >
-                    {hostPreferences}
-                  </Text>
-                </ItemCard>
-              )}
-              {Boolean(s.projectPreferences) ? (
-                <ItemCard colors={c} accentColor={c.accent}>
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <Pill
-                      icon="SlidersHorizontal"
-                      label="本项目补充偏好（换班自动继承）"
-                      color={c.accent}
-                      backgroundColor={c.surface1}
-                      borderColor={c.border}
-                    />
-                    <ActionButton
-                      icon="Trash2"
-                      label="清空"
-                      compact
-                      variant="ghost"
-                      disabled={busy}
-                      onPress={() =>
-                        void run(
-                          { op: "set_preferences", preferences: "" },
-                          "已清空本项目偏好",
-                        )
-                      }
-                      colors={c}
-                    />
-                  </View>
-                  <Text
-                    style={{
-                      color: c.foreground,
-                      fontSize: 12,
-                      lineHeight: 18,
-                    }}
-                  >
-                    {s.projectPreferences}
-                  </Text>
-                </ItemCard>
-              ) : (
-                <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-                  本项目尚未填写补充偏好；当前仅继承上方本机全局偏好。
-                </Text>
-              )}
-            </View>
-          )}
-        </SectionCard>
-        )}
-
         {/* Footer Scope Bar */}
         <View
           style={{
@@ -2333,56 +2141,6 @@ export function TowerBoard({
         </Modal.Content>
       </Modal>
 
-      <Modal
-        title="配置本项目审计监听路径"
-        open={modal === "auditPaths"}
-        onOpenChange={(open) => !open && setModal("")}
-      >
-        <Modal.Content>
-          <FormField
-            label="相对路径列表（每行一条）"
-            placeholder={"docs/audits/LATEST_REPORT.md\ndocs/audits/LATEST_OPS.md"}
-            multiline
-            value={fields.auditPaths ?? ""}
-            onChangeText={(v) => setFields({ ...fields, auditPaths: v })}
-            colors={c}
-          />
-          <View
-            style={{
-              flexDirection: "row",
-              justifyContent: "flex-end",
-              gap: 8,
-              marginTop: 6,
-            }}
-          >
-            <ActionButton
-              label="取消"
-              variant="secondary"
-              onPress={() => setModal("")}
-              colors={c}
-            />
-            <ActionButton
-              icon="Check"
-              label="保存监听路径"
-              variant="primary"
-              disabled={busy}
-              onPress={() =>
-                void run(
-                  {
-                    op: "set_audit_paths",
-                    paths: (fields.auditPaths ?? "")
-                      .split("\n")
-                      .map((v) => v.trim().replace(/\\/g, "/"))
-                      .filter(Boolean),
-                  },
-                  "监听路径已保存并触发扫描",
-                )
-              }
-              colors={c}
-            />
-          </View>
-        </Modal.Content>
-      </Modal>
       <Modal
         title="生成交接简报并换班"
         open={modal === "rotate" && Boolean(chief)}
@@ -2712,64 +2470,6 @@ export function TowerBoard({
         </Modal.Content>
       </Modal>
 
-      <Modal
-        title="配置本项目大管家偏好"
-        open={modal === "preferences"}
-        onOpenChange={(open) => !open && setModal("")}
-      >
-        <Modal.Content>
-          <Text
-            style={{
-              color: c.foregroundMuted,
-              fontSize: 12,
-              lineHeight: 18,
-            }}
-          >
-            仅作用于当前项目的大管家（与本机全局偏好自动叠加，换班后永久继承），作为软性参考，不覆盖项目规范、安全红线和已定案墓碑。
-          </Text>
-          <FormField
-            label="本项目补充偏好 / 派单倾向"
-            placeholder={
-              "例如：\n- 本项目代码审稿和单测优先派给 Codex GPT\n- 本项目核心业务/前端编码优先派给 Claude\n- 跑测试请优先在指定环境或隔离目录执行"
-            }
-            multiline
-            value={fields.preferences ?? ""}
-            onChangeText={(v) => setFields({ ...fields, preferences: v })}
-            colors={c}
-          />
-          <View
-            style={{
-              flexDirection: "row",
-              justifyContent: "flex-end",
-              gap: 8,
-              marginTop: 6,
-            }}
-          >
-            <ActionButton
-              label="取消"
-              variant="secondary"
-              onPress={() => setModal("")}
-              colors={c}
-            />
-            <ActionButton
-              icon="Check"
-              label="保存偏好"
-              variant="primary"
-              disabled={busy}
-              onPress={() =>
-                void run(
-                  {
-                    op: "set_preferences",
-                    preferences: (fields.preferences ?? "").trim(),
-                  },
-                  "本项目偏好已保存（大管家下次检查状态或新会话生效）",
-                )
-              }
-              colors={c}
-            />
-          </View>
-        </Modal.Content>
-      </Modal>
     </ScrollView>
   );
 }

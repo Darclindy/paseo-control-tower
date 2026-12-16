@@ -35,10 +35,8 @@ export function empty(workspaceId: string, defaults: string[] = []): State {
     generation: 1,
     previousChiefAgentId: null,
     handoffNotes: "",
-    projectPreferences: "",
     autoLock: false,
     chief: null,
-    hypotheses: [],
     workers: [],
     redAlerts: [],
     contracts: [],
@@ -52,7 +50,6 @@ export function empty(workspaceId: string, defaults: string[] = []): State {
     insights: [],
     sentinels: [],
     auditFiles: [],
-    auditPaths: [],
     deniedCommandPatterns: defaults,
   };
 }
@@ -164,14 +161,8 @@ export function apply(
     case "rules":
       s.deniedCommandPatterns = a.patterns;
       return;
-    case "set_audit_paths":
-      s.auditPaths = Array.from(new Set(a.paths));
-      return;
     case "set_auto_lock":
       s.autoLock = a.on;
-      return;
-    case "set_preferences":
-      s.projectPreferences = a.preferences.trim();
       return;
     case "register_worker": {
       const d = inputs.register_worker.parse(a.data);
@@ -366,21 +357,6 @@ export function apply(
       );
       return;
     }
-    case "manage_hypothesis": {
-      const d = inputs.manage_hypothesis.parse(a.data);
-      s.hypotheses = s.hypotheses.filter(
-        (x) => x.track !== d.track || x.key !== d.key,
-      );
-      if (d.action === "set") {
-        if (meta?.callerAgentId)
-          throw Error(
-            "自由文本假设已停用：成功与证伪条件写在意图契约里。请用 ct_draft_contract 起草，由用户锁定",
-          );
-        const { action, ...h } = d;
-        s.hypotheses.push(h);
-      }
-      return;
-    }
     case "manage_alert": {
       const d = inputs.manage_alert.parse(a.data);
       if (d.action === "open") {
@@ -555,14 +531,6 @@ export function apply(
       prune(s);
       return;
     }
-    case "resolve_all_alerts":
-      for (const x of s.redAlerts)
-        if (x.status === "open") {
-          x.status = "resolved";
-          x.resolvedAtUtc = now;
-        }
-      prune(s);
-      return;
     case "confirm_decision": {
       const target = s.decisions.find((x) => x.decisionId === a.decisionId);
       if (!target) throw Error("未知决策：" + a.decisionId);
@@ -1031,20 +999,13 @@ function prune(s: State) {
   s.bases = drop(s.bases, (b) => b.status === "archived");
 }
 
-export function formatUserPreferences(
-  hostPreferences?: string,
-  projectPreferences?: string,
-) {
+export function formatUserPreferences(hostPreferences?: string) {
   const host = (hostPreferences ?? "").trim();
-  const project = (projectPreferences ?? "").trim();
-  if (!host && !project) return "";
-  const blocks: string[] = [];
-  if (host) blocks.push(`[全局偏好（本机）]\n${host}`);
-  if (project) blocks.push(`[本项目补充偏好]\n${project}`);
+  if (!host) return "";
   return [
     "【用户自定义偏好与派单倾向（软性参考）】",
     "以下为用户个人习惯与当前环境偏好，在不违背项目规范、安全红线和已定案决策禁令的前提下尽量遵循；若指定模型/工具不可用或遇到明显不适用场景，可灵活调整并简明告知用户：",
-    ...blocks,
+    host,
   ].join("\n");
 }
 
@@ -1170,7 +1131,7 @@ export function instructions(
         (w) =>
           `⚠️ 僵尸租约提醒：Worker ${w.workerId}（${w.goal}）${w.staleReason}，请核实后调用 ct_close_worker 释放租约。`,
       ),
-      formatUserPreferences(opts?.hostPreferences, s.projectPreferences),
+      formatUserPreferences(opts?.hostPreferences),
     ]
       .filter(Boolean)
       .join("\n");
@@ -1356,14 +1317,8 @@ export function compactStatus(
     reportPath: sc.lastReport?.reportPath ?? null,
   }));
   const hostPref = hostPreferences.trim();
-  const projPref = (s.projectPreferences ?? "").trim();
   const userPreferences =
-    self.role === "chief" && (hostPref || projPref)
-      ? {
-          ...(hostPref ? { host: hostPref } : {}),
-          ...(projPref ? { project: projPref } : {}),
-        }
-      : undefined;
+    self.role === "chief" && hostPref ? { host: hostPref } : undefined;
   if (verbose) {
     return {
       self,
@@ -1371,7 +1326,6 @@ export function compactStatus(
       chief: chiefSummary,
       ...(userPreferences ? { userPreferences } : {}),
       auditPaths: effectiveAuditPaths,
-      hypotheses: s.hypotheses,
       contracts: s.contracts,
       verdicts: s.verdicts,
       repo: s.repo,
@@ -1391,8 +1345,6 @@ export function compactStatus(
     chief: chiefSummary,
     ...(userPreferences ? { userPreferences } : {}),
     auditPaths: effectiveAuditPaths,
-    // Retired: listed only while a project still carries old ones.
-    ...(s.hypotheses.length ? { hypotheses: s.hypotheses } : {}),
     contracts: live.map((c) => ({
       track: c.track,
       revision: c.revision,
@@ -1554,7 +1506,6 @@ export function brief(
         generation: s.generation || 1,
         root: s.root,
         projectDocs: docs,
-        ...(s.hypotheses.length ? { hypotheses: s.hypotheses } : {}),
         archivedTracks: s.contracts
           .filter((c) => c.archivedAtUtc)
           .slice(-20)
@@ -1604,7 +1555,6 @@ export function brief(
           reportPath: sc.lastReport?.reportPath ?? null,
         })),
         audits: s.auditFiles.filter((a) => a.unacked),
-        auditPaths: s.auditPaths,
         decisions: s.decisions
           .filter((d) => d.status === "active")
           .map((d) => ({
