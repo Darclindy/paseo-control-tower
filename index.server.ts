@@ -101,6 +101,9 @@ export default function contribute(server: PluginServerContext) {
     string,
     { agentId: string; workspaceId: string; title: string }
   >();
+  // Sessions spawned by a tower member stay managed on reopen even after Chief steps down,
+  // without mutating request.metadata inside agent.open.before (which Paseo forbids).
+  const delegatedAgents = new Set<string>();
   const known = new Map<string, PluginHandlerContext["paseo"]>();
   const sendingClose = new Set<string>();
   async function notifyClose(scope: string, id: string, paseo: PluginHandlerContext["paseo"]) {
@@ -1853,19 +1856,18 @@ export default function contribute(server: PluginServerContext) {
         runId: scheduleRunId,
       });
     }
-    const role = towerRole(s, request.agentId, request.labels, request.metadata);
+    const role =
+      towerRole(s, request.agentId, request.labels, request.metadata) ??
+      (delegatedAgents.has(request.agentId) ? "delegated" : null);
     // A session the user opened by hand is not the tower's: no tools, no role text.
     if (!role) return;
+    if (role === "delegated") delegatedAgents.add(request.agentId);
     const prompt = instructions(s, request.agentId, {
       scheduleId,
       hostPreferences: cfg.chiefPreferences,
     });
-    const sticky = role === "worker" || role === "reviewer" || role === "delegated";
     return {
       ...request,
-      ...(sticky && request.metadata?.[ROLE_KEY] !== role
-        ? { metadata: { ...request.metadata, [ROLE_KEY]: role } }
-        : {}),
       tools: [...request.tools, ...tools],
       appendSystemPrompt: prompt
         ? [...(request.appendSystemPrompt ?? []), prompt]

@@ -3643,15 +3643,18 @@ test("hand-opened sessions get no tools or role text; Chief-spawned sessions do"
   // A session the user spawns from their own session: still theirs.
   assert.equal(await open("mine-child", { labels: { "paseo.parent-agent-id": "mine" } }), undefined);
 
-  // A session the Chief spawns: tools, the delegated role text, and a sticky marker.
-  const child = await open("kid", { labels: { "paseo.parent-agent-id": "chief" }, metadata: {} });
+  // A session the Chief spawns: tools and delegated role text, without mutating request.metadata
+  // (Paseo's agent.open.before hook only permits env, tools, mcpServers, appendSystemPrompt, wrap).
+  const childMeta = {};
+  const child = await open("kid", { labels: { "paseo.parent-agent-id": "chief" }, metadata: childMeta });
   assert.ok(child.tools.length > 0);
   assert.match(child.appendSystemPrompt.join("\n"), /大管家派出的会话/);
-  assert.equal(child.metadata["controlTower.role"], "delegated");
-  // Reopened after the Chief stepped down, the marker keeps it a tower session.
+  assert.equal(child.metadata, childMeta);
+  assert.equal(Object.keys(child.metadata).length, 0);
+  // Reopened after the Chief stepped down, the tower still remembers it as delegated.
   await rpc({ op: "off", agentId: "chief" });
   assert.deepEqual(reloaded, ["chief", "chief"]);
-  assert.ok((await open("kid", { metadata: { "controlTower.role": "delegated" } })).tools.length > 0);
+  assert.ok((await open("kid")).tools.length > 0);
   // The former Chief, reopened by /chief off, is a plain session again.
   assert.equal(await open("chief"), undefined);
 });
