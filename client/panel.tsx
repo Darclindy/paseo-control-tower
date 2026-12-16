@@ -94,7 +94,7 @@ function policyLabel(p: NotifyPolicy) {
     ? "每次提醒大管家"
     : p === "off"
       ? "静默"
-      : "异常提醒大管家";
+      : "严重异常提醒大管家";
 }
 
 function kindMeta(kind: ScheduleKind | undefined, colors: Colors) {

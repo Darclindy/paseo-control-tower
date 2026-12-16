@@ -59,13 +59,22 @@ export function isIssueVerdict(v: ScheduleVerdict) {
   return v === "CRITICAL" || v === "WARNING" || v === "WATCH" || v === "FAILED";
 }
 
+/** Verdicts serious enough to interrupt the Chief's session. WARNING/WATCH stay in the user's Hub Inbox. */
+export function isUrgentVerdict(v: ScheduleVerdict) {
+  return v === "CRITICAL" || v === "FAILED";
+}
+
 export function shouldNotifyChief(
   policy: NotifyPolicy,
   verdict: ScheduleVerdict,
+  findings?: { severity?: string; status?: string }[],
 ) {
   if (policy === "off") return false;
   if (policy === "always") return true;
-  return isIssueVerdict(verdict);
+  if (isUrgentVerdict(verdict)) return true;
+  return Boolean(
+    findings?.some((f) => f.severity === "critical" && f.status !== "dismissed"),
+  );
 }
 
 export const RUN_FAILED_TITLE = "定时任务运行失败";

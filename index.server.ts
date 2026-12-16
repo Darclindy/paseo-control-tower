@@ -252,7 +252,7 @@ export default function contribute(server: PluginServerContext) {
               if (
                 s.chief &&
                 paseo &&
-                shouldNotifyChief(merged.notifyPolicy, rep.verdict) &&
+                shouldNotifyChief(merged.notifyPolicy, rep.verdict, rep.findings) &&
                 shouldWake
               ) {
                 notifications.push({
@@ -1431,12 +1431,14 @@ export default function contribute(server: PluginServerContext) {
       const toSend = contractMode ? blocking : (rep?.findings ?? []);
       const shouldNotify =
         (contractMode && !blocking.length) ||
-        (toSend.length > 0 && !worthWaking(toSend))
+        (toSend.length > 0 && !worthWaking(toSend)) ||
+        d.notifyChief === false
           ? false
-          : (d.notifyChief ??
-            (sched
-              ? shouldNotifyChief(sched.notifyPolicy, effectiveVerdict)
-              : true));
+          : shouldNotifyChief(
+              sched?.notifyPolicy ?? "on_issue",
+              effectiveVerdict,
+              toSend,
+            );
       if (
         shouldNotify &&
         state.chief &&

@@ -9,7 +9,7 @@ import {
   type ScheduleReport,
   type State,
 } from "../shared/contracts";
-import { isIssueVerdict, resolveRunFailure } from "./schedules";
+import { isIssueVerdict, isUrgentVerdict, resolveRunFailure } from "./schedules";
 import {
   activeBases,
   assertDispatchAllowed,
@@ -1092,7 +1092,7 @@ export function instructions(
       (sc) =>
         sc.lastReport &&
         !sc.lastReport.acked &&
-        isIssueVerdict(sc.lastReport.verdict),
+        isUrgentVerdict(sc.lastReport.verdict),
     );
     return [
       "你是本项目的【大管家（Control Tower Chief）】。",

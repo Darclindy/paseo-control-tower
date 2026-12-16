@@ -31,6 +31,7 @@ import {
   mergeScheduleRecord,
   formatScheduleAlert,
   resolveRunFailure,
+  shouldNotifyChief,
 } from "./schedules";
 import { Store } from "./store";
 import { buildInbox, isVisibleProject } from "../shared/inbox";
@@ -4150,4 +4151,65 @@ test("recheckBrief stops moving goalposts, dead reviewers unblock auto-review, d
   assert.equal(await isCommitMerged(repo, featSha), false);
   git("merge", "--ff-only", "feat/x");
   assert.equal(await isCommitMerged(repo, featSha), true);
+});
+
+test("schedules wake Chief only on CRITICAL/FAILED; WATCH and WARNING stay quiet in Hub Inbox attention", () => {
+  // 1. Default on_issue policy: only CRITICAL and FAILED wake Chief.
+  assert.equal(shouldNotifyChief("on_issue", "HEALTHY"), false);
+  assert.equal(shouldNotifyChief("on_issue", "NO_MATERIAL_CHANGE"), false);
+  assert.equal(shouldNotifyChief("on_issue", "WATCH"), false);
+  assert.equal(shouldNotifyChief("on_issue", "WARNING"), false);
+  assert.equal(shouldNotifyChief("on_issue", "CRITICAL"), true);
+  assert.equal(shouldNotifyChief("on_issue", "FAILED"), true);
+  assert.equal(shouldNotifyChief("off", "CRITICAL"), false);
+  assert.equal(shouldNotifyChief("always", "HEALTHY"), true);
+
+  // 2. Chief instructions only carry urgent (CRITICAL/FAILED) schedules; Hub Inbox collects WARNING/WATCH quietly.
+  const s = chief();
+  s.root = "/tmp/quiet-patrol";
+  const mkSched = (id: string, verdict: "WATCH" | "WARNING" | "CRITICAL" | "HEALTHY") =>
+    scheduleRecordSchema.parse({
+      scheduleId: id,
+      name: id,
+      cron: "0 * * * *",
+      notifyPolicy: "on_issue",
+      lastReport: {
+        runId: `r-${id}`,
+        verdict,
+        summary: `summary ${id}`,
+        findings: [],
+        acked: verdict === "HEALTHY",
+        source: "tool",
+      },
+    });
+  s.schedules = [
+    mkSched("sc-ok", "HEALTHY"),
+    mkSched("sc-watch", "WATCH"),
+    mkSched("sc-warn", "WARNING"),
+    mkSched("sc-crit", "CRITICAL"),
+  ];
+
+  const chiefPrompt = instructions(s, s.chief!.agentId);
+  assert.match(chiefPrompt, /sc-crit/);
+  assert.doesNotMatch(chiefPrompt, /sc-watch/);
+  assert.doesNotMatch(chiefPrompt, /sc-warn/);
+
+  const inbox = buildInbox([s]);
+  assert.deepEqual(
+    inbox.byGroup.blocker.map((x) => x.kind === "schedule_issue" ? x.schedule.scheduleId : x.kind),
+    ["sc-crit"],
+  );
+  assert.deepEqual(
+    inbox.byGroup.attention.map((x) => x.kind === "schedule_issue" ? x.schedule.scheduleId : x.kind),
+    ["sc-warn", "sc-watch"],
+  );
+  // WATCH is collected in attention without lighting up the red badge; WARNING and CRITICAL count in badge.
+  const watchItem = inbox.byGroup.attention.find(
+    (x) => x.kind === "schedule_issue" && x.schedule.scheduleId === "sc-watch",
+  )!;
+  const warnItem = inbox.byGroup.attention.find(
+    (x) => x.kind === "schedule_issue" && x.schedule.scheduleId === "sc-warn",
+  )!;
+  assert.equal(watchItem.countsInBadge, false);
+  assert.equal(warnItem.countsInBadge, true);
 });

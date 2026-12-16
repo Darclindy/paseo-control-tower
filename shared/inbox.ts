@@ -102,7 +102,7 @@ export type InboxItem =
     }
   | {
       id: string;
-      group: "attention";
+      group: "blocker" | "attention";
       kind: "schedule_issue";
       state: State;
       workspaceId: string;
@@ -293,13 +293,13 @@ export function buildInbox(states: State[]): InboxModel {
       } else {
         projectItems.push({
           id: `${s.workspaceId}:sched:${sc.scheduleId}`,
-          group: "attention",
+          group: rep.verdict === "CRITICAL" ? "blocker" : "attention",
           kind: "schedule_issue",
           state: s,
           workspaceId,
           projectName,
           schedule: sc,
-          countsInBadge: true,
+          countsInBadge: rep.verdict !== "WATCH",
         });
       }
     }
