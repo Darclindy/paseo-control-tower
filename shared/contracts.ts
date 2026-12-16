@@ -51,6 +51,8 @@ export const configSchema = z
     // Off by default: the review is already isolated by its own session, checkout and brief.
     reviewerProviderMustDiffer: z.boolean().default(false),
     failStreakHalt: num.default(5),
+    // Routine FAIL rounds the plugin automatically sends back to the Worker before waking Chief (0 = off).
+    autoFixRounds: z.number().int().min(0).max(3).default(1),
     autoSyncMain: z.boolean().default(true),
     forceRemoteBase: z.boolean().default(true),
     // provider or provider/model used for reviewers the plugin dispatches.
@@ -847,6 +849,8 @@ export const stateSchema = z.object({
       ...workerFields,
       workerId: str,
       workspaceId: str.optional(),
+      provider: str.optional(),
+      modeId: str.optional(),
       status: z.enum(["active", "closed"]),
       startedAtUtc: str,
       endedAtUtc: str.nullable(),

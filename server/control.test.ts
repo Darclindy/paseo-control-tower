@@ -41,6 +41,8 @@ import {
   fingerprint,
   isBlockingFinding,
   lockBlockers,
+  shouldAutoFix,
+  shouldAutoReview,
   worthWaking,
 } from "./governance";
 import {
@@ -3641,4 +3643,387 @@ test("hand-opened sessions get no tools or role text; Chief-spawned sessions do"
   assert.ok((await open("kid", { metadata: { "controlTower.role": "delegated" } })).tools.length > 0);
   // The former Chief, reopened by /chief off, is a plain session again.
   assert.equal(await open("chief"), undefined);
+});
+
+test("oversized draft hint, delivery anti-overclaim guard, and fresh-worker regression list in fixBrief", () => {
+  const s = empty("w");
+  const baseFields = {
+    goal: "拆分并落地模块 A",
+    boundary: "所有用户正常调用",
+    redLines: ["不删库"],
+    tier: "mid" as const,
+  };
+  // Normal contract (<= 6 evidence, <= 3 deliverables): no split hint.
+  act(s, {
+    op: "edit_contract",
+    track: "small",
+    fields: {
+      ...baseFields,
+      evidence: [
+        { id: "D1", text: "交付模块 A", kind: "deliverable", noopFails: true },
+        { id: "M1", text: "单测通过", kind: "measure", noopFails: false },
+      ],
+    },
+  });
+  assert.doesNotMatch(draftText(s.contracts[0]), /单契约过大/);
+
+  // Oversized contract (> 3 deliverables): shows split hint.
+  act(s, {
+    op: "edit_contract",
+    track: "big",
+    fields: {
+      ...baseFields,
+      evidence: [
+        { id: "D1", text: "模块 1", kind: "deliverable", noopFails: true },
+        { id: "D2", text: "模块 2", kind: "deliverable", noopFails: true },
+        { id: "D3", text: "模块 3", kind: "deliverable", noopFails: true },
+        { id: "D4", text: "模块 4", kind: "deliverable", noopFails: true },
+      ],
+    },
+  });
+  assert.match(draftText(s.contracts[1]), /单契约过大[\s\S]*拆分成 2~3 条小契约/);
+
+  // Delivery workerContractText includes anti-overclaim & anti-test-weakening guard.
+  act(s, { op: "lock_contract", track: "small" });
+  const wText = workerContractText(s.contracts[0]);
+  assert.match(wText, /严禁夸大覆盖/);
+  assert.match(wText, /严禁通过放宽原有测试断言/);
+
+  // fixBrief surfaces deduplicated prior-round blocking titles only for a fresh worker on 2+ fails.
+  const v1 = verdictSchema.parse({
+    verdictId: "v1",
+    track: "small",
+    revision: 1,
+    attempt: 1,
+    kind: "acceptance",
+    reviewerAgentId: "rev1",
+    reviewerProvider: "claude/opus",
+    subject: { commit: "aaa1111" },
+    criteria: [{ evidenceId: "D1", text: "交付模块 A", result: "fail", measured: "缺文件" }],
+    findings: [
+      { title: "旧边界截断漏洞", threatens: "boundary", reach: "大输入", blocking: true },
+      { title: "普通观察项", threatens: "none", reach: "", blocking: false },
+    ],
+    summary: "第 1 轮未过",
+    overall: "FAIL",
+    reasons: ["D1 未通过"],
+    submittedAtUtc: "2026-12-16T00:00:00Z",
+  });
+  const v2 = verdictSchema.parse({
+    ...v1,
+    verdictId: "v2",
+    attempt: 2,
+    subject: { commit: "bbb2222" },
+    findings: [
+      { title: "本轮新问题", threatens: "goal", reach: "常规路径", blocking: true },
+    ],
+  });
+  const freshFix = fixBrief(s.contracts[0], [v1, v2], { goal: "修复", sameWorker: false });
+  assert.match(freshFix, /前几轮已暴露过的阻断项[\s\S]*旧边界截断漏洞/);
+  assert.doesNotMatch(freshFix, /普通观察项/);
+  const sameFix = fixBrief(s.contracts[0], [v1, v2], { goal: "修复", sameWorker: true });
+  assert.doesNotMatch(sameFix, /前几轮已暴露过的阻断项/);
+});
+
+test("shouldAutoReview and shouldAutoFix enforce loop safety valves", () => {
+  const s = empty("w");
+  act(s, {
+    op: "edit_contract",
+    track: "t1",
+    fields: {
+      goal: "实现功能",
+      boundary: "正常使用",
+      evidence: [{ id: "D1", text: "交付代码", kind: "deliverable", noopFails: true }],
+      redLines: ["不删数据"],
+      tier: "mid",
+    },
+  });
+  act(s, { op: "lock_contract", track: "t1" });
+
+  const closedWorker = {
+    workerId: "wid1",
+    agentId: "w1",
+    track: "t1",
+    goal: "实现功能",
+    worktree: "/tmp/wt",
+    workspaceId: "ws1",
+    provider: "codex/gpt-5.4",
+    leases: ["src/a.ts"],
+    status: "closed" as const,
+    startedAtUtc: "2026-12-16T00:00:00Z",
+    endedAtUtc: "2026-12-16T00:10:00Z",
+    summary: "done",
+    briefed: true,
+    deliveredCommit: "abc1234",
+  };
+  s.workers.push(closedWorker);
+  assert.equal(shouldAutoReview(s, closedWorker), true);
+  assert.equal(shouldAutoReview(s, { ...closedWorker, outcome: "blocked" }), false);
+  assert.equal(shouldAutoReview(s, { ...closedWorker, outcome: "partial" }), false);
+  assert.equal(shouldAutoReview(s, { ...closedWorker, briefed: false }), false);
+  assert.equal(shouldAutoReview(s, { ...closedWorker, deliveredCommit: null }), false);
+
+  const failVerdict = verdictSchema.parse({
+    verdictId: "v1",
+    track: "t1",
+    revision: 1,
+    attempt: 1,
+    kind: "acceptance",
+    reviewerAgentId: "rev1",
+    reviewerProvider: "claude/opus",
+    subject: { commit: "abc1234" },
+    criteria: [{ evidenceId: "D1", text: "交付代码", result: "fail", measured: "x" }],
+    findings: [{ title: "边界漏检", threatens: "boundary", reach: "常规", blocking: true }],
+    summary: "未过",
+    overall: "FAIL",
+    reasons: ["D1 未通过"],
+    submittedAtUtc: "2026-12-16T00:15:00Z",
+  });
+
+  // 1st routine FAIL within autoFixRounds=1 -> auto-fix.
+  s.contracts[0].failStreak = 1;
+  assert.equal(shouldAutoFix(s, failVerdict, cfg).auto, true);
+  // 2nd FAIL exceeds default autoFixRounds=1 -> escalate to Chief.
+  s.contracts[0].failStreak = 2;
+  assert.equal(shouldAutoFix(s, failVerdict, cfg).auto, false);
+  // Red-line violation -> escalate even on round 1.
+  s.contracts[0].failStreak = 1;
+  assert.equal(
+    shouldAutoFix(s, { ...failVerdict, redLinesBroken: ["不删数据"] }, cfg).auto,
+    false,
+  );
+  assert.equal(
+    shouldAutoFix(
+      s,
+      {
+        ...failVerdict,
+        findings: [{ title: "触红线", detail: "", suggestion: "", threatens: "redline", reach: "a", blocking: true }],
+      },
+      cfg,
+    ).auto,
+    false,
+  );
+  // PASS / INCOMPLETE / challenge / autoFixRounds=0 -> never auto-fix.
+  assert.equal(shouldAutoFix(s, { ...failVerdict, overall: "PASS" }, cfg).auto, false);
+  assert.equal(shouldAutoFix(s, { ...failVerdict, overall: "INCOMPLETE" }, cfg).auto, false);
+  assert.equal(shouldAutoFix(s, { ...failVerdict, kind: "challenge" }, cfg).auto, false);
+  assert.equal(shouldAutoFix(s, failVerdict, { ...cfg, autoFixRounds: 0 }).auto, false);
+});
+
+test("plugin-brokered Worker <-> Reviewer loop runs round 1 review and fix internally, then escalates round 2 FAIL and PASS", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "ct-loop-")),
+    repo = mkdtempSync(join(tmpdir(), "ct-loop-repo-")),
+    wt = join(mkdtempSync(join(tmpdir(), "ct-loop-wt-")), "worker"),
+    previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+    rmSync(wt, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  });
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  const gitWt = (...args: string[]) =>
+    execFileSync("git", args, { cwd: wt, encoding: "utf8" }).trim();
+  git("init", "-b", "main");
+  git("config", "user.email", "t@example.com");
+  git("config", "user.name", "t");
+  writeFileSync(join(repo, "a.txt"), "v1\n");
+  git("add", ".");
+  git("commit", "-m", "init");
+  git("worktree", "add", "-b", "feat/loop", wt);
+  writeFileSync(join(wt, "a.txt"), "v1-feat\n");
+  gitWt("add", ".");
+  gitWt("commit", "-m", "feat");
+  const commit1 = gitWt("rev-parse", "HEAD");
+
+  const hooks = new Map<string, Function>();
+  const handlers = new Map<string, Function>();
+  const sent: { to: string; text: string }[] = [];
+  const timelineCards: { to: string; id: string }[] = [];
+  const notifications: { title: string }[] = [];
+  const createdAgents = new Map<string, { provider: string; status: string }>();
+
+  const stop = contribute({
+    registerSettings: () => ({
+      read: async () => ({
+        status: "ready",
+        values: { ...cfg, reviewerProvider: "claude/opus", autoFixRounds: 1 },
+      }),
+    }),
+    addHook: (name: string, fn: Function) => hooks.set(name, fn),
+    handle: (contract: { name: string }, fn: Function) => handlers.set(contract.name, fn),
+    notifications: {
+      send: async (n: { title: string }) => {
+        notifications.push(n);
+      },
+    },
+  } as unknown as PluginServerContext);
+  t.after(stop);
+
+  const ctx = {
+    paseo: {
+      agents: {
+        create: async (opts: { agentId: string; config: { provider: string } }) => {
+          createdAgents.set(opts.agentId, { provider: opts.config.provider, status: "running" });
+          return {
+            send: async (text: string) => {
+              sent.push({ to: opts.agentId, text });
+            },
+          };
+        },
+        ref: (id: string) => ({
+          workspaceId: "w",
+          archivedAt: null,
+          refresh: async () => ({
+            agent: {
+              provider: createdAgents.get(id)?.provider ?? "gemini/pro",
+              model: "m",
+              status: createdAgents.get(id)?.status ?? "idle",
+              archivedAt: null,
+            },
+          }),
+          reload: async () => null,
+          send: async (text: string) => {
+            sent.push({ to: id, text });
+          },
+          timeline: {
+            append: async (card: { id: string }) => {
+              timelineCards.push({ to: id, id: card.id });
+            },
+          },
+        }),
+      },
+      workspaces: {
+        create: async () => null,
+        ref: (wsId: string) => ({
+          refresh: async () => ({
+            workspaceDirectory: wsId === "w-worker" ? wt : repo,
+            projectId: "proj-loop",
+          }),
+          agents: {
+            create: async (opts: { agentId: string; config: { provider: string } }) => {
+              createdAgents.set(opts.agentId, { provider: opts.config.provider, status: "running" });
+              return {
+                send: async (text: string) => {
+                  sent.push({ to: opts.agentId, text });
+                },
+              };
+            },
+          },
+        }),
+      },
+    },
+  };
+  const rpc = (action: unknown) =>
+    handlers.get("tower.control")!({ workspaceId: "w", action: actionSchema.parse(action) }, ctx);
+  await rpc({ op: "crown", agentId: "chief", label: "Chief" });
+  const open = await hooks.get("agent.open.before")!(
+    { request: { workspaceId: "w", agentId: "chief", purpose: "interactive", tools: [] } },
+    ctx,
+  );
+  const invoke = (name: string, agentId: string, data: unknown) =>
+    open.tools
+      .find((tool: { name: string }) => tool.name === name)
+      .execute(data, { ...ctx, agent: { id: agentId, workspaceId: "w" } });
+  await rpc({
+    op: "edit_contract",
+    track: "loop-t",
+    fields: {
+      goal: "交付模块",
+      boundary: "常规输入",
+      evidence: [{ id: "D1", text: "交付 a.txt", kind: "deliverable", noopFails: true }],
+      redLines: ["不删库"],
+      tier: "mid",
+      reviewer: "claude/opus",
+    },
+  });
+  await rpc({ op: "lock_contract", track: "loop-t" });
+  sent.length = 0;
+
+  // 1. Chief dispatches Worker into its own worktree workspace.
+  await invoke("ct_dispatch_worker", "chief", {
+    track: "loop-t",
+    goal: "实现模块",
+    workspaceId: "w-worker",
+    provider: "codex/gpt-5.4",
+    leases: ["a.txt"],
+  });
+  let st = (await rpc({ op: "get_status", data: {} })).state as State;
+  const w1 = st.workers.find((x) => x.status === "active")!;
+  assert.equal(w1.provider, "codex/gpt-5.4");
+  sent.length = 0;
+
+  // 2. Worker closes normally -> plugin auto-dispatches Reviewer WITHOUT waking Chief!
+  await invoke("ct_close_worker", w1.agentId, {
+    workerId: w1.workerId,
+    summary: "已提交",
+    delivered: [{ evidenceId: "D1", where: `commit ${commit1}` }],
+  });
+  assert.equal(
+    sent.filter((m) => m.to === "chief").length,
+    0,
+    "Chief should not be woken on routine contract Worker close",
+  );
+  st = (await rpc({ op: "get_status", data: {} })).state as State;
+  const rev1 = st.reviewers.find((r) => r.track === "loop-t" && !r.verdictId)!;
+  assert.ok(rev1, "Reviewer should be auto-dispatched");
+  assert.ok(sent.some((m) => m.to === rev1.agentId && /独立审查者/.test(m.text)));
+  sent.length = 0;
+
+  // 3. Reviewer submits round 1 FAIL -> plugin auto-sends fixBrief back to original Worker WITHOUT waking Chief!
+  await invoke("ct_submit_verdict", rev1.agentId, {
+    track: "loop-t",
+    kind: "acceptance",
+    criteria: [{ evidenceId: "D1", result: "fail", measured: "边界未覆盖", baseline: "空改不成立" }],
+    redLinesBroken: [],
+    findings: [{ title: "缺少边界处理", detail: "空输入异常", suggestion: "补判空", threatens: "boundary", reach: "常规" }],
+    summary: "第 1 轮未过",
+  });
+  assert.equal(
+    sent.filter((m) => m.to === "chief").length,
+    0,
+    "Chief should not be woken on routine round 1 FAIL",
+  );
+  assert.equal(timelineCards.length, 1, "Verdict card is still appended to Chief timeline");
+  assert.equal(notifications.length, 0, "No push notification spam on auto-retried round 1 FAIL");
+  assert.ok(
+    sent.some((m) => m.to === w1.agentId && /缺少边界处理/.test(m.text)),
+    "fixBrief should be sent directly back to the original Worker",
+  );
+  sent.length = 0;
+
+  // 4. Worker commits fix and closes -> plugin auto-rechecks with same reviewer WITHOUT waking Chief!
+  writeFileSync(join(wt, "a.txt"), "v2\n");
+  gitWt("add", ".");
+  gitWt("commit", "-m", "fix");
+  const commit2 = gitWt("rev-parse", "HEAD");
+  st = (await rpc({ op: "get_status", data: {} })).state as State;
+  const w2 = st.workers.find((x) => x.status === "active")!;
+  await invoke("ct_close_worker", w2.agentId, {
+    workerId: w2.workerId,
+    summary: "已修复",
+    delivered: [{ evidenceId: "D1", where: `commit ${commit2}` }],
+  });
+  assert.equal(sent.filter((m) => m.to === "chief").length, 0);
+  assert.ok(sent.some((m) => m.to === rev1.agentId && /第 2 轮复验/.test(m.text)));
+  sent.length = 0;
+
+  // 5. Reviewer submits round 2 FAIL -> exceeds autoFixRounds=1 -> escalates to Chief!
+  await invoke("ct_submit_verdict", rev1.agentId, {
+    track: "loop-t",
+    kind: "acceptance",
+    criteria: [{ evidenceId: "D1", result: "fail", measured: "仍有问题", baseline: "空改不成立" }],
+    redLinesBroken: [],
+    findings: [{ title: "仍有问题", detail: "复现失败", suggestion: "", threatens: "goal", reach: "常规" }],
+    summary: "第 2 轮仍未过",
+  });
+  assert.equal(
+    sent.filter((m) => m.to === "chief").length,
+    1,
+    "Round 2 FAIL exceeding autoFixRounds must wake Chief",
+  );
+  assert.equal(notifications.length, 1);
 });

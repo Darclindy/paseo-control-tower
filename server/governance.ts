@@ -716,7 +716,7 @@ export function workerContractText(c: Contract) {
       : []),
     isStudy
       ? "契约模式为【探索证伪】：证实或推翻原假设都是满分交付。独立审查者只检验实验口径是否公平对称、是否零时间穿越/泄露、对照是否齐全、脚本是否可复跑，以及报告结论是否严格停在实测数据支撑的范围内——严禁为了“报喜”挑选有利口径、隐瞒不利结果或夸大结论（越界声称会触发 threatens=claim 直接导致验收不通过）。"
-      : "质量由独立审查者另行度量，度量方式不在你的任务里：把东西做对、做完整即可，不需要自证达标，不要为了通过某个数字去调参，也不要反复跑整套验证。",
+      : "质量由独立审查者另行度量，度量方式不在你的任务里：把东西做对、做完整即可，不需要自证达标，不要为了通过某个数字去调参，也不要反复跑整套验证。报告和自述严格停在实测支撑范围内（严禁夸大覆盖或把未验证内容写成确定结论），修复问题时严禁通过放宽原有测试断言让测试变绿。",
   ]
     .filter(Boolean)
     .join("\n");
@@ -765,6 +765,23 @@ export function fixBrief(
   const open = last.criteria.filter((x) => x.result !== "pass");
   const blockingDetails = last.findings.filter((f) => f.blocking && hasFindingExtra(f));
   const stuck = failed.length >= 2;
+  // When a fresh Worker takes over after 2+ failures, surface earlier rounds' blocking
+  // finding titles so fixing this round does not re-introduce an earlier regression.
+  const priorBlockingTitles =
+    stuck && !o.sameWorker
+      ? [
+          ...new Set(
+            failed
+              .slice(0, -1)
+              .flatMap((v) =>
+                v.findings
+                  .filter((f) => f.blocking)
+                  .map((f) => f.title.trim())
+                  .filter(Boolean),
+              ),
+          ),
+        ].slice(0, 8)
+      : [];
   return [
     o.sameWorker
       ? `🔁 轨道「${c.track}」你交付的提交没有通过独立验收（第 ${last.attempt} 次）。${o.goal}`
@@ -801,6 +818,12 @@ export function fixBrief(
               }`,
           ),
           "所以先不要动手改：先弄清这些问题背后有没有共同的根源（一个错误的假设、一条有问题的数据链路、一种一再重复的写法），再决定怎么修。如果你判断目标或验收条件本身有问题，停下来说明，这比再修一轮有价值。",
+          ...(priorBlockingTitles.length
+            ? [
+                "前几轮已暴露过的阻断项（修复本轮问题时注意勿回归）：",
+                ...priorBlockingTitles.map((t) => `  - ${t}`),
+              ]
+            : []),
           "",
         ]
       : []),
@@ -882,6 +905,8 @@ export function draftText(c: Contract) {
   const line = (e: ContractFields["evidence"][number]) =>
     `- ${mark(!had.has(e.text))}${e.id}：${e.text}${e.noopFails ? "（什么都不改时不成立）" : ""}`;
   const showKind = d.kind === "study" || Boolean(prev && prev.kind !== d.kind);
+  const deliverableCount = d.evidence.filter((e) => e.kind === "deliverable").length;
+  const oversized = d.evidence.length > 6 || deliverableCount > 3;
   return [
     `**契约草稿 · ${c.track}**${prev ? `（拟替换第 ${c.revision} 版，尚未生效）` : "（尚未生效）"}`,
     ...(showKind
@@ -918,6 +943,12 @@ export function draftText(c: Contract) {
     `**档位** ${mark(prev?.tier !== d.tier)}${TIER_LABEL[d.tier]}`,
     "",
     `**审查模型** ${mark((prev?.reviewer ?? "") !== d.reviewer)}${d.reviewer || "未指定（验收时由大管家选，或用设置里的默认审查模型）"}`,
+    ...(oversized
+      ? [
+          "",
+          `💡 提示：该契约包含 ${d.evidence.length} 条交付/验收项（产出 ${deliverableCount} 项），单契约过大容易导致多轮返工；如可按独立模块或阶段拆分成 2~3 条小契约并行推进，建议先拆再锁。`,
+        ]
+      : []),
     "",
     "确认无误请输入 `/lock` 让它生效；要改哪里直接说。",
   ].join("\n");
@@ -954,4 +985,59 @@ export function verdictText(v: Verdict) {
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+/**
+ * Whether a closed contract Worker should automatically go to independent review
+ * without waking the Chief as a mechanical relay.
+ */
+export function shouldAutoReview(
+  s: State,
+  w: State["workers"][number] | undefined,
+): boolean {
+  if (!w || w.status !== "closed" || !w.briefed) return false;
+  // Honest stops (blocked / partial / invalidated) always escalate to the Chief immediately.
+  if (w.outcome && w.outcome !== "completed") return false;
+  if (!w.deliveredCommit) return false;
+  const c = contractOf(s, w.track);
+  if (!c?.locked || c.archivedAtUtc || c.halted) return false;
+  // Do not double-dispatch if a reviewer is already active on this track.
+  if (s.reviewers.some((r) => r.track === w.track && !r.verdictId)) return false;
+  return true;
+}
+
+/**
+ * Whether a routine FAIL verdict should automatically send fixBrief back to the Worker
+ * without waking the Chief. Red-line violations, INCOMPLETE verdicts, halts, and failures
+ * past cfg.autoFixRounds always escalate to the Chief.
+ */
+export function shouldAutoFix(
+  s: State,
+  v: Verdict,
+  cfg: Config,
+): { auto: boolean; reason: string } {
+  if (cfg.autoFixRounds <= 0) return { auto: false, reason: "自动修复内循环已关闭" };
+  if (v.overall !== "FAIL") return { auto: false, reason: `判决为 ${v.overall}` };
+  if (v.kind !== "acceptance") return { auto: false, reason: "仅验收判决自动回流" };
+  if (
+    v.redLinesBroken.length > 0 ||
+    v.findings.some((f) => f.blocking && f.threatens === "redline")
+  )
+    return { auto: false, reason: "涉及红线违规，须立即由大管家处理" };
+  const c = contractOf(s, v.track);
+  if (!c?.locked || c.archivedAtUtc || c.halted)
+    return { auto: false, reason: "契约未处于可继续派单状态" };
+  if (c.failStreak > cfg.autoFixRounds)
+    return {
+      auto: false,
+      reason: `连续未通过已达 ${c.failStreak} 轮（超过自动修复上限 ${cfg.autoFixRounds} 轮），升级由大管家复盘`,
+    };
+  if (s.workers.some((w) => w.track === v.track && w.status === "active"))
+    return { auto: false, reason: "该轨道已有活跃 Worker" };
+  const lastW = s.workers
+    .filter((w) => w.track === v.track && w.status === "closed" && w.briefed)
+    .at(-1);
+  if (!lastW?.workspaceId || !lastW.provider)
+    return { auto: false, reason: "缺少原 Worker 工作区或模型信息" };
+  return { auto: true, reason: "" };
 }

@@ -37,6 +37,8 @@ import {
   contractText,
   reviewerMode,
   reviewBrief,
+  shouldAutoFix,
+  shouldAutoReview,
   verdictText,
   worthWaking,
 } from "./server/governance";
@@ -715,7 +717,11 @@ export default function contribute(server: PluginServerContext) {
           { workerWorkspaceId: d.workspaceId, workerStatus: "running" },
         );
         const w = s.workers.find((x) => x.agentId === agentId && x.status === "active");
-        if (w) w.briefed = true;
+        if (w) {
+          w.briefed = true;
+          w.provider = d.provider;
+          if (d.modeId) w.modeId = d.modeId;
+        }
       });
       const bases = activeBases(current);
       const text = failed.length
@@ -1233,44 +1239,86 @@ export default function contribute(server: PluginServerContext) {
           } catch (e) {
             console.warn("Control Tower verdict card", e);
           }
-          try {
-            await chiefRef.send(
-              [
-                text,
-                "",
-                "以上判决原文已由总控台直接展示给用户。请基于原文向用户说明下一步，不要改写结论。",
-                hasDisputedClaims(v)
-                  ? "⚠️ 报告结论失真警示：审查者已核实交付物中的部分声称/结论超出实测数据支撑（threatens=claim）。严禁直接采信或向用户转述 Worker 原报告中的摘要与结论，一切汇报与后续立项只能以审查者核实的实测数据和上述阻断发现明细为准。"
-                  : "",
-                c?.halted
-                  ? `该轨道已连续 ${c.failStreak} 次未通过，派单已暂停：请把原始目标和当前状态摆给用户，由用户决定是修订契约、继续还是放弃。`
-                  : "",
-                v.overall === "PASS" && c?.locked?.kind === "study"
-                  ? `该探索证伪契约已通过独立复核（verdictId=${v.verdictId}）。若实验确立了新的路线禁令或工程纪律，可凭此 verdictId 调用 ct_add_decision 直接立下生效墓碑。`
-                  : "",
-                c?.archivedAtUtc
-                  ? "该轨道已通过验收，契约已自动归档，不再出现在你的台账里；这条轨道上若有新需求，请起草新一版契约。"
-                  : "",
-              ]
-                .filter(Boolean)
-                .join("\n"),
-              { activeTurnBehavior: "queue" },
-            );
-          } catch (e) {
-            console.warn("Control Tower verdict notify chief", e);
+        }
+        // Plugin-brokered Worker <-> Reviewer loop: send routine FAIL rounds back to the Worker
+        // directly without waking the Chief; escalate on PASS, red-line, INCOMPLETE, halt, or error.
+        let autoFixed = false;
+        let autoFixError = "";
+        const autoFix = shouldAutoFix(state, v, cfg);
+        if (autoFix.auto) {
+          const lastW = state.workers
+            .filter((w) => w.track === v.track && w.status === "closed" && w.briefed)
+            .at(-1);
+          if (lastW?.workspaceId && lastW.provider) {
+            try {
+              await dispatch(
+                lastW.workspaceId,
+                {
+                  op: "dispatch_worker",
+                  data: {
+                    track: v.track,
+                    goal: `修复第 ${v.attempt} 轮独立审查发现`,
+                    workspaceId: lastW.workspaceId,
+                    provider: lastW.provider,
+                    ...(lastW.modeId ? { modeId: lastW.modeId } : {}),
+                    leases: lastW.leases,
+                    note: "",
+                  },
+                },
+                { paseo } as PluginHandlerContext,
+              );
+              autoFixed = true;
+            } catch (e) {
+              autoFixError = e instanceof Error ? e.message : String(e);
+              console.warn("Control Tower auto-fix fallback to chief", v.track, e);
+            }
           }
         }
-        try {
-          await server.notifications.send({
-            title: `判决 ${v.overall} · ${v.track}`,
-            body: v.reasons[0] ?? v.summary ?? "",
-            key: "verdict:" + v.verdictId,
-            ...(state.chief
-              ? { open: { type: "agent" as const, agentId: state.chief.agentId } }
-              : {}),
-          });
-        } catch (e) {
-          console.warn("Control Tower verdict notification", e);
+        if (!autoFixed) {
+          if (state.chief) {
+            const chiefRef = paseo.agents.ref(state.chief.agentId);
+            try {
+              await chiefRef.send(
+                [
+                  text,
+                  "",
+                  "以上判决原文已由总控台直接展示给用户。请基于原文向用户说明下一步，不要改写结论。",
+                  autoFixError
+                    ? `⚠️ 自动回流原 Worker 修复未能启动（${autoFixError}），已转交你接手。`
+                    : "",
+                  hasDisputedClaims(v)
+                    ? "⚠️ 报告结论失真警示：审查者已核实交付物中的部分声称/结论超出实测数据支撑（threatens=claim）。严禁直接采信或向用户转述 Worker 原报告中的摘要与结论，一切汇报与后续立项只能以审查者核实的实测数据和上述阻断发现明细为准。"
+                    : "",
+                  c?.halted
+                    ? `该轨道已连续 ${c.failStreak} 次未通过，派单已暂停：请把原始目标和当前状态摆给用户，由用户决定是修订契约、继续还是放弃。`
+                    : "",
+                  v.overall === "PASS" && c?.locked?.kind === "study"
+                    ? `该探索证伪契约已通过独立复核（verdictId=${v.verdictId}）。若实验确立了新的路线禁令或工程纪律，可凭此 verdictId 调用 ct_add_decision 直接立下生效墓碑。`
+                    : "",
+                  c?.archivedAtUtc
+                    ? "该轨道已通过验收，契约已自动归档，不再出现在你的台账里；这条轨道上若有新需求，请起草新一版契约。"
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join("\n"),
+                { activeTurnBehavior: "queue" },
+              );
+            } catch (e) {
+              console.warn("Control Tower verdict notify chief", e);
+            }
+          }
+          try {
+            await server.notifications.send({
+              title: `判决 ${v.overall} · ${v.track}`,
+              body: v.reasons[0] ?? v.summary ?? "",
+              key: "verdict:" + v.verdictId,
+              ...(state.chief
+                ? { open: { type: "agent" as const, agentId: state.chief.agentId } }
+                : {}),
+            });
+          } catch (e) {
+            console.warn("Control Tower verdict notification", e);
+          }
         }
       }
     }
@@ -1409,6 +1457,7 @@ export default function contribute(server: PluginServerContext) {
           actionToApply.requirement,
           "",
           "请先弄清目标、使用边界和怎样才算成功（不清楚的地方直接问用户），再用 ct_draft_contract 起草，把工具返回的契约全文原样贴给用户。" +
+            "如果需求包含多个可解耦的独立模块或阶段，建议一次拆成 2~3 条小契约（各自独立 track）分别起草并并行推进，共用只读基座用 ct_manage_base 登记，避免把所有内容打包成一份巨型契约。" +
             (state.autoLock
               ? "用户已开启自动锁定：草稿提交后立即生效，贴给用户知悉后直接派单。"
               : "等他输入 /lock。锁定前不要派单。"),
@@ -1437,7 +1486,54 @@ export default function contribute(server: PluginServerContext) {
       // Unreviewed work is fine while it is small; past that the user should know it happened.
       const id = inputs.close_worker.parse(actionToApply.data).workerId;
       const w = state.workers.find((x) => x.workerId === id);
-      if (w?.closeNoticePending) await notifyClose(scopeId, id, paseo);
+      let autoReviewed = false;
+      if (
+        w &&
+        caller !== state.chief?.agentId &&
+        shouldAutoReview(state, w)
+      ) {
+        // Clear pending notice before awaiting review dispatch so the background watcher
+        // does not race and send a duplicate close notice to the Chief.
+        store.update(scopeId, (s) => {
+          const target = s.workers.find((x) => x.workerId === id);
+          if (target) delete target.closeNoticePending;
+        });
+        let fallbackProvider: string | undefined;
+        const c = contractOf(state, w.track);
+        if (!c?.locked?.reviewer && !cfg.reviewerProvider && state.chief?.agentId) {
+          try {
+            const chiefInfo = await paseo.agents.ref(state.chief.agentId).refresh();
+            if (chiefInfo?.agent.provider) fallbackProvider = chiefInfo.agent.provider;
+          } catch {
+            // Optional fallback; request_review will report if no reviewer model is available.
+          }
+        }
+        try {
+          await dispatch(
+            w.workspaceId ?? callerWorkspaceId,
+            {
+              op: "request_review",
+              data: {
+                track: w.track,
+                kind: "acceptance",
+                commit: w.deliveredCommit!,
+                worktree: w.worktree,
+                ...(fallbackProvider ? { provider: fallbackProvider } : {}),
+                note: "",
+              },
+            },
+            { paseo } as PluginHandlerContext,
+          );
+          autoReviewed = true;
+        } catch (e) {
+          console.warn("Control Tower auto-review fallback to chief", w.track, e);
+          store.update(scopeId, (s) => {
+            const target = s.workers.find((x) => x.workerId === id);
+            if (target) target.closeNoticePending = true;
+          });
+        }
+      }
+      if (!autoReviewed && w?.closeNoticePending) await notifyClose(scopeId, id, paseo);
       if (
         w?.unreviewed &&
         ((w.changedFiles ?? 0) > cfg.largeChangeFiles ||
