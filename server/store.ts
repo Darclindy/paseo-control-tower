@@ -30,11 +30,14 @@ export class Store {
   exists(id: string) {
     return existsSync(this.file(id));
   }
-  read(id: string, defaults: string[] = []) {
+  read(id: string) {
     const file = this.file(id);
     return existsSync(file)
       ? stateSchema.parse(JSON.parse(readFileSync(file, "utf8")))
-      : empty(id, defaults);
+      : empty(id);
+  }
+  delete(id: string) {
+    rmSync(this.file(id), { force: true });
   }
   migrate(legacyId: string, targetId: string, root?: string) {
     if (legacyId === targetId || this.exists(targetId) || !this.exists(legacyId))
@@ -74,8 +77,8 @@ export class Store {
         stateSchema.parse(JSON.parse(readFileSync(join(this.dir, n), "utf8"))),
       );
   }
-  update(id: string, fn: (s: State) => void, defaults: string[] = []) {
-    const s = this.read(id, defaults),
+  update(id: string, fn: (s: State) => void) {
+    const s = this.read(id),
       before = JSON.stringify(stateSchema.parse(s));
     fn(s);
     const body = JSON.stringify(stateSchema.parse(s));

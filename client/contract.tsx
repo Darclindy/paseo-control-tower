@@ -9,7 +9,6 @@ import {
   type RepoState,
   type SharedBase,
   type State,
-  type Tier,
   type Verdict,
 } from "../shared/contracts";
 import {
@@ -41,16 +40,7 @@ type Form = {
   boundary: string;
   evidence: EvidenceRow[];
   redLines: string;
-  tier: Tier;
   reviewer: string;
-};
-
-type BaseForm = {
-  baseId: string;
-  title: string;
-  location: string;
-  usage: string;
-  digest: string;
 };
 
 const CONTRACT_KINDS: { value: ContractKind; label: string; hint: string }[] = [
@@ -60,12 +50,6 @@ const CONTRACT_KINDS: { value: ContractKind; label: string; hint: string }[] = [
     label: "探索证伪",
     hint: "证实或推翻原假设同等算成；只验口径对称、零泄露、对照完整与结论克制",
   },
-];
-
-const TIERS: { value: Tier; label: string; hint: string }[] = [
-  { value: "low", label: "低", hint: "只验目标与红线，其余都是观察项" },
-  { value: "mid", label: "中", hint: "验目标、声称、边界内缺陷、红线" },
-  { value: "high", label: "高", hint: "同上，并允许对抗性挑战" },
 ];
 
 function toForm(track: string, f: ContractFields | null): Form {
@@ -78,7 +62,6 @@ function toForm(track: string, f: ContractFields | null): Form {
       ? f.evidence.map((e) => ({ ...e }))
       : [{ text: "", noopFails: true }],
     redLines: f?.redLines.join("\n") ?? "",
-    tier: f?.tier ?? "mid",
     reviewer: f?.reviewer ?? "",
   };
 }
@@ -100,7 +83,6 @@ function fromForm(form: Form) {
       .split("\n")
       .map((r) => r.trim())
       .filter(Boolean),
-    tier: form.tier,
     reviewer: form.reviewer.trim(),
   };
 }
@@ -196,8 +178,7 @@ export function VerdictView({ v, colors }: { v: Verdict; colors: Colors }) {
       >
         <Pill label={v.overall} color={color} backgroundColor={colors.surface0} borderColor={color} />
         <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
-          {v.track} · 契约第 {v.revision} 版 · 第 {v.attempt} 次
-          {v.kind === "challenge" ? "挑战" : "验收"}
+          {v.track} · 契约第 {v.revision} 版 · 第 {v.attempt} 次验收
         </Text>
         {claimDisputed && (
           <Pill
@@ -366,7 +347,6 @@ function ContractCard({
     : f
       ? colors.statusSuccess
       : colors.statusWarning;
-  const tierLabel = (t: Tier) => TIERS.find((x) => x.value === t)!.label;
   const shown = showAll ? [...verdicts].reverse() : verdicts.slice(-1);
   return (
     <ItemCard colors={colors} accentColor={accent}>
@@ -376,7 +356,7 @@ function ContractCard({
         </Text>
         {f ? (
           <Pill
-            label={`已锁定 · 第 ${contract.revision} 版 · 档位${tierLabel(f.tier)}`}
+            label={`已锁定 · 第 ${contract.revision} 版`}
             color={colors.statusSuccess}
             backgroundColor={colors.surface0}
             borderColor={colors.statusSuccess}
@@ -485,7 +465,7 @@ function ContractCard({
           ))}
           <Body
             colors={colors}
-            text={`红线：${draft.redLines.join("；") || "未列"} · 档位${tierLabel(draft.tier)}`}
+            text={`红线：${draft.redLines.join("；") || "未列"}`}
           />
         </View>
       )}
@@ -604,7 +584,6 @@ function ContractCard({
                     op: "request_review",
                     data: {
                       track: contract.track,
-                      kind: "acceptance",
                       commit: review.commit.trim(),
                       ...(review.provider.trim()
                         ? { provider: review.provider.trim() }
@@ -803,24 +782,6 @@ function ContractEditor({
         colors={colors}
         multiline
       />
-      <View style={{ gap: 6 }}>
-        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
-          档位 — 出错的代价
-        </Text>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-          {TIERS.map((t) => (
-            <ActionButton
-              key={t.value}
-              compact
-              label={t.label}
-              variant={form.tier === t.value ? "primary" : "secondary"}
-              colors={colors}
-              onPress={() => setForm({ ...form, tier: t.value })}
-            />
-          ))}
-        </View>
-        <Label colors={colors} text={TIERS.find((t) => t.value === form.tier)!.hint} />
-      </View>
       <FormField
         label="审查模型 — 这条轨道由谁验收（可留空）"
         placeholder="例如 codex/gpt-5.4；留空则验收时再选，或用设置里的默认审查模型"
@@ -887,7 +848,6 @@ export function GovernanceSection({
 }) {
   const [form, setForm] = useState<Form | null>(null);
   const [isNew, setIsNew] = useState(false);
-  const [baseForm, setBaseForm] = useState<BaseForm | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const live = s.contracts.filter((c) => !c.archivedAtUtc);
   const archived = s.contracts.filter((c) => c.archivedAtUtc);
@@ -903,24 +863,6 @@ export function GovernanceSection({
       return;
     if (lock && !(await run({ op: "lock_contract", track }, "契约已锁定"))) return;
     setForm(null);
-  }
-  async function saveBase() {
-    if (!baseForm) return;
-    const ok = await run(
-      {
-        op: "manage_base",
-        data: {
-          action: "set",
-          baseId: baseForm.baseId.trim(),
-          title: baseForm.title.trim(),
-          location: baseForm.location.trim(),
-          usage: baseForm.usage.trim(),
-          ...(baseForm.digest.trim() ? { digest: baseForm.digest.trim() } : {}),
-        },
-      },
-      "共享只读基座已锁定",
-    );
-    if (ok) setBaseForm(null);
   }
   return (
     <SectionCard
@@ -948,22 +890,6 @@ export function GovernanceSection({
           />
           <ActionButton
             compact
-            icon="Database"
-            label="共享基座"
-            colors={colors}
-            disabled={busy || baseForm !== null}
-            onPress={() =>
-              setBaseForm({
-                baseId: "",
-                title: "",
-                location: "",
-                usage: "",
-                digest: "",
-              })
-            }
-          />
-          <ActionButton
-            compact
             icon="Plus"
             label="新建契约"
             colors={colors}
@@ -977,14 +903,14 @@ export function GovernanceSection({
       }
     >
       {s.repo && <RepoLine repo={s.repo} colors={colors} />}
-      {(activeBases.length > 0 || baseForm !== null) && (
+      {activeBases.length > 0 && (
         <ItemCard colors={colors} accentColor={colors.accent}>
           <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700" }}>
             共享只读基座（{activeBases.length}）
           </Text>
           <Label
             colors={colors}
-            text="自动下发给所有 Worker 与独立审查者只读复用，并拦截覆盖该路径的写租约，防止各分支重复造轮子或口径漂移。"
+            text="由大管家通过 ct_manage_base 登记并自动下发给所有 Worker 与独立审查者只读复用，拦截覆盖该路径的写租约。"
           />
           {activeBases.map((b) => (
             <View
@@ -1011,22 +937,6 @@ export function GovernanceSection({
               <View style={{ flexDirection: "row", gap: 8 }}>
                 <ActionButton
                   compact
-                  label="编辑"
-                  variant="secondary"
-                  colors={colors}
-                  disabled={busy}
-                  onPress={() =>
-                    setBaseForm({
-                      baseId: b.baseId,
-                      title: b.title,
-                      location: b.location,
-                      usage: b.usage,
-                      digest: b.digest,
-                    })
-                  }
-                />
-                <ActionButton
-                  compact
                   label="归档"
                   variant="ghost"
                   colors={colors}
@@ -1041,69 +951,6 @@ export function GovernanceSection({
               </View>
             </View>
           ))}
-          {baseForm && (
-            <View style={{ gap: 8 }}>
-              <FormField
-                label="基座编号（baseId）"
-                placeholder="例如 due-15m-snapshot / rtb-heat-eval-v1"
-                value={baseForm.baseId}
-                onChangeText={(baseId) => setBaseForm({ ...baseForm, baseId })}
-                colors={colors}
-              />
-              <FormField
-                label="名称"
-                placeholder="例如 入池 +15m 对称快照底表与统一评测靶场"
-                value={baseForm.title}
-                onChangeText={(title) => setBaseForm({ ...baseForm, title })}
-                colors={colors}
-              />
-              <FormField
-                label="路径或 commit:路径"
-                placeholder="例如 .work/heat_v4/due.parquet 或 00bb2e4:evals/harness.py"
-                value={baseForm.location}
-                onChangeText={(location) => setBaseForm({ ...baseForm, location })}
-                colors={colors}
-              />
-              <FormField
-                label="复用规范（告诉 Worker 复用什么、不要重复重建什么）"
-                placeholder="例如 直接只读加载并输出全臂对比表，禁止各分支重复从原始日志重建快照"
-                value={baseForm.usage}
-                onChangeText={(usage) => setBaseForm({ ...baseForm, usage })}
-                colors={colors}
-                multiline
-              />
-              <FormField
-                label="校验哈希 / 提交（可选，项目内文件或 commit:路径会自动填充）"
-                placeholder="SHA-256 或 commit SHA"
-                value={baseForm.digest}
-                onChangeText={(digest) => setBaseForm({ ...baseForm, digest })}
-                colors={colors}
-              />
-              <View style={{ flexDirection: "row", gap: 8 }}>
-                <ActionButton
-                  compact
-                  label="锁定基座"
-                  variant="primary"
-                  colors={colors}
-                  disabled={
-                    busy ||
-                    !baseForm.baseId.trim() ||
-                    !baseForm.title.trim() ||
-                    !baseForm.location.trim() ||
-                    !baseForm.usage.trim()
-                  }
-                  onPress={() => void saveBase()}
-                />
-                <ActionButton
-                  compact
-                  label="取消"
-                  variant="ghost"
-                  colors={colors}
-                  onPress={() => setBaseForm(null)}
-                />
-              </View>
-            </View>
-          )}
         </ItemCard>
       )}
       {uncommitted.length > 0 && (
@@ -1139,7 +986,7 @@ export function GovernanceSection({
         <EmptyBox
           colors={colors}
           text="还没有意图契约。"
-          hint="契约由你填写并锁定：目标、使用边界、成功证据、红线、档位。大管家只能起草；锁定后，验收只对照这五项，判决原文直接显示在这里。"
+          hint="输入 /contract 或从旁路会话转交需求后，大管家会起草目标、使用边界、成功证据与红线供你锁定；判决原文直接显示在这里。"
         />
       )}
       {live

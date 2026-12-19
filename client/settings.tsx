@@ -51,21 +51,15 @@ function Editor({
   const toast = useToast();
   const c = theme.colors;
   const [values, set] = useState({
-    maxAgeHours: String(initial.maxAgeHours),
-    warnTurns: String(initial.warnTurns),
-    hardTurns: String(initial.hardTurns),
     failStreakHalt: String(initial.failStreakHalt),
     maxCompacts: String(initial.maxCompacts),
     chiefPreferences: initial.chiefPreferences,
-    auditPaths: initial.auditPaths.join("\n"),
-    deniedCommandPatterns: initial.deniedCommandPatterns.join("\n"),
     autoRename: initial.autoRename,
     autoRotate: initial.autoRotate,
     archiveOnPass: initial.archiveOnPass,
     largeChangeFiles: String(initial.largeChangeFiles),
     largeChangeLines: String(initial.largeChangeLines),
     autoPin: initial.autoPin,
-    notifyChief: initial.notifyChief,
     requireContract: initial.requireContract,
     reviewerProviderMustDiffer: initial.reviewerProviderMustDiffer,
     autoSyncMain: initial.autoSyncMain,
@@ -83,28 +77,17 @@ function Editor({
       : modeSetting === "default"
         ? "default"
         : "custom";
-  const lines = (text: string) =>
-    text
-      .split("\n")
-      .map((v) => v.trim())
-      .filter(Boolean);
 
   async function submit() {
     const parsed = configSchema.safeParse({
-      maxAgeHours: Number(values.maxAgeHours),
-      warnTurns: Number(values.warnTurns),
-      hardTurns: Number(values.hardTurns),
       maxCompacts: Number(values.maxCompacts),
       chiefPreferences: values.chiefPreferences.trim(),
-      auditPaths: lines(values.auditPaths),
-      deniedCommandPatterns: lines(values.deniedCommandPatterns),
       autoRename: values.autoRename,
       autoRotate: values.autoRotate,
       archiveOnPass: values.archiveOnPass,
       largeChangeFiles: Math.max(1, Math.round(Number(values.largeChangeFiles)) || 5),
       largeChangeLines: Math.max(1, Math.round(Number(values.largeChangeLines)) || 150),
       autoPin: values.autoPin,
-      notifyChief: values.notifyChief,
       requireContract: values.requireContract,
       reviewerProviderMustDiffer: values.reviewerProviderMustDiffer,
       failStreakHalt: Math.max(1, Math.round(Number(values.failStreakHalt)) || 5),
@@ -185,59 +168,6 @@ function Editor({
               value={values.autoRotate}
               onValueChange={(v) => set({ ...values, autoRotate: v })}
             />
-          </SettingsCard>
-        </SettingsSection>
-
-        <SettingsSection title="审计监听与命令红线">
-          <SettingsCard>
-            <SettingsRow
-              label="审计监听路径"
-              hint="每行一条工作区相对路径，对所有项目生效；留空关闭"
-            >
-              <TextInput
-                multiline
-                value={values.auditPaths}
-                onChangeText={(v) => set({ ...values, auditPaths: v })}
-                placeholder="docs/audits/LATEST_REPORT.md"
-                placeholderTextColor={c.foregroundMuted}
-                style={{
-                  color: c.foreground,
-                  backgroundColor: c.surface2,
-                  borderColor: c.border,
-                  borderWidth: 1,
-                  borderRadius: 8,
-                  padding: 10,
-                  minHeight: 72,
-                  fontSize: 13,
-                  textAlignVertical: "top",
-                }}
-              />
-            </SettingsRow>
-            <SettingsRow
-              label="默认禁止命令正则"
-              hint="每行一条正则，对新建项目工作区生效"
-            >
-              <TextInput
-                multiline
-                value={values.deniedCommandPatterns}
-                onChangeText={(v) =>
-                  set({ ...values, deniedCommandPatterns: v })
-                }
-                placeholder="rm\s+-rf"
-                placeholderTextColor={c.foregroundMuted}
-                style={{
-                  color: c.foreground,
-                  backgroundColor: c.surface2,
-                  borderColor: c.border,
-                  borderWidth: 1,
-                  borderRadius: 8,
-                  padding: 10,
-                  minHeight: 72,
-                  fontSize: 13,
-                  textAlignVertical: "top",
-                }}
-              />
-            </SettingsRow>
           </SettingsCard>
         </SettingsSection>
 
@@ -373,12 +303,6 @@ function Editor({
               hint="设为大管家或换班时自动冠名会话标题"
               value={values.autoRename}
               onValueChange={(v) => set({ ...values, autoRename: v })}
-            />
-            <SettingsSwitch
-              label="新审计告警自动排队提醒大管家"
-              hint="监听到 PREMISE_ALERT / ACTION REQUIRED 更新时自动发消息唤醒大管家"
-              value={values.notifyChief}
-              onValueChange={(v) => set({ ...values, notifyChief: v })}
             />
           </SettingsCard>
         </SettingsSection>

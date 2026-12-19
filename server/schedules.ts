@@ -2,13 +2,11 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import type {
-  FindingSeverity,
   NotifyPolicy,
   ScheduleFinding,
   ScheduleKind,
   ScheduleRecord,
   ScheduleReport,
-  ScheduleTier,
   ScheduleVerdict,
 } from "../shared/contracts";
 import { normalizeAuditPath } from "./audit";
@@ -49,6 +47,16 @@ export interface RawScheduleDetail {
   nextRunAt?: string | null;
   lastRunAt?: string | null;
   runs?: RawScheduleRun[];
+}
+
+interface RawScheduleListItem {
+  id: string;
+  name?: string | null;
+  cadence?: unknown;
+  target?: unknown;
+  status?: string | null;
+  nextRunAt?: string | null;
+  lastRunAt?: string | null;
 }
 
 function normPath(p: string) {
@@ -99,7 +107,6 @@ export function resolveRunFailure(seen: Seen | undefined, now: string): Seen | u
 
 export function formatScheduleAlert(opts: {
   name: string;
-  tier?: ScheduleTier;
   kind?: ScheduleKind;
   verdict: string;
   summary: string;
@@ -107,7 +114,6 @@ export function formatScheduleAlert(opts: {
   reportPath: string | null;
   error: string | null;
 }) {
-  // One kind of patrol: the tier split was never used and is ignored.
   const header =
     opts.kind === "job"
       ? `⏰ [定时任务汇报] ${opts.name} · ${opts.verdict}`
@@ -120,7 +126,6 @@ export function formatScheduleAlert(opts: {
     opts.summary ? `摘要：${opts.summary}` : "",
     opts.error ? `错误：${opts.error}` : "",
     ...opts.findings.slice(0, maxFindings).map((f, i) => {
-      // "New" is the plugin's ledger speaking, not the reporter's wording.
       const age = f.reopened
         ? "曾关闭后复发"
         : f.repeat
@@ -137,150 +142,35 @@ export function formatScheduleAlert(opts: {
   return lines.join("\n");
 }
 
-function stripMarkdown(s: string) {
-  return s
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/[*`]+/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function inferSeverity(text: string): FindingSeverity {
-  if (
-    /(P0|红灯|阻断|断裂|崩溃|PREMISE_ALERT|ACTION REQUIRED|OOM|DOWN|CRITICAL|严重)/i.test(
-      text,
-    )
-  )
-    return "critical";
-  if (/(P1|P2|告警|警告|异常|失败|失真|漂移|超|空壳|EMPTY_SHELL|WATCH|REJECT|BLOCK|叫停|止损|证伪|待处理|漏录|超时)/i.test(text))
-    return "warning";
-  return "info";
-}
-
-function inferCategory(text: string): string {
-  if (/(策略|假设|证伪|样本|实验|模型|指标|回测|评估)/i.test(text))
-    return "strategy";
-  if (/(Parquet|数据库|分区|数据湖|同步|回填|ETL|schema|迁移|一致性)/i.test(text))
-    return "data";
-  if (/(dev|prod|staging|备份|监控|OOM|服务|归档|磁盘|延迟|轮询|429|500|docker|systemd|backup|ci)/i.test(text))
-    return "ops";
-  return "general";
-}
-
-function splitTitleDetail(cleaned: string): { title: string; detail: string } {
-  const m = cleaned.match(/^([^：:]{4,64})[：:]\s*(.+)$/);
-  if (m) {
-    return {
-      title: m[1].trim(),
-      detail: m[2].length > 260 ? m[2].slice(0, 257) + "…" : m[2].trim(),
-    };
-  }
-  return cleaned.length > 90
-    ? {
-        title: cleaned.slice(0, 87) + "…",
-        detail: cleaned.length > 260 ? cleaned.slice(0, 257) + "…" : cleaned,
-      }
-    : { title: cleaned, detail: "" };
-}
-
-export function parseScheduleOutput(
-  output: string,
-  root: string,
-): {
-  verdict: ScheduleVerdict;
+function summarizePlainOutput(output: string, root: string): {
   summary: string;
-  findings: ScheduleFinding[];
   reportPath: string | null;
 } {
   const text = output || "";
-  let verdict: ScheduleVerdict = "UNKNOWN";
-  if (/PREMISE_ALERT|ACTION REQUIRED|🔴\s*CRITICAL/i.test(text)) {
-    verdict = "CRITICAL";
-  } else if (/DRIFT_WARNING/i.test(text)) {
-    verdict = "WARNING";
-  } else if (/\bWATCH\b|🟡\s*WATCH/i.test(text)) {
-    verdict = "WATCH";
-  } else if (/NO_MATERIAL_CHANGE/i.test(text)) {
-    verdict = "NO_MATERIAL_CHANGE";
-  } else if (/HEALTHY|ALIGNED|🟢/i.test(text)) {
-    verdict = "HEALTHY";
-  }
-
-  // Extract first local markdown report path from file:/// links or relative data/docs paths
   let reportPath: string | null = null;
   const fileLink = text.match(/file:\/\/\/([^)\s"'`]+\.md)/i);
   if (fileLink) {
     const raw = decodeURIComponent(fileLink[1]).replace(/^\/([a-z]:\/)/i, "$1");
     reportPath = normalizeAuditPath(root, raw);
   } else {
-    const relLink = text.match(
-      /(?:data|docs)\/[A-Za-z0-9_./-]+\.md/i,
-    );
+    const relLink = text.match(/(?:data|docs)\/[A-Za-z0-9_./-]+\.md/i);
     if (relLink) reportPath = normalizeAuditPath(root, relLink[0]);
   }
-
-  const lines = text
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-
-  const findings: ScheduleFinding[] = [];
-  const seen = new Set<string>();
-  const addFinding = (raw: string) => {
-    const cleaned = stripMarkdown(raw)
-      .replace(/^[-•*]\s*/, "")
-      .replace(/^\d+\.\s*/, "")
-      .trim();
-    if (cleaned.length < 12) return;
-    if (/[:：]$/.test(cleaned)) return;
-    if (/^(详细报告|最新快照|巡检台账|产物|状态)[:：]/.test(cleaned)) return;
-    const { title, detail } = splitTitleDetail(cleaned);
-    if (seen.has(title)) return;
-    seen.add(title);
-    findings.push({
-      id: `parsed-${findings.length + 1}`,
-      severity: inferSeverity(cleaned),
-      category: inferCategory(cleaned),
-      title,
-      detail,
-      suggestion: "",
-      status: "open",
-    });
-  };
-
-  // Pass 1: high-signal lines
-  for (const l of lines) {
-    if (findings.length >= 6) break;
-    if (
-      /^([-*•]|\d+\.)\s+/.test(l) &&
-      /(P0|P1|红灯|红线|阻断|告警|异常|失败|失真|断裂|漂移|超|空壳|EMPTY_SHELL|REJECT|BLOCK|叫停|止损|证伪|待处理|漏录|超时|崩溃)/i.test(
-        l,
+  const firstLine =
+    text
+      .split(/\r?\n/)
+      .map((l) =>
+        l
+          .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+          .replace(/[#*`]+/g, "")
+          .replace(/\s+/g, " ")
+          .trim(),
       )
-    ) {
-      addFinding(l);
-    }
-  }
-
-  // Pass 2: fallback to numbered bullets if pass 1 found few items
-  if (findings.length < 3) {
-    for (const l of lines) {
-      if (findings.length >= 5) break;
-      if (/^\d+\.\s+/.test(l)) addFinding(l);
-    }
-  }
-
-  let summary = "";
-  for (const l of lines) {
-    if (l.startsWith("#")) continue;
-    const c = stripMarkdown(l);
-    if (c.length >= 10) {
-      summary = c.length > 180 ? c.slice(0, 177) + "…" : c;
-      break;
-    }
-  }
-  if (!summary && findings.length) summary = findings[0].title;
-
-  return { verdict, summary, findings, reportPath };
+      .find((l) => l.length >= 8) ?? "";
+  return {
+    summary: firstLine.length > 180 ? firstLine.slice(0, 177) + "…" : firstLine,
+    reportPath,
+  };
 }
 
 function resolveWindowsDirectPaseo(): {
@@ -297,7 +187,6 @@ function resolveWindowsDirectPaseo(): {
     if (!existsSync(cmdPath)) continue;
     let binDir = dirname(cmdPath);
     if (!existsSync(join(binDir, "..", "..", "Paseo.exe"))) {
-      // Wrapper shim pointing to BUNDLED_CLI
       try {
         const text = readFileSync(cmdPath, "utf8");
         const m = text.match(/BUNDLED_CLI=([^"\r\n]+)/i);
@@ -359,24 +248,54 @@ async function runPaseoCli(
   return res.stdout;
 }
 
+// Incremental schedule inspect cache: avoids spawning N `schedule inspect` CLI calls
+// when `schedule ls` shows no change in status, lastRunAt, nextRunAt or definition.
+const scheduleDetailCache = new Map<
+  string,
+  { sig: string; detail: RawScheduleDetail }
+>();
+
 export async function fetchAllSchedules(
   home: string,
 ): Promise<RawScheduleDetail[]> {
   const lsRaw = await runPaseoCli(["schedule", "ls", "--json"], home);
-  const items = JSON.parse(lsRaw) as Array<{ id: string }>;
+  const items = JSON.parse(lsRaw) as RawScheduleListItem[];
   if (!Array.isArray(items) || !items.length) return [];
+  const liveKeys = new Set<string>();
   const results: RawScheduleDetail[] = [];
   for (const item of items) {
     if (!item?.id) continue;
+    const cacheKey = `${home}:${item.id}`;
+    liveKeys.add(cacheKey);
+    const sig = JSON.stringify([
+      item.name ?? null,
+      item.cadence ?? null,
+      item.target ?? null,
+      item.status ?? null,
+      item.nextRunAt ?? null,
+      item.lastRunAt ?? null,
+    ]);
+    const hit = scheduleDetailCache.get(cacheKey);
+    if (hit && hit.sig === sig) {
+      results.push(hit.detail);
+      continue;
+    }
     try {
       const raw = await runPaseoCli(
         ["schedule", "inspect", item.id, "--json"],
         home,
       );
-      results.push(JSON.parse(raw) as RawScheduleDetail);
+      const detail = JSON.parse(raw) as RawScheduleDetail;
+      scheduleDetailCache.set(cacheKey, { sig, detail });
+      results.push(detail);
     } catch (e) {
       console.warn("Control Tower schedule inspect", item.id, e);
+      if (hit) results.push(hit.detail);
     }
+  }
+  for (const key of scheduleDetailCache.keys()) {
+    if (key.startsWith(home + ":") && !liveKeys.has(key))
+      scheduleDetailCache.delete(key);
   }
   return results;
 }
@@ -456,23 +375,10 @@ export function mergeScheduleRecord(
         source: "parsed",
         acked: false,
       };
-    } else if (latestRun.output) {
-      const parsed = parseScheduleOutput(latestRun.output, root);
-      lastReport = {
-        runId: latestRun.id,
-        agentId: latestRun.agentId ?? null,
-        status: latestRun.status,
-        startedAtUtc: latestRun.startedAt ?? null,
-        endedAtUtc: latestRun.endedAt ?? null,
-        verdict: parsed.verdict,
-        summary: parsed.summary,
-        findings: parsed.findings,
-        reportPath: parsed.reportPath,
-        error: null,
-        source: "parsed",
-        acked: false,
-      };
     } else {
+      // Managed schedules submit structured reports via ct_submit_report; for uninstrumented
+      // runs we record a quiet summary without regex-inventing noisy findings.
+      const plain = summarizePlainOutput(latestRun.output ?? "", root);
       lastReport = {
         runId: latestRun.id,
         agentId: latestRun.agentId ?? null,
@@ -480,12 +386,12 @@ export function mergeScheduleRecord(
         startedAtUtc: latestRun.startedAt ?? null,
         endedAtUtc: latestRun.endedAt ?? null,
         verdict: "UNKNOWN",
-        summary: "",
+        summary: plain.summary,
         findings: [],
-        reportPath: null,
+        reportPath: plain.reportPath,
         error: latestRun.error ?? null,
         source: "parsed",
-        acked: false,
+        acked: true,
       };
     }
   }
@@ -493,7 +399,6 @@ export function mergeScheduleRecord(
   return {
     scheduleId: detail.id,
     name: detail.name || detail.id,
-    tier: existing?.tier ?? "liveness",
     kind: existing?.kind ?? "patrol",
     cron: detail.cadence?.expression || "",
     timezone: detail.cadence?.timezone || "Asia/Shanghai",

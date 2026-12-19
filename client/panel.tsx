@@ -27,7 +27,6 @@ import {
   type ScheduleFinding,
   type ScheduleKind,
   type ScheduleRecord,
-  type ScheduleTier,
   type ScheduleVerdict,
 } from "../shared/contracts";
 import {
@@ -124,8 +123,6 @@ function findingSeverityMeta(sev: FindingSeverity, colors: Colors) {
 }
 
 function findingStatusMeta(status: FindingStatus, colors: Colors) {
-  if (status === "promoted")
-    return { label: "已转红牌", color: colors.statusDanger };
   if (status === "resolved")
     return { label: "已解决", color: colors.statusSuccess };
   if (status === "dismissed")
@@ -160,20 +157,23 @@ export function Badge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
   );
 
   if (isChiefWorkspace && s.chief) {
-    const openAlerts = s.redAlerts.filter((a) => a.status === "open");
-    const unackedAudits = s.auditFiles.filter((a) => a.unacked).length;
+    const failingSentinels = s.sentinels.filter(
+      (t) =>
+        t.enabled &&
+        t.when === "interval" &&
+        t.lastOk === false &&
+        (t.failCount ?? 1) >= (t.failThreshold ?? 1),
+    );
     const unackedScheduleIssues = s.schedules.filter(
       (sc) =>
         sc.lastReport &&
         !sc.lastReport.acked &&
         isScheduleIssue(sc.lastReport.verdict),
     );
-    const alertCount =
-      openAlerts.length + unackedAudits + unackedScheduleIssues.length;
+    const alertCount = failingSentinels.length + unackedScheduleIssues.length;
     const hasCritical =
       s.chief.handoffRequired ||
-      unackedAudits > 0 ||
-      openAlerts.some((a) => a.severity === "critical") ||
+      failingSentinels.some((t) => t.severity === "critical") ||
       unackedScheduleIssues.some(
         (sc) =>
           sc.lastReport?.verdict === "CRITICAL" ||
@@ -977,7 +977,7 @@ function ScheduleCard({
                         />
                       </>
                     )}
-                    {f.status !== "open" && f.status !== "promoted" && (
+                    {f.status !== "open" && (
                       <ActionButton
                         icon="RotateCcw"
                         label="重新打开"
@@ -1090,7 +1090,6 @@ export function TowerBoard({
   const [modal, setModal] = useState<ModalKind>("");
   const [fields, setFields] = useState<Record<string, string>>({});
   const [schedulePolicy, setSchedulePolicy] = useState<NotifyPolicy>("on_issue");
-  const [scheduleTier, setScheduleTier] = useState<ScheduleTier>("liveness");
   const [scheduleKind, setScheduleKind] = useState<ScheduleKind>("patrol");
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(
     null,
@@ -1138,7 +1137,13 @@ export function TowerBoard({
   const chief = s.chief;
   const activeWorkers = s.workers.filter((w) => w.status === "active");
   const closedWorkers = s.workers.filter((w) => w.status === "closed");
-  const openAlerts = s.redAlerts.filter((a) => a.status === "open");
+  const failingSentinels = s.sentinels.filter(
+    (t) =>
+      t.enabled &&
+      t.when === "interval" &&
+      t.lastOk === false &&
+      (t.failCount ?? 1) >= (t.failThreshold ?? 1),
+  );
   const activeDecisions = s.decisions.filter((d) => d.status === "active");
   const supersededDecisions = s.decisions.filter(
     (d) => d.status === "superseded",
@@ -1167,7 +1172,7 @@ export function TowerBoard({
             generation={s.generation || 1}
             summary={{
               workers: activeWorkers.length,
-              alerts: openAlerts.length,
+              alerts: failingSentinels.length,
               schedules: s.schedules.length,
               scheduleIssues: unackedScheduleIssues,
               decisions: activeDecisions.length,
@@ -1391,7 +1396,6 @@ export function TowerBoard({
                 disabled={busy}
                 onPress={() => {
                   setEditingScheduleId(null);
-                  setScheduleTier("liveness");
                   setScheduleKind("patrol");
                   setSchedulePolicy("on_issue");
                   openModal("schedule", {
@@ -1440,7 +1444,6 @@ export function TowerBoard({
               }
               onEdit={() => {
                 setEditingScheduleId(sc.scheduleId);
-                setScheduleTier(sc.tier ?? "liveness");
                 setScheduleKind(sc.kind ?? "patrol");
                 setSchedulePolicy(sc.notifyPolicy);
                 openModal("schedule", {
@@ -1515,127 +1518,7 @@ export function TowerBoard({
           ))}
         </SectionCard>
 
-        {/* 6. External audit reports: only for projects that actually track report files */}
-        {s.auditFiles.length > 0 && (
-          <>
-        <SectionCard
-          icon="ClipboardCheck"
-          title="外部审计报告"
-          count={s.auditFiles.length}
-          colors={c}
-        >
-          {s.auditFiles.map((a) => {
-            const stale = Date.now() - Date.parse(a.mtimeUtc) > 4 * 3600000;
-            const verdictColor =
-              a.verdict === "PREMISE_ALERT"
-                ? c.statusDanger
-                : a.verdict === "ACTION REQUIRED"
-                  ? c.statusWarning
-                  : c.statusSuccess;
-            return (
-              <ItemCard
-                key={a.path}
-                colors={c}
-                accentColor={a.unacked ? verdictColor : c.statusSuccess}
-              >
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 6,
-                      flexWrap: "wrap",
-                      flex: 1,
-                    }}
-                  >
-                    <Pill
-                      label={a.verdict}
-                      color={verdictColor}
-                      backgroundColor={c.surface1}
-                      borderColor={verdictColor}
-                    />
-                    <Text
-                      style={{
-                        color: c.foreground,
-                        fontSize: 13,
-                        fontWeight: "600",
-                      }}
-                    >
-                      {a.path}
-                    </Text>
-                    <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-                      {`${formatAge(a.mtimeUtc)}前`}
-                    </Text>
-                    {stale && (
-                      <Pill
-                        icon="Clock"
-                        label="超过 4 小时"
-                        color={c.statusWarning}
-                        backgroundColor={c.surface1}
-                        borderColor={c.statusWarning}
-                      />
-                    )}
-                  </View>
-
-                  <View style={{ flexDirection: "row", gap: 6 }}>
-                    <ActionButton
-                      icon="FileText"
-                      label="打开报告"
-                      compact
-                      variant="secondary"
-                      onPress={() =>
-                        workspaceLayout.open({
-                          panelId: "paseo/file",
-                          params: { path: a.path },
-                        })
-                      }
-                      colors={c}
-                    />
-                    {a.unacked ? (
-                      <ActionButton
-                        icon="CheckCheck"
-                        label="确认已读"
-                        compact
-                        variant="primary"
-                        disabled={busy}
-                        onPress={() =>
-                          void run(
-                            {
-                              op: "ack_audit",
-                              data: { path: a.path, sha256: a.sha256 },
-                            },
-                            "审计报告已确认",
-                          )
-                        }
-                        colors={c}
-                      />
-                    ) : (
-                      <Pill
-                        icon="Check"
-                        label="已处理"
-                        color={c.statusSuccess}
-                        backgroundColor={c.surface1}
-                        borderColor={c.border}
-                      />
-                    )}
-                  </View>
-                </View>
-              </ItemCard>
-            );
-          })}
-        </SectionCard>
-          </>
-        )}
-
-        {/* 7. Immutable Decisions (Tombstones) */}
+        {/* 6. Immutable Decisions (Tombstones) */}
         <SectionCard
           icon="Lock"
           title="已定案决策（墓碑）"
@@ -2429,7 +2312,6 @@ export function TowerBoard({
                         action: "update",
                         scheduleId: editingScheduleId,
                         name: fields.name,
-                        tier: scheduleTier,
                         kind: scheduleKind,
                         cron: fields.cron,
                         timezone: fields.timezone || "Asia/Shanghai",
@@ -2449,7 +2331,6 @@ export function TowerBoard({
                       data: {
                         action: "create",
                         name: fields.name,
-                        tier: scheduleTier,
                         kind: scheduleKind,
                         cron: fields.cron,
                         timezone: fields.timezone || "Asia/Shanghai",

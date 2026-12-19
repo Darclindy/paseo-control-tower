@@ -62,16 +62,6 @@ export type InboxItem =
     }
   | {
       id: string;
-      group: "blocker" | "attention";
-      kind: "alert";
-      state: State;
-      workspaceId: string;
-      projectName: string;
-      alert: State["redAlerts"][number];
-      countsInBadge: boolean;
-    }
-  | {
-      id: string;
       group: "approval";
       kind: "contract_draft";
       state: State;
@@ -118,16 +108,6 @@ export type InboxItem =
       workspaceId: string;
       projectName: string;
       schedule: ScheduleRecord;
-      countsInBadge: boolean;
-    }
-  | {
-      id: string;
-      group: "attention";
-      kind: "audit_unacked";
-      state: State;
-      workspaceId: string;
-      projectName: string;
-      audit: State["auditFiles"][number];
       countsInBadge: boolean;
     };
 
@@ -181,10 +161,8 @@ export function isVisibleProject(s: State) {
       s.bases.some((b) => b.status === "active") ||
       s.sentinels.length ||
       s.schedules.length ||
-      s.redAlerts.some((a) => a.status === "open") ||
       s.decisions.some((d) => d.status === "proposed") ||
-      s.insights.some((i) => i.status === "new" || i.status === "kept") ||
-      s.auditFiles.some((a) => a.unacked),
+      s.insights.some((i) => i.status === "new" || i.status === "kept"),
   );
 }
 
@@ -212,8 +190,7 @@ export function buildInbox(states: State[]): InboxModel {
     const workspaceId = targetWorkspaceOf(s);
     const projectItems: InboxItem[] = [];
 
-    // 1. Failing interval sentinels (deduplicate their mirrored sentinel:<id> red alerts below).
-    const shownSentinelAlerts = new Set<string>();
+    // 1. Sentinels: pending command proposals (approval) & failing interval sentinels.
     for (const t of s.sentinels) {
       if (t.proposedCommand) {
         projectItems.push({
@@ -234,7 +211,6 @@ export function buildInbox(states: State[]): InboxModel {
         (t.failCount ?? 1) < (t.failThreshold ?? 1)
       )
         continue;
-      shownSentinelAlerts.add("sentinel:" + t.sentinelId);
       projectItems.push({
         id: `${s.workspaceId}:sentinel:${t.sentinelId}`,
         group: t.severity === "critical" ? "blocker" : "attention",
@@ -364,36 +340,6 @@ export function buildInbox(states: State[]): InboxModel {
         projectName,
         insight: i,
         countsInBadge: i.status === "new",
-      });
-    }
-
-    // 8. Open red alerts (excluding alerts already represented by a failing sentinel card).
-    for (const a of s.redAlerts) {
-      if (a.status !== "open" || shownSentinelAlerts.has(a.alertId)) continue;
-      projectItems.push({
-        id: `${s.workspaceId}:alert:${a.alertId}`,
-        group: a.severity === "critical" ? "blocker" : "attention",
-        kind: "alert",
-        state: s,
-        workspaceId,
-        projectName,
-        alert: a,
-        countsInBadge: true,
-      });
-    }
-
-    // 9. Unacked external audit files.
-    for (const a of s.auditFiles) {
-      if (!a.unacked) continue;
-      projectItems.push({
-        id: `${s.workspaceId}:audit:${a.path}`,
-        group: "attention",
-        kind: "audit_unacked",
-        state: s,
-        workspaceId,
-        projectName,
-        audit: a,
-        countsInBadge: true,
       });
     }
 

@@ -29,7 +29,7 @@ import {
   titleKey,
 } from "./governance";
 
-export function empty(workspaceId: string, defaults: string[] = []): State {
+export function empty(workspaceId: string): State {
   return {
     workspaceId,
     root: "",
@@ -39,7 +39,6 @@ export function empty(workspaceId: string, defaults: string[] = []): State {
     autoLock: false,
     chief: null,
     workers: [],
-    redAlerts: [],
     contracts: [],
     contractRequest: null,
     reviewers: [],
@@ -51,8 +50,6 @@ export function empty(workspaceId: string, defaults: string[] = []): State {
     insights: [],
     sentinels: [],
     advisorAgentIds: [],
-    auditFiles: [],
-    deniedCommandPatterns: defaults,
   };
 }
 
@@ -124,15 +121,11 @@ export function crown(
 ) {
   if (s.workers.some((w) => w.status === "active" && w.agentId === agentId))
     throw Error("请先关闭该 Worker");
-  const { maxAgeHours, warnTurns, hardTurns, maxCompacts } = cfg;
   s.chief = {
     agentId,
     label,
     workspaceId,
-    maxAgeHours,
-    warnTurns,
-    hardTurns,
-    maxCompacts,
+    maxCompacts: cfg.maxCompacts,
     boundAtUtc: new Date().toISOString(),
     turns: 0,
     compactCount: 0,
@@ -197,11 +190,6 @@ export function apply(
     case "get_status":
     case "sync_schedules":
       return;
-    case "prepare_handoff": {
-      const d = inputs.prepare_handoff.parse(a.data);
-      if (d.notes !== undefined) s.handoffNotes = d.notes;
-      return;
-    }
     case "crown":
       if (s.chief?.agentId === a.agentId) {
         if (a.workspaceId && !s.chief.workspaceId)
@@ -213,9 +201,6 @@ export function apply(
     case "off":
       if (s.chief?.agentId !== a.agentId) throw Error("当前会话不是大管家");
       s.chief = null;
-      return;
-    case "rules":
-      s.deniedCommandPatterns = a.patterns;
       return;
     case "set_auto_lock":
       s.autoLock = a.on;
@@ -236,11 +221,12 @@ export function apply(
             `共享只读基座保护：租约与生效中的共享基座「${b.baseId}」（${b.location}）重叠；基座仅供各轨道只读复用，确需更新请先归档该基座`,
           );
       }
-      for (const w of s.workers.filter((w) => w.status === "active")) {
-        if (w.agentId === d.agentId)
-          throw Error(
-            `Worker 或资源租约冲突：该会话已登记（workerId=${w.workerId}，租约：${w.leases.join(", ")}），请直接复用，无需重复登记`,
-          );
+      const existingSelf = s.workers.find(
+        (w) => w.status === "active" && w.agentId === d.agentId,
+      );
+      for (const w of s.workers.filter(
+        (w) => w.status === "active" && w.agentId !== d.agentId,
+      )) {
         if (
           [w.worktree, ...w.leases]
             .map((v) => resource(v, s.root))
@@ -249,6 +235,17 @@ export function apply(
           throw Error(
             `Worker 或资源租约冲突：与在跑 Worker(${w.workerId}，租约：${w.leases.join(", ")}) 的目录或资源重叠`,
           );
+      }
+      if (existingSelf) {
+        existingSelf.track = d.track;
+        existingSelf.goal = d.goal;
+        existingSelf.worktree = d.worktree;
+        existingSelf.leases = d.leases;
+        if (meta?.workerWorkspaceId)
+          existingSelf.workspaceId = meta.workerWorkspaceId;
+        if (meta?.workerStatus)
+          existingSelf.lastObservedStatus = meta.workerStatus;
+        return;
       }
       s.workers.push({
         ...d,
@@ -417,51 +414,6 @@ export function apply(
         cfg,
         now,
       );
-      return;
-    }
-    case "manage_alert": {
-      const d = inputs.manage_alert.parse(a.data);
-      if (d.action === "open") {
-        const { action, alertId: customId, ...fields } = d;
-        const alertId = customId ?? randomUUID();
-        if (
-          s.redAlerts.some(
-            (x) => x.status === "open" && x.alertId === alertId,
-          )
-        )
-          throw Error("已存在未闭环的同名红牌：" + alertId);
-        s.redAlerts.push({
-          ...fields,
-          alertId,
-          status: "open",
-          openedAtUtc: now,
-          resolvedAtUtc: null,
-        });
-      } else {
-        const alert = s.redAlerts.find((x) => x.alertId === d.alertId);
-        if (!alert) throw Error("未知红牌：" + d.alertId);
-        if (alert.status === "open")
-          Object.assign(alert, { status: "resolved", resolvedAtUtc: now });
-        prune(s);
-      }
-      return;
-    }
-    case "ack_audit": {
-      const d = inputs.ack_audit.parse(a.data),
-        normalized = d.path.replace(/\\/g, "/"),
-        audit = s.auditFiles.find(
-          (x) => x.path === d.path || x.path === normalized,
-        );
-      if (!audit)
-        throw Error(
-          "未找到该审计报告记录（请确认已在总控台配置监听路径，或传入正确的相对路径）：" +
-            d.path,
-        );
-      if (audit.sha256 !== d.sha256)
-        throw Error(
-          `审计报告内容已更新（哈希不匹配，当前为 ${audit.sha256.slice(0, 12)}…），请重新阅读后再确认`,
-        );
-      audit.unacked = false;
       return;
     }
     case "add_decision": {
@@ -743,7 +695,6 @@ export function apply(
         s.schedules.push({
           scheduleId,
           name: scheduleId,
-          tier: "liveness",
           kind: "patrol",
           cron: "",
           timezone: "Asia/Shanghai",
@@ -766,58 +717,14 @@ export function apply(
         const target = s.schedules.find((x) => x.scheduleId === d.scheduleId);
         if (!target) throw Error("未知定时计划：" + d.scheduleId);
         if (target.lastReport) target.lastReport.acked = true;
-      } else if (d.action === "update" && (d.notifyPolicy || d.tier || d.kind)) {
+      } else if (d.action === "update" && (d.notifyPolicy || d.kind)) {
         const target = s.schedules.find((x) => x.scheduleId === d.scheduleId);
         if (target) {
           if (d.notifyPolicy) target.notifyPolicy = d.notifyPolicy;
-          if (d.tier) target.tier = d.tier;
           if (d.kind) target.kind = d.kind;
         }
       } else if (d.action === "delete") {
         s.schedules = s.schedules.filter((x) => x.scheduleId !== d.scheduleId);
-      } else if (d.action === "upsert_finding") {
-        const target = s.schedules.find((x) => x.scheduleId === d.scheduleId);
-        if (!target) throw Error("未知定时计划：" + d.scheduleId);
-        if (!target.lastReport) {
-          target.lastReport = {
-            runId: randomUUID(),
-            agentId: null,
-            status: "manual",
-            startedAtUtc: now,
-            endedAtUtc: now,
-            verdict:
-              d.finding.severity === "critical" ? "CRITICAL" : "WARNING",
-            summary: d.finding.title,
-            findings: [],
-            reportPath: null,
-            error: null,
-            source: "tool",
-            acked: false,
-          };
-        }
-        const id = d.finding.id ?? randomUUID().slice(0, 8);
-        const existingIdx = target.lastReport.findings.findIndex(
-          (f) => f.id === id,
-        );
-        const nextFinding: ScheduleFinding = {
-          id,
-          severity: d.finding.severity,
-          category: d.finding.category || "general",
-          title: d.finding.title,
-          detail: d.finding.detail,
-          suggestion: d.finding.suggestion,
-          status:
-            d.finding.status ??
-            (existingIdx >= 0
-              ? target.lastReport.findings[existingIdx].status
-              : "open"),
-          alertId:
-            existingIdx >= 0
-              ? target.lastReport.findings[existingIdx].alertId
-              : undefined,
-        };
-        if (existingIdx >= 0) target.lastReport.findings[existingIdx] = nextFinding;
-        else target.lastReport.findings.push(nextFinding);
       } else if (d.action === "set_finding_status") {
         const target = s.schedules.find((x) => x.scheduleId === d.scheduleId);
         const f = target?.lastReport?.findings.find(
@@ -861,35 +768,6 @@ export function apply(
         target.lastReport.findings = target.lastReport.findings.filter(
           (x) => x.id !== d.findingId,
         );
-      } else if (d.action === "promote_finding") {
-        const target = s.schedules.find((x) => x.scheduleId === d.scheduleId);
-        const f = target?.lastReport?.findings.find(
-          (x) => x.id === d.findingId,
-        );
-        if (!target || !f) throw Error("未知巡检发现：" + d.findingId);
-        const alertId = d.alertId ?? randomUUID();
-        if (
-          s.redAlerts.some(
-            (x) => x.status === "open" && x.alertId === alertId,
-          )
-        )
-          throw Error("已存在未闭环的同名红牌：" + alertId);
-        const summary =
-          d.summary ??
-          (f.detail ? `${f.title}：${f.detail}` : f.title);
-        s.redAlerts.push({
-          alertId,
-          severity:
-            d.severity ??
-            (f.severity === "critical" ? "critical" : "warning"),
-          source: d.source ?? (target.name || target.scheduleId),
-          summary,
-          status: "open",
-          openedAtUtc: now,
-          resolvedAtUtc: null,
-        });
-        f.status = "promoted";
-        f.alertId = alertId;
       }
       return;
     }
@@ -948,16 +826,10 @@ export function apply(
             proposedCommand: null,
             proposedReason: null,
           });
-          closeSentinelAlert(s, id, now);
         }
         s.sentinels = [...s.sentinels.filter((x) => x.sentinelId !== id), next];
-        // Regrading a failing sentinel regrades the alert it already raised.
-        for (const x of s.redAlerts)
-          if (x.alertId === sentinelAlertId(id) && x.status === "open")
-            x.severity = next.severity;
       } else if (d.action === "delete") {
         s.sentinels = s.sentinels.filter((x) => x.sentinelId !== d.sentinelId);
-        closeSentinelAlert(s, d.sentinelId, now);
       } else if (d.action === "approve_proposal") {
         const t = s.sentinels.find((x) => x.sentinelId === d.sentinelId);
         if (!t) throw Error("未知哨兵：" + d.sentinelId);
@@ -969,7 +841,6 @@ export function apply(
         t.lastOutput = "";
         t.failCount = 0;
         t.failingSinceUtc = null;
-        closeSentinelAlert(s, t.sentinelId, now);
       } else if (d.action === "reject_proposal") {
         const t = s.sentinels.find((x) => x.sentinelId === d.sentinelId);
         if (!t) throw Error("未知哨兵：" + d.sentinelId);
@@ -990,12 +861,10 @@ export function apply(
         return;
       }
       t.lastOutput = a.output.slice(-1500);
-      const alertId = sentinelAlertId(t.sentinelId);
       if (a.ok) {
         t.lastOk = true;
         t.failCount = 0;
         t.failingSinceUtc = null;
-        closeSentinelAlert(s, t.sentinelId, now);
       } else {
         t.failCount = (t.failCount ?? 0) + 1;
         const threshold =
@@ -1003,20 +872,6 @@ export function apply(
         if (t.failCount >= threshold) {
           t.lastOk = false;
           t.failingSinceUtc ??= now;
-          // Timer checks raise a red alert; a close-gate failure is the worker's to fix first.
-          if (
-            t.when === "interval" &&
-            !s.redAlerts.some((x) => x.alertId === alertId && x.status === "open")
-          )
-            s.redAlerts.push({
-              alertId,
-              severity: t.severity,
-              source: "哨兵 · " + t.name,
-              summary: `硬指标检查未通过：${t.name}`,
-              status: "open",
-              openedAtUtc: now,
-              resolvedAtUtc: null,
-            });
         }
       }
       prune(s);
@@ -1089,16 +944,6 @@ export function apply(
   }
 }
 
-export function sentinelAlertId(sentinelId: string) {
-  return "sentinel:" + sentinelId;
-}
-function closeSentinelAlert(s: State, sentinelId: string, now: string) {
-  for (const x of s.redAlerts)
-    if (x.alertId === sentinelAlertId(sentinelId) && x.status === "open") {
-      x.status = "resolved";
-      x.resolvedAtUtc = now;
-    }
-}
 function pruneInsights(s: State) {
   const decided = s.insights.filter(
     (i) => i.status === "adopted" || i.status === "dismissed",
@@ -1173,7 +1018,6 @@ function prune(s: State) {
     return all.filter((x) => !(done(x) && left-- > 0));
   };
   s.workers = drop(s.workers, (w) => w.status === "closed" && !w.closeNoticePending);
-  s.redAlerts = drop(s.redAlerts, (a) => a.status === "resolved");
   s.bases = drop(s.bases, (b) => b.status === "archived");
 }
 
@@ -1242,7 +1086,6 @@ export function instructions(
         "- 你属于计划内的有状态自动化任务（非只读巡检）：请严格按本次任务 Prompt 规定的写入白名单、交接文件、台账更新与清理步骤执行，不要误套只读巡检约束而跳过规定落盘或清理。",
         "- 无需调用 ct_register_worker（除非任务 Prompt 明确要求申请独占写代码租约）；严禁越出任务 Prompt 允许的写入范围。",
         "- 完成后请调用 ct_submit_report 提交结构化 JSON 结论（verdict、人话 summary、findings 对象数组与可选 reportPath）；如有值得用户改变决定的重要发现，也可附带最多 2 条 insights（说人话，不出现内部 ID、提交哈希、反引号或工具名）。",
-        ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
       ].join("\n");
     }
     return [
@@ -1255,7 +1098,6 @@ export function instructions(
       "- 洞见直接给用户看，不经过大管家，必须说人话：headline 是不看任何上下文也能懂的一句话（不出现内部 ID、提交哈希、工具名）；observed 写你实际看到的证据，数字带参照物；implication 写如果属实对用户的目标意味着什么；suggestion 给一个具体可考虑的动作；confidence 如实填 confident / signs / guess。",
       ...patrolMemory(s),
       ...reviewScope(s),
-      ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
     ].join("\n");
   }
   if (c?.agentId === id) {
@@ -1295,13 +1137,10 @@ export function instructions(
       ...liveContracts(s).map(contractText),
       repoLine(s),
       overdue(c)
-        ? "⚠️ 已达换班硬水位（必须换班）：立即停止新派单，准备交接简报并提示用户换班。"
+        ? "⚠️ 已达换班硬水位（必须换班）：立即停止新派单，在总控台执行换班。"
         : c.compactCount > 0 && c.compactCount >= c.maxCompacts - 1
           ? `⚠️ 接近换班水位（上下文已压缩 ${c.compactCount}/${c.maxCompacts} 次），请规划收尾。换班是你自己的事务：请用户拍板时不要提及，也不要以此催促。`
           : "",
-      ...s.auditFiles
-        .filter((a) => a.unacked)
-        .map((a) => `📋 未消费审计：${a.path}（${a.verdict}）`),
       ...pendingSchedules.map(
         (sc) =>
           `⏰ 定时计划告警待关注：${sc.name || sc.scheduleId}（${sc.lastReport!.verdict}）— ${sc.lastReport!.summary}`,
@@ -1323,7 +1162,6 @@ export function instructions(
     return [
       `你是总控台派出的独立审查者（轨道 ${seat.track}）。任务书见首条消息；只读，完成后用 ct_submit_verdict 提交一次判决。`,
       ...(c ? [contractText(c)] : []),
-      ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
     ].join("\n");
   }
   if (worker) {
@@ -1338,20 +1176,14 @@ export function instructions(
         .map(workerContractText),
       ...basesText(s.bases, "worker"),
       "- Worker 汇报格式：Header 用 1–3 行写清状态、关键产物路径、核心验证或反证；Body 自由表达洞察，长日志写入磁盘产物。（若派单明确要求严格 JSON 等结构化格式，以派单要求为准。）",
-      ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
     ].join("\n");
   }
   // When no Chief is active in this project/workspace, avoid polluting normal sessions.
-  if (!c) {
-    return s.deniedCommandPatterns
-      .map((p) => "禁止命令正则：" + p)
-      .join("\n");
-  }
+  if (!c) return "";
   if (s.previousChiefAgentId && s.previousChiefAgentId === id) {
     return [
       `提示：你曾是本项目的上一任大管家，现已正式交班卸任（现役大管家为 ${c.agentId}）。`,
       "- 请勿再派发新 Worker、修改总控台台账或执行大管家职责；若收到历史 Worker 完工回调，请简短告知用户结果并提示转由现役大管家跟进即可。",
-      ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
     ].join("\n");
   }
   return [
@@ -1359,17 +1191,15 @@ export function instructions(
     "- 只读任务（代码审稿、独立审计、巡检、纯问答）无需登记独占租约，直接执行即可。",
     "- 若你是被派发修改代码或占用独占资源的 Worker：先调用 ct_get_status 查看 self.worker；若大管家已为你预登记则直接复用，未登记再调用 ct_register_worker 锁定工作目录与独占资源。",
     "- Worker 汇报格式：Header 1–3 行写状态、产物路径、关键验证/反证；Body 自由表达，长日志落盘。（若派单要求严格 JSON 等特定格式，以派单为准。）",
-    ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
   ].join("\n");
 }
 
-export function advisorInstructions(s: State) {
+export function advisorInstructions(_s?: State) {
   return [
     "你是本项目的【只读参谋会话（Control Tower Advisor）】——与大管家解耦的独立思考、查账与推演窗口。",
     "- 只读边界：默认严禁直接修改受版本管理的业务代码、提交代码或重启生产/常驻服务；你可以自由只读检索代码、git 历史、日志与总控台状态（ct_get_status），需要测算验证时可在未跟踪临时目录写一次性只读探测脚本。",
     "- 畅所欲言、客观独立：无需背负派单流程负担，实话实说指出现有方案盲区、复杂度代价或替代思路。",
     "- 禁止擅自惊动大管家：只有当用户明确表示“交由大管家跟进/立契约/记入红线”时，才调用 ct_handoff_to_chief（kind='contract' 转交起草契约、kind='task' 转交日常任务、kind='decision' 提议项目决策红线到总控台收件箱）。",
-    ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
   ].join("\n");
 }
 
@@ -1418,7 +1248,6 @@ export function advisorBrief(
         summary: w.summary.slice(0, 300),
         endedAtUtc: w.endedAtUtc,
       })),
-    openAlerts: s.redAlerts.filter((a) => a.status === "open"),
     failingSentinels: s.sentinels
       .filter((t) => t.enabled && t.lastOk === false)
       .map((t) => ({
@@ -1471,14 +1300,15 @@ export function crownGreeting(
   hostPreferences = "",
 ) {
   const activeWorkers = s.workers.filter((w) => w.status === "active").length;
-  const openAlerts = s.redAlerts.filter((a) => a.status === "open").length;
-  const unackedAudits = s.auditFiles.filter((a) => a.unacked).length;
+  const failingSentinels = s.sentinels.filter(
+    (t) => t.enabled && t.when === "interval" && t.lastOk === false,
+  ).length;
   const activeDecisionsCount = s.decisions.filter(
     (d) => d.status === "active",
   ).length;
   const live = liveContracts(s).length;
   const emptyBoard =
-    !live && !activeWorkers && !openAlerts && !activeDecisionsCount;
+    !live && !activeWorkers && !failingSentinels && !activeDecisionsCount;
   return [
     instructions(s, agentId, { hostPreferences }),
     "",
@@ -1487,7 +1317,7 @@ export function crownGreeting(
       : []),
     emptyBoard
       ? "你已就任本项目大管家（当前总控台为空）。建议先调用 ct_get_status 确认环境，了解当前项目进展后向用户报到。"
-      : `你已就任本项目大管家（当前台账：${live} 份进行中的契约 · ${activeWorkers} 个活跃 Worker · ${openAlerts} 张未闭环红牌 · ${unackedAudits} 份待确认审计 · ${activeDecisionsCount} 条生效墓碑）。请先调用 ct_get_status 掌握全局。`,
+      : `你已就任本项目大管家（当前台账：${live} 份进行中的契约 · ${activeWorkers} 个活跃 Worker · ${failingSentinels} 项未通过哨兵 · ${activeDecisionsCount} 条生效墓碑）。请先调用 ct_get_status 掌握全局。`,
   ].join("\n");
 }
 
@@ -1522,7 +1352,6 @@ export function compactStatus(
   s: State,
   agentId: string,
   callerWorkspaceId: string | null,
-  effectiveAuditPaths: string[],
   verbose = false,
   hostPreferences = "",
 ) {
@@ -1585,19 +1414,15 @@ export function compactStatus(
       root: s.root,
       chief: chiefSummary,
       ...(userPreferences ? { userPreferences } : {}),
-      auditPaths: effectiveAuditPaths,
       contracts: s.contracts,
       verdicts: s.verdicts,
       repo: s.repo,
       bases: s.bases,
       workers: s.workers,
-      redAlerts: s.redAlerts,
       schedules: s.schedules,
       insights: s.insights,
       sentinels: s.sentinels,
-      auditFiles: s.auditFiles,
       decisions: s.decisions,
-      deniedCommandPatterns: s.deniedCommandPatterns,
     };
   }
   const activeDecisions = s.decisions.filter((d) => d.status === "active");
@@ -1613,7 +1438,6 @@ export function compactStatus(
     root: s.root,
     chief: chiefSummary,
     ...(userPreferences ? { userPreferences } : {}),
-    auditPaths: effectiveAuditPaths,
     contracts: live.map((c) => ({
       track: c.track,
       revision: c.revision,
@@ -1669,9 +1493,6 @@ export function compactStatus(
       })),
     activeWorkers,
     closedWorkersCount: s.workers.length - activeWorkers.length,
-    openAlerts: s.redAlerts.filter((a) => a.status === "open"),
-    resolvedAlertsCount: s.redAlerts.filter((a) => a.status === "resolved")
-      .length,
     schedules: scheduleSummaries,
     insights: s.insights
       .filter((i) => i.status === "new" || i.status === "kept")
@@ -1699,8 +1520,6 @@ export function compactStatus(
         !sc.lastReport.acked &&
         isIssueVerdict(sc.lastReport.verdict),
     ).length,
-    unackedAudits: s.auditFiles.filter((a) => a.unacked),
-    trackedAuditsCount: s.auditFiles.length,
     decisionsCount: visibleDecisions.length,
     supersededDecisionsCount: s.decisions.filter(
       (d) => d.status === "superseded",
@@ -1717,7 +1536,6 @@ export function compactStatus(
             ban: d.ban,
           },
     ),
-    deniedCommandPatterns: s.deniedCommandPatterns,
   };
 }
 
@@ -1728,7 +1546,6 @@ export function compactStatus(
 export function refresher(
   s: State,
   agentId: string,
-  effectiveAuditPaths: string[],
   hostPreferences = "",
 ) {
   const c = s.chief;
@@ -1737,7 +1554,7 @@ export function refresher(
     ...liveContracts(s).map(contractText),
     repoLine(s),
     JSON.stringify(
-      compactStatus(s, agentId, c?.workspaceId ?? null, effectiveAuditPaths, false, hostPreferences),
+      compactStatus(s, agentId, c?.workspaceId ?? null, false, hostPreferences),
     ),
   ]
     .filter(Boolean)
@@ -1778,7 +1595,7 @@ export function brief(
     steps.push(
       `先用 read_file 精读本项目规范文档（${docs.join("、")}），确保严格遵守仓库工程与业务红线`,
     );
-  steps.push("核对下列活跃 Worker、最近已收官里程碑、未闭环红牌与待确认审计");
+  steps.push("核对下列活跃 Worker、最近已收官里程碑与未通过哨兵");
   steps.push("严守所有已定案决策禁令");
   steps.push("向用户简明报到当前状态与下一步重点");
 
@@ -1827,7 +1644,9 @@ export function brief(
         })),
         workers: activeWorkers,
         recentClosedWorkers,
-        alerts: s.redAlerts.filter((a) => a.status === "open"),
+        failingSentinels: s.sentinels
+          .filter((t) => t.enabled && t.lastOk === false)
+          .map((t) => ({ name: t.name, command: t.command })),
         schedules: s.schedules.map((sc) => ({
           scheduleId: sc.scheduleId,
           name: sc.name,
@@ -1847,7 +1666,6 @@ export function brief(
               })) ?? [],
           reportPath: sc.lastReport?.reportPath ?? null,
         })),
-        audits: s.auditFiles.filter((a) => a.unacked),
         decisions: s.decisions
           .filter((d) => d.status === "active")
           .map((d) => ({
@@ -1860,7 +1678,6 @@ export function brief(
         supersededDecisionsCount: s.decisions.filter(
           (d) => d.status === "superseded",
         ).length,
-        rules: s.deniedCommandPatterns,
       },
       null,
       2,

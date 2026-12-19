@@ -1,7 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { open as openFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import {
   defineAgentTool,
   execCommand,
@@ -72,7 +73,7 @@ import {
   brief,
 } from "./server/model";
 import { Store } from "./server/store";
-import { inspect, normalizeAuditPath, detectProjectDocs } from "./server/audit";
+import { normalizeAuditPath, detectProjectDocs } from "./server/audit";
 import {
   cliControlSchedule,
   cliCreateSchedule,
@@ -196,9 +197,37 @@ export default function contribute(server: PluginServerContext) {
     }
     if (chiefFamily) {
       const cross = candidates.find((c) => providerFamily(c) !== chiefFamily);
-      if (cross) return cross;
+      if (cross) return resolveProviderSpec(cross, paseo, cwd);
     }
-    return candidates[0] || chiefProvider || "antigravity";
+    return resolveProviderSpec(
+      candidates[0] || chiefProvider || "antigravity",
+      paseo,
+      cwd,
+    );
+  }
+
+  async function resolveProviderSpec(
+    raw: string,
+    paseo: PluginHandlerContext["paseo"],
+    cwd?: string,
+  ): Promise<string> {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.includes("/")) return trimmed;
+    try {
+      const snap = await paseo.providers?.snapshot?.({ cwd: cwd || undefined });
+      const entry = (snap?.entries ?? []).find(
+        (e) => e.provider.toLowerCase() === trimmed.toLowerCase(),
+      );
+      const models = entry?.models ?? [];
+      const picked =
+        models.find((m) => m.isDefault && m.isSelectable !== false) ??
+        models.find((m) => !m.legacy && m.isSelectable !== false) ??
+        models[0];
+      if (picked?.id) return `${entry!.provider}/${picked.id}`;
+    } catch {
+      // Test mocks may omit providers.snapshot and accept bare provider names
+    }
+    return trimmed;
   }
   const sendingClose = new Set<string>();
   async function notifyClose(scope: string, id: string, paseo: PluginHandlerContext["paseo"]) {
@@ -239,6 +268,28 @@ export default function contribute(server: PluginServerContext) {
   // Reviewers work in their own checkout, which Paseo may file under another workspace:
   // their seat, not their directory, says which project they belong to.
   const reviewsDir = join(home, "plugin-data", "paseo-control-tower-reviews");
+  const normReviews = normRoot(reviewsDir);
+  function isReviewCheckoutRoot(root: string) {
+    if (!root) return false;
+    const nr = normRoot(root);
+    return nr === normReviews || nr.startsWith(normReviews + "/");
+  }
+  function pruneOrphanReviewStates() {
+    for (const s of store.all()) {
+      if (
+        isReviewCheckoutRoot(s.root) &&
+        !s.chief &&
+        !s.contracts.length &&
+        !s.workers.length &&
+        !s.schedules.length &&
+        !s.sentinels.length &&
+        !s.decisions.length
+      ) {
+        store.delete(s.workspaceId);
+      }
+    }
+  }
+  pruneOrphanReviewStates();
   const reviewerScope = new Map<string, string>();
   /**
    * Archives the workspace a review ran in. Only ever a workspace whose directory is one of
@@ -357,7 +408,6 @@ export default function contribute(server: PluginServerContext) {
                   chiefAgentId: s.chief.agentId,
                   message: formatScheduleAlert({
                     name: merged.name || merged.scheduleId,
-                    tier: merged.tier,
                     kind: merged.kind,
                     verdict: rep.verdict,
                     summary: rep.summary,
@@ -536,7 +586,6 @@ export default function contribute(server: PluginServerContext) {
   async function resolveScope(
     workspaceId: string,
     paseo: PluginHandlerContext["paseo"],
-    defaults: string[] = [],
   ) {
     let scopeId = workspaceToScope.get(workspaceId) ?? workspaceId;
     let root = scopeRoot.get(scopeId) ?? "";
@@ -550,6 +599,9 @@ export default function contribute(server: PluginServerContext) {
       }
     } catch (e) {
       console.warn("Control Tower workspace lookup", workspaceId, e);
+    }
+    if (isReviewCheckoutRoot(root)) {
+      return { scopeId, root };
     }
     remember(scopeId, paseo);
 
@@ -571,30 +623,22 @@ export default function contribute(server: PluginServerContext) {
           candidates.find(
             (s) =>
               s.decisions.length ||
-              s.redAlerts.length ||
+              s.sentinels.length ||
               s.workers.some((w) => w.status === "active"),
           );
         if (best) migrated = store.migrate(best.workspaceId, scopeId, root);
       }
       if (!migrated && root && store.exists(scopeId)) {
-        store.update(
-          scopeId,
-          (s) => {
-            if (!s.root) s.root = root;
-          },
-          defaults,
-        );
+        store.update(scopeId, (s) => {
+          if (!s.root) s.root = root;
+        });
       }
     }
 
     if (root && store.exists(scopeId) && !store.read(scopeId).root) {
-      store.update(
-        scopeId,
-        (s) => {
-          if (!s.root) s.root = root;
-        },
-        defaults,
-      );
+      store.update(scopeId, (s) => {
+        if (!s.root) s.root = root;
+      });
     }
     return { scopeId, root };
   }
@@ -611,11 +655,12 @@ export default function contribute(server: PluginServerContext) {
     let { scopeId, root: resolvedRoot } = await resolveScope(
       callerWorkspaceId,
       paseo,
-      cfg.deniedCommandPatterns,
     );
     if (
       caller &&
-      (a.op === "submit_verdict" || a.op === "get_status") &&
+      (a.op === "submit_verdict" ||
+        a.op === "get_status" ||
+        isReviewCheckoutRoot(resolvedRoot)) &&
       !store.read(scopeId).reviewers.some((r) => r.agentId === caller)
     ) {
       const seated = seatScope(caller);
@@ -624,10 +669,7 @@ export default function contribute(server: PluginServerContext) {
         resolvedRoot = store.read(seated).root;
       }
     }
-    if (
-      rotating.has(scopeId) &&
-      !["get_status", "prepare_handoff"].includes(a.op)
-    )
+    if (rotating.has(scopeId) && a.op !== "get_status")
       throw Error("正在换班");
     if (a.op === "rotate") {
       const snapshot = store.read(scopeId);
@@ -740,17 +782,14 @@ export default function contribute(server: PluginServerContext) {
             ? "💡 参谋 · 自由推演"
             : "💡 参谋 · 进展导览";
       const agentId = randomUUID();
-      const state = store.update(
-        scopeId,
-        (s) => {
-          if (resolvedRoot && !s.root) s.root = resolvedRoot;
-          s.advisorAgentIds = [
-            ...s.advisorAgentIds.filter((id) => id !== agentId),
-            agentId,
-          ].slice(-30);
-        },
-        cfg.deniedCommandPatterns,
-      );
+      const state = store.update(scopeId, (s) => {
+        if (resolvedRoot && !isReviewCheckoutRoot(resolvedRoot) && !s.root)
+          s.root = resolvedRoot;
+        s.advisorAgentIds = [
+          ...s.advisorAgentIds.filter((id) => id !== agentId),
+          agentId,
+        ].slice(-30);
+      });
       try {
         const modeId = reviewerMode(cfg.reviewerModeId, provider);
         const created = await paseo.workspaces
@@ -775,11 +814,7 @@ export default function contribute(server: PluginServerContext) {
       await ref.refresh();
       if (!ref.workspaceId || ref.archivedAt)
         throw Error("会话不存在或已归档");
-      const agentScope = await resolveScope(
-        ref.workspaceId,
-        paseo,
-        cfg.deniedCommandPatterns,
-      );
+      const agentScope = await resolveScope(ref.workspaceId, paseo);
       if (agentScope.scopeId !== scopeId)
         throw Error("会话不属于当前项目");
       const current = store.read(scopeId);
@@ -788,17 +823,14 @@ export default function contribute(server: PluginServerContext) {
       if ((a.kind === "contract" || a.kind === "task") && !current.chief)
         throw Error("当前项目尚未启用大管家：请先将主会话设为大管家");
       const wasAdvisor = current.advisorAgentIds.includes(a.agentId);
-      const state = store.update(
-        scopeId,
-        (s) => {
-          if (resolvedRoot && !s.root) s.root = resolvedRoot;
-          s.advisorAgentIds = [
-            ...s.advisorAgentIds.filter((id) => id !== a.agentId),
-            a.agentId,
-          ].slice(-30);
-        },
-        cfg.deniedCommandPatterns,
-      );
+      const state = store.update(scopeId, (s) => {
+        if (resolvedRoot && !isReviewCheckoutRoot(resolvedRoot) && !s.root)
+          s.root = resolvedRoot;
+        s.advisorAgentIds = [
+          ...s.advisorAgentIds.filter((id) => id !== a.agentId),
+          a.agentId,
+        ].slice(-30);
+      });
       if (!wasAdvisor) {
         try {
           await ref.reload?.();
@@ -833,7 +865,6 @@ export default function contribute(server: PluginServerContext) {
           s.schedules.push({
             scheduleId: createdId,
             name: d.name,
-            tier: d.tier,
             kind: d.kind,
             cron: d.cron,
             timezone: d.timezone,
@@ -859,7 +890,7 @@ export default function contribute(server: PluginServerContext) {
           provider: d.provider,
           prompt: d.prompt,
         });
-        if (d.notifyPolicy || d.tier || d.kind) {
+        if (d.notifyPolicy || d.kind) {
           store.update(scopeId, (s) => apply(s, a, cfg));
         }
         const synced = await syncProjectSchedules(scopeId, paseo, rootDir);
@@ -908,17 +939,22 @@ export default function contribute(server: PluginServerContext) {
         throw Error(
           `轨道「${d.track}」没有生效中的契约：日常需求请直接创建会话派单，不需要这个工具`,
         );
-      const target = await resolveScope(d.workspaceId, paseo, cfg.deniedCommandPatterns);
+      const target = await resolveScope(d.workspaceId, paseo);
       if (target.scopeId !== scopeId) throw Error("目标工作区不属于当前项目");
       const ws = await paseo.workspaces.ref(d.workspaceId).refresh();
       const worktree = ws?.workspaceDirectory || "";
       if (!worktree) throw Error("找不到目标工作区的目录：请先创建工作区，再把它的 ID 传进来");
+      const resolvedWorkerProvider = await resolveProviderSpec(
+        d.provider,
+        paseo,
+        worktree,
+      );
       // A fix after a failed verdict: the Worker gets the reviewer's findings verbatim, not the
       // Chief's retelling of them. The first fix goes back to the Worker who wrote the code, if
       // its session is still there; after a second failure a fresh session looks for the root cause.
       const failed: State["verdicts"] = [];
       for (const v of current.verdicts.filter(
-        (v) => v.track === d.track && v.revision === c.revision && v.kind === "acceptance",
+        (v) => v.track === d.track && v.revision === c.revision,
       )) {
         if (v.overall === "PASS") failed.length = 0;
         else failed.push(v);
@@ -954,7 +990,7 @@ export default function contribute(server: PluginServerContext) {
         const w = s.workers.find((x) => x.agentId === agentId && x.status === "active");
         if (w) {
           w.briefed = true;
-          w.provider = d.provider;
+          w.provider = resolvedWorkerProvider;
           if (d.modeId) w.modeId = d.modeId;
         }
       });
@@ -968,7 +1004,10 @@ export default function contribute(server: PluginServerContext) {
         else {
           const worker = await paseo.workspaces.ref(d.workspaceId).agents.create({
             agentId,
-            config: { provider: d.provider, ...(d.modeId ? { modeId: d.modeId } : {}) },
+            config: {
+              provider: resolvedWorkerProvider,
+              ...(d.modeId ? { modeId: d.modeId } : {}),
+            },
             title: `Worker · ${d.track} · ${d.goal.slice(0, 40)}`,
           });
           await worker.send(text);
@@ -981,7 +1020,7 @@ export default function contribute(server: PluginServerContext) {
       }
       const who = sameWorker
         ? `已把修复交回原 Worker（agentId=${agentId}）`
-        : `已派出 Worker（${d.provider}，agentId=${agentId}）`;
+        : `已派出 Worker（${resolvedWorkerProvider}，agentId=${agentId}）`;
       return {
         state: store.read(scopeId),
         brief: failed.length
@@ -1023,7 +1062,7 @@ export default function contribute(server: PluginServerContext) {
           }
         : null;
       const prevSeat =
-        last && last.overall !== "PASS" && last.kind === d.kind
+        last && last.overall !== "PASS"
           ? current.reviewers.find((r) => r.verdictId === last.verdictId)
           : undefined;
       // The same reviewer keeps re-checking for as long as the track is allowed to keep trying:
@@ -1062,7 +1101,6 @@ export default function contribute(server: PluginServerContext) {
                 reviewer: {
                   agentId: prevSeat.agentId,
                   track: d.track,
-                  kind: d.kind,
                   provider: prevSeat.provider,
                   commit: sha,
                   noteLength: d.note?.length ?? 0,
@@ -1131,9 +1169,10 @@ export default function contribute(server: PluginServerContext) {
           );
         provider = free;
       }
-      const agentId = randomUUID();
-      const title = `${d.kind === "challenge" ? "挑战" : "验收"} · ${d.track} · 第 ${c.revision} 版`;
       const rootDir = current.root || resolvedRoot;
+      provider = await resolveProviderSpec(provider, paseo, rootDir);
+      const agentId = randomUUID();
+      const title = `验收 · ${d.track} · 第 ${c.revision} 版`;
       // The reviewer gets its own checkout of exactly the commit under review.
       const checkout = await reviewCheckout(
         rootDir,
@@ -1150,14 +1189,13 @@ export default function contribute(server: PluginServerContext) {
       };
       try {
         store.update(scopeId, (s) =>
-        apply(
-          s,
-          {
-            op: "register_reviewer",
-            reviewer: {
-              agentId,
-              track: d.track,
-              kind: d.kind,
+          apply(
+            s,
+            {
+              op: "register_reviewer",
+              reviewer: {
+                agentId,
+                track: d.track,
                 provider,
                 commit: checkout?.sha ?? d.commit,
                 noteLength: d.note?.length ?? 0,
@@ -1294,7 +1332,6 @@ export default function contribute(server: PluginServerContext) {
     let workerWorkspaceId: string | undefined;
     let workerStatus: string | null = null;
     let actionToApply: Action = a;
-    let inspectedAudit: State["auditFiles"][number] | null = null;
     let normalizedReportPath: string | null | undefined;
     let resolvedBaseDigest: string | undefined;
     const schedMeta = caller ? agentScheduleMeta.get(caller) : undefined;
@@ -1308,11 +1345,21 @@ export default function contribute(server: PluginServerContext) {
           const sha = await resolveCommit(rootDir, loc.split(":")[0]);
           if (sha) resolvedBaseDigest = sha.slice(0, 12);
         } else {
+          let fh: Awaited<ReturnType<typeof openFile>> | null = null;
           try {
-            const found = await inspect(rootDir, normalizeAuditPath(rootDir, loc));
-            resolvedBaseDigest = found.sha256.slice(0, 16);
+            const full = resolve(rootDir, normalizeAuditPath(rootDir, loc));
+            fh = await openFile(full, "r");
+            const st = await fh.stat();
+            if (st.isFile() && st.size <= 16 * 1024 * 1024) {
+              resolvedBaseDigest = createHash("sha256")
+                .update(await fh.readFile())
+                .digest("hex")
+                .slice(0, 16);
+            }
           } catch {
             // Directories, external read-only paths or large datasets keep an empty digest unless supplied.
+          } finally {
+            await fh?.close();
           }
         }
       }
@@ -1337,11 +1384,7 @@ export default function contribute(server: PluginServerContext) {
       const refreshed = await ref.refresh();
       if (!ref.workspaceId || ref.archivedAt)
         throw Error("会话不存在或已归档");
-      const agentScope = await resolveScope(
-        ref.workspaceId,
-        paseo,
-        cfg.deniedCommandPatterns,
-      );
+      const agentScope = await resolveScope(ref.workspaceId, paseo);
       if (agentScope.scopeId !== scopeId)
         throw Error("会话不属于当前项目");
       if (a.op === "crown") {
@@ -1355,35 +1398,6 @@ export default function contribute(server: PluginServerContext) {
       }
     }
 
-    if (a.op === "ack_audit") {
-      const d = inputs.ack_audit.parse(a.data);
-      const current = store.read(scopeId, cfg.deniedCommandPatterns);
-      const rootDir = current.root || resolvedRoot;
-      const normalized = normalizeAuditPath(rootDir, d.path);
-      actionToApply = {
-        op: "ack_audit",
-        data: { path: normalized, sha256: d.sha256 },
-      };
-      const existing = current.auditFiles.find((x) => x.path === normalized);
-      if (!existing && rootDir) {
-        try {
-          const found = await inspect(rootDir, normalized);
-          if (found.sha256 !== d.sha256)
-            throw Error(
-              `审计文件内容哈希不匹配（当前文件 SHA-256 为 ${found.sha256.slice(0, 12)}…），请重新阅读后再确认`,
-            );
-          inspectedAudit = found;
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code === "ENOENT") {
-            throw Error(
-              `未找到审计文件（${normalized}）。请确认相对路径正确，或在总控台配置监听路径`,
-            );
-          }
-          throw e;
-        }
-      }
-    }
-
     if (
       a.op === "draft_contract" &&
       caller &&
@@ -1394,82 +1408,69 @@ export default function contribute(server: PluginServerContext) {
     }
 
     let newBinding = false;
-    const state = store.update(
-      scopeId,
-      (s) => {
-        if (
-          caller &&
-          s.chief?.agentId === caller &&
-          actionToApply.op === "handoff_to_chief"
-        )
-          throw Error("现役大管家无需调用 ct_handoff_to_chief 转交自己");
-        if (
-          caller &&
-          s.chief?.agentId === caller &&
-          s.chief.handoffRequired &&
-          !HANDOFF_ONLY_OPS.includes(actionToApply.op)
-        )
-          throw Error(
-            "已超过换班水位：现在只能查状态、关闭 Worker 和准备交接（ct_prepare_handoff）。请提示用户在总控台换班",
+    const state = store.update(scopeId, (s) => {
+      if (
+        caller &&
+        s.chief?.agentId === caller &&
+        actionToApply.op === "handoff_to_chief"
+      )
+        throw Error("现役大管家无需调用 ct_handoff_to_chief 转交自己");
+      if (
+        caller &&
+        s.chief?.agentId === caller &&
+        s.chief.handoffRequired &&
+        !HANDOFF_ONLY_OPS.includes(actionToApply.op)
+      )
+        throw Error(
+          "已超过换班水位：现在只能查状态和关闭 Worker。请提示用户在总控台换班",
+        );
+      if (
+        caller &&
+        ![
+          "get_status",
+          "submit_report",
+          "submit_verdict",
+          "handoff_to_chief",
+        ].includes(actionToApply.op) &&
+        s.chief?.agentId !== caller
+      ) {
+        const ownClose =
+          actionToApply.op === "close_worker" &&
+          s.workers.some(
+            (w) =>
+              w.agentId === caller &&
+              w.workerId ===
+                inputs.close_worker.parse(actionToApply.data).workerId,
           );
-        if (
-          caller &&
-          ![
-            "get_status",
-            "prepare_handoff",
-            "submit_report",
-            "submit_verdict",
-            "handoff_to_chief",
-          ].includes(actionToApply.op) &&
-          s.chief?.agentId !== caller
-        ) {
-          const ownClose =
-            actionToApply.op === "close_worker" &&
-            s.workers.some(
-              (w) =>
-                w.agentId === caller &&
-                w.workerId ===
-                  inputs.close_worker.parse(actionToApply.data).workerId,
-            );
-          const ownRegister =
-            actionToApply.op === "register_worker" &&
-            inputs.register_worker.parse(actionToApply.data).agentId === caller;
-          if (!ownClose && !ownRegister)
-            throw Error("此操作需要现役大管家身份");
-        }
-        if (
-          rotating.has(scopeId) &&
-          !["get_status", "prepare_handoff"].includes(actionToApply.op)
-        )
-          throw Error("正在换班");
-        if (resolvedRoot) s.root = resolvedRoot;
-        if (inspectedAudit) {
-          s.auditFiles = s.auditFiles.filter(
-            (v) => v.path !== inspectedAudit!.path,
-          );
-          s.auditFiles.push(inspectedAudit);
-        }
-        newBinding =
-          actionToApply.op === "crown" &&
-          s.chief?.agentId !== actionToApply.agentId;
-        apply(s, actionToApply, cfg, {
-          workerWorkspaceId,
-          workerStatus,
-          scheduleId: schedMeta?.scheduleId,
-          scheduleRunId: schedMeta?.runId,
-          callerAgentId: caller,
-          normalizedReportPath,
-          callerProvider,
-          workerProviders,
-          worktreeDirty,
-          worktreeHead,
-          changedFiles: changed?.files ?? null,
-          changedLines: changed?.lines ?? null,
-          resolvedBaseDigest,
-        });
-      },
-      cfg.deniedCommandPatterns,
-    );
+        const ownRegister =
+          actionToApply.op === "register_worker" &&
+          inputs.register_worker.parse(actionToApply.data).agentId === caller;
+        if (!ownClose && !ownRegister)
+          throw Error("此操作需要现役大管家身份");
+      }
+      if (rotating.has(scopeId) && actionToApply.op !== "get_status")
+        throw Error("正在换班");
+      if (resolvedRoot && !isReviewCheckoutRoot(resolvedRoot))
+        s.root = resolvedRoot;
+      newBinding =
+        actionToApply.op === "crown" &&
+        s.chief?.agentId !== actionToApply.agentId;
+      apply(s, actionToApply, cfg, {
+        workerWorkspaceId,
+        workerStatus,
+        scheduleId: schedMeta?.scheduleId,
+        scheduleRunId: schedMeta?.runId,
+        callerAgentId: caller,
+        normalizedReportPath,
+        callerProvider,
+        workerProviders,
+        worktreeDirty,
+        worktreeHead,
+        changedFiles: changed?.files ?? null,
+        changedLines: changed?.lines ?? null,
+        resolvedBaseDigest,
+      });
+    });
 
     if (actionToApply.op === "submit_verdict") {
       // The verdict reaches the user as the plugin rendered it, not as anyone retells it.
@@ -1706,7 +1707,6 @@ export default function contribute(server: PluginServerContext) {
             .send(
               formatScheduleAlert({
                 name: sched?.name || sid,
-                tier: sched?.tier,
                 kind: sched?.kind,
                 verdict: effectiveVerdict,
                 summary: d.summary,
@@ -1786,7 +1786,6 @@ export default function contribute(server: PluginServerContext) {
               op: "request_review",
               data: {
                 track: w.track,
-                kind: "acceptance",
                 commit: w.deliveredCommit!,
                 worktree: w.worktree,
                 ...(fallbackProvider ? { provider: fallbackProvider } : {}),
@@ -1943,14 +1942,9 @@ export default function contribute(server: PluginServerContext) {
     return {
       state,
       brief:
-        actionToApply.op === "prepare_handoff"
-          ? brief(state, {
-              previousChiefAgentId: state.chief?.agentId,
-              projectDocs: detectProjectDocs(state.root || resolvedRoot),
-            })
-          : actionToApply.op === "draft_contract" && caller
-            ? draftReply(state, actionToApply.data)
-            : undefined,
+        actionToApply.op === "draft_contract" && caller
+          ? draftReply(state, actionToApply.data)
+          : undefined,
     };
   }
 
@@ -1980,12 +1974,7 @@ export default function contribute(server: PluginServerContext) {
   );
 
   server.handle(changes, async ({ workspaceId }, { signal, push, paseo }) => {
-    const cfg = await config();
-    const { scopeId } = await resolveScope(
-      workspaceId,
-      paseo,
-      cfg.deniedCommandPatterns,
-    );
+    const { scopeId } = await resolveScope(workspaceId, paseo);
     if (signal.aborted) return;
     let pending = Promise.resolve();
     const emit = (s: State) => {
@@ -1999,9 +1988,12 @@ export default function contribute(server: PluginServerContext) {
       () => store.events.off(scopeId, emit),
       { once: true },
     );
-    const currentState = store.read(scopeId, cfg.deniedCommandPatterns);
+    const currentState = store.read(scopeId);
     emit(currentState);
-    if (currentState.root || scopeRoot.get(scopeId)) {
+    if (
+      (currentState.root || scopeRoot.get(scopeId)) &&
+      currentState.schedules.length > 0
+    ) {
       void syncProjectSchedules(scopeId, paseo, scopeRoot.get(scopeId));
     }
     await new Promise<void>((resolve) =>
@@ -2011,7 +2003,6 @@ export default function contribute(server: PluginServerContext) {
 
   function readOverviewStates(): State[] {
     const allStates = store.all();
-    const normReviews = normRoot(reviewsDir);
     const projectRoots = new Set(
       allStates
         .filter((s) => s.workspaceId.startsWith("project:") && s.root)
@@ -2019,11 +2010,8 @@ export default function contribute(server: PluginServerContext) {
     );
     return allStates
       .filter((s) => {
-        // Drop empty orphan review-checkout states left over from detached reviewer dirs.
         if (
-          s.root &&
-          (normRoot(s.root) === normReviews ||
-            normRoot(s.root).startsWith(normReviews + "/")) &&
+          isReviewCheckoutRoot(s.root) &&
           !s.chief &&
           !s.contracts.length &&
           !s.workers.length &&
@@ -2073,31 +2061,25 @@ export default function contribute(server: PluginServerContext) {
       description: (
         {
           get_status:
-            "Read your own role/workerId (self), chief thresholds, active workers, open alerts, pending audits, and decisions. Pass verbose=true for full history.",
+            "Read your own role/workerId (self), chief thresholds, active workers, sentinels, insights, schedules, and decisions. Pass verbose=true for full history.",
           register_worker:
-            "Register a write/exclusive-resource Worker (same project, including worktrees) and reserve exclusive leases. Read-only reviewers/auditors do NOT need to register.",
+            "Register a write/exclusive-resource Worker (same project, including worktrees) and reserve exclusive leases. Idempotent if called again by the same active session. Read-only reviewers/auditors do NOT need to register.",
           close_worker:
             "Record outcome summary and release the worker's exclusive resource leases. Rejected while the worker's own worktree has uncommitted changes: the deliverable is normally a commit (files in an agreed, untracked location when the boundary forbids touching tracked files). A Worker dispatched by Control Tower must list, in delivered, where each deliverable of its contract ended up. To stop honestly without them, set outcome to blocked, partial or invalidated (the premise was disproved) and give the reason: that is a valid delivery.",
           draft_contract:
-            "Chief only. Draft or propose a revision of a track's intent contract (kind: 'delivery' default or 'study' for hypothesis/attribution studies where rigorous disproof passes equally; goal, usage boundary, success evidence, red lines, tier). Optionally set reviewer to the model that should review this track (e.g. codex/gpt-5.4); pick one from a different source than the model you plan to give the Worker. Drafts are not binding and you cannot make one effective. The tool returns the full draft laid out for reading: paste it to the user verbatim in your reply. The user makes it effective by typing /lock; do not ask them to open the panel.",
+            "Chief only. Draft or propose a revision of a track's intent contract (kind: 'delivery' default or 'study' for hypothesis/attribution studies where rigorous disproof passes equally; goal, usage boundary, success evidence, red lines). Optionally set reviewer to the model that should review this track (e.g. codex/gpt-5.4); pick one from a different source than the model you plan to give the Worker. Drafts are not binding and you cannot make one effective. The tool returns the full draft laid out for reading: paste it to the user verbatim in your reply. The user makes it effective by typing /lock; do not ask them to open the panel.",
           dispatch_worker:
-            "Chief only, for a track with a locked contract. Control Tower creates the Worker in the workspace you name and writes its brief from the contract (goal, boundary, red lines, deliverables; the acceptance measures are withheld). Give a one-line goal, the workspaceId, the provider and leases; note (max 500 chars) may only point at where to look or what to reuse. Do not restate the contract. After a failed verdict, call it again to dispatch the fix (name the previous Worker's workspace to hand it back to that Worker): Control Tower gives the Worker the reviewer's findings verbatim, so do not retell the verdict, prescribe the root cause or the fix, state expected numbers, or demand a pass.",
+            "Chief only, for a track with a locked contract. Control Tower creates the Worker in the workspace you name and writes its brief from the contract (goal, boundary, red lines, deliverables; the acceptance measures are withheld). Give a one-line goal, the workspaceId, the provider and leases; note may only point at where to look or what to reuse. Do not restate the contract. After a failed verdict, call it again to dispatch the fix (name the previous Worker's workspace to hand it back to that Worker): Control Tower gives the Worker the reviewer's findings verbatim, so do not retell the verdict, prescribe the root cause or the fix, state expected numbers, or demand a pass.",
           request_review:
-            "Chief only. Ask Control Tower to dispatch an independent reviewer for a track with a locked contract. Give the commit under review; the reviewer model is the contract's reviewer if set, else your provider, else the default from the settings (when reviewer and Worker must differ, the first of these that does is used); the plugin writes the reviewer's brief from the contract. note (max 300 chars) may only point at where to look. After a failed verdict, call it again with the fix commit: the same reviewer re-checks only what did not pass.",
+            "Chief only. Ask Control Tower to dispatch an independent reviewer for a track with a locked contract. Give the commit under review; the reviewer model is the contract's reviewer if set, else your provider, else the default from the settings (when reviewer and Worker must differ, the first of these that does is used); the plugin writes the reviewer's brief from the contract. note may only point at where to look. After a failed verdict, call it again with the fix commit: the same reviewer re-checks only what did not pass.",
           submit_verdict:
-            "Only for the reviewer session Control Tower dispatched via ct_request_review. Submit the acceptance/challenge verdict against the locked contract: one entry per evidence id with pass/fail/not_tested, the measured result, and the do-nothing baseline where the evidence requires it. The plugin computes the overall verdict and shows it to the user verbatim.",
-          manage_alert:
-            "Open (optionally with a readable custom alertId) or resolve a governance red alert.",
-          ack_audit:
-            "Acknowledge an audit report by path and exact SHA-256 hash after reading it (supports tracked or project-local report paths).",
+            "Only for the reviewer session Control Tower dispatched via ct_request_review. Submit the acceptance verdict against the locked contract: one entry per evidence id with pass/fail/not_tested, the measured result, and the do-nothing baseline where the evidence requires it. The plugin computes the overall verdict and shows it to the user verbatim.",
           add_decision:
             "Append an immutable, evidence-backed decision tombstone and ban rule (pass verdictId of a FAIL verdict or a study contract's PASS verdict to make it active at once). Optionally pass track and supersedes: [oldDecisionId] to archive outdated decisions superseded by this one.",
           supersede_decision:
             "Mark an outdated decision tombstone as superseded (keeps audit history intact while removing it from active context and handoff briefs).",
           manage_base:
-            "Chief only. Register or archive a shared read-only project base (cleaned dataset, frozen benchmark harness, or baseline bundle) so every Worker and independent reviewer reuses the exact same foundation and write leases overlapping its path are blocked. Optionally pass verdictId of a PASS verdict that verified it.",
-          prepare_handoff:
-            "Generate the handoff brief for rotating to a new Chief. The brief is built by Control Tower from recorded facts (contracts, verdicts, active workers, repo state); notes you pass are kept for the record but are not sent to your successor.",
+            "Chief only. Register (action='set' with baseId, title, location, usage) or archive (action='archive' with baseId) a shared read-only project base (cleaned dataset, frozen benchmark harness, or baseline bundle) so every Worker and independent reviewer reuses the exact same foundation and write leases overlapping its path are blocked.",
           propose_sentinel:
             "Chief only. Propose an updated command for an existing sentinel when hostnames, paths, or flags changed (give sentinelId, new command, and a short plain-language reason). Does not execute until the user approves it with one click in Control Tower Inbox.",
           decide_insight:
@@ -2132,7 +2114,6 @@ export default function contribute(server: PluginServerContext) {
             result.state,
             ctx.agent.id,
             ctx.agent.workspaceId,
-            cfg.auditPaths,
             verbose,
             cfg.chiefPreferences,
           );
@@ -2178,15 +2159,11 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.open.before", async ({ request }, ctx) => {
     if (!request.workspaceId || request.purpose === "history") return;
     const cfg = await config();
-    const { scopeId } = await resolveScope(
-      request.workspaceId,
-      ctx.paseo,
-      cfg.deniedCommandPatterns,
-    );
+    const { scopeId } = await resolveScope(request.workspaceId, ctx.paseo);
     const seated =
       reviewerScope.get(request.agentId) ??
       (store.exists(scopeId) ? undefined : seatScope(request.agentId));
-    const s = store.read(seated ?? scopeId, cfg.deniedCommandPatterns);
+    const s = store.read(seated ?? scopeId);
     const pending = pendingChief.get(scopeId);
     if (pending?.agentId === request.agentId)
       crown(s, request.agentId, pending.title, cfg, pending.workspaceId);
@@ -2296,12 +2273,7 @@ export default function contribute(server: PluginServerContext) {
         await ctx.paseo.agents
           .ref(agent.id)
           .send(
-            refresher(
-              state,
-              agent.id,
-              cfg.auditPaths,
-              cfg.chiefPreferences,
-            ),
+            refresher(state, agent.id, cfg.chiefPreferences),
             { activeTurnBehavior: "queue" },
           );
       } catch (e) {
@@ -2344,35 +2316,6 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  async function check(
-    id: string | null,
-    command: string,
-    paseo?: PluginHandlerContext["paseo"],
-  ) {
-    if (!id) return;
-    const cfg = await config();
-    const scopeId = paseo
-      ? (await resolveScope(id, paseo, cfg.deniedCommandPatterns)).scopeId
-      : (workspaceToScope.get(id) ?? id);
-    for (const p of store.read(scopeId, cfg.deniedCommandPatterns)
-      .deniedCommandPatterns)
-      if (new RegExp(p).test(command))
-        throw Error("Control Tower 命令禁令：" + p);
-  }
-
-  server.addHook("terminal.create.before", async ({ request: r }, ctx) => {
-    if (r.source === "agent")
-      await check(
-        r.workspaceId,
-        [r.command, ...r.args, r.input].filter(Boolean).join(" "),
-        ctx?.paseo,
-      );
-  });
-
-  server.addHook("command.run.before", async ({ request: r }, ctx) =>
-    check(r.workspaceId, r.command, ctx?.paseo),
-  );
-
   let scanning = false,
     closed = false,
     scanTick = 0;
@@ -2383,6 +2326,7 @@ export default function contribute(server: PluginServerContext) {
     scanTick++;
     try {
       const cfg = await config();
+      pruneOrphanReviewStates();
       const allStates = store.all();
       const projectRoots = new Set(
         allStates
@@ -2662,61 +2606,15 @@ export default function contribute(server: PluginServerContext) {
             console.warn("Control Tower repo hygiene", s.root, e);
           }
         }
-        if (scanTick % 2 === 1) {
+        if (s.schedules.length > 0 && scanTick % 4 === 1) {
           scheduleTargets.push({
             workspaceId: s.workspaceId,
             root: s.root,
             paseo,
           });
         }
-        const pathsToWatch = cfg.auditPaths;
-        for (const path of pathsToWatch) {
-          try {
-            const a = await inspect(s.root, path);
-            if (closed) return;
-            let changed = false;
-            const updated = store.update(s.workspaceId, (x) => {
-              const old = x.auditFiles.find((v) => v.path === a.path);
-              if (old?.sha256 === a.sha256) {
-                old.mtimeUtc = a.mtimeUtc;
-                return;
-              }
-              if (old?.unacked)
-                apply(
-                  x,
-                  {
-                    op: "manage_alert",
-                    data: {
-                      action: "open",
-                      severity: "critical",
-                      source: a.path,
-                      summary:
-                        "未确认的审计已被替换：" +
-                        old.verdict +
-                        " · " +
-                        old.sha256,
-                    },
-                  },
-                  cfg,
-                );
-              changed = true;
-              x.auditFiles = x.auditFiles.filter((v) => v.path !== a.path);
-              x.auditFiles.push(a);
-            });
-            if (changed && a.unacked && cfg.notifyChief && updated.chief)
-              await paseo?.agents
-                .ref(updated.chief.agentId)
-                .send(
-                  `新审计待确认：${a.path} · ${a.verdict}（请精读后调用 ct_ack_audit 确认哈希 ${a.sha256}）`,
-                  { activeTurnBehavior: "queue" },
-                );
-          } catch (e) {
-            if ((e as NodeJS.ErrnoException).code !== "ENOENT")
-              console.error("Audit", path, e);
-          }
-        }
       }
-      // Sync schedules after urgent Worker/sentinel checks, fetching host schedules once per tick.
+      // Sync schedules only for projects that actually have schedules, using incremental inspect cache.
       if (scheduleTargets.length && !closed) {
         try {
           const allSchedules = await fetchAllSchedules(home);

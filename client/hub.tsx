@@ -1220,50 +1220,6 @@ function InboxItemCard({
       );
     }
 
-    case "alert": {
-      const a = item.alert;
-      const tone =
-        a.severity === "critical" ? colors.statusDanger : colors.statusWarning;
-      return (
-        <ItemCard colors={colors} accentColor={tone}>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-            {projectPill}
-            <Pill
-              icon="ShieldAlert"
-              label={`${a.severity === "critical" ? "严重红牌" : "警告红牌"} · ${a.source}`}
-              color={tone}
-              backgroundColor={colors.surface1}
-              borderColor={tone}
-            />
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-              {`${formatAge(a.openedAtUtc)}前`}
-            </Text>
-          </View>
-          <Text style={{ color: colors.foreground, fontSize: 13, lineHeight: 19 }}>
-            {a.summary}
-          </Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            <ActionButton
-              compact
-              icon="Check"
-              label="标记已解决"
-              variant="secondary"
-              colors={colors}
-              disabled={busy}
-              onPress={() =>
-                void run(
-                  item.workspaceId,
-                  { op: "manage_alert", data: { action: "resolve", alertId: a.alertId } },
-                  "红牌已解决",
-                )
-              }
-            />
-            {openPanelBtn}
-          </View>
-        </ItemCard>
-      );
-    }
-
     case "schedule_issue": {
       const sc = item.schedule;
       const rep = sc.lastReport!;
@@ -1303,45 +1259,6 @@ function InboxItemCard({
                   item.workspaceId,
                   { op: "manage_schedule", data: { action: "ack_report", scheduleId: sc.scheduleId } },
                   "已确认该巡检报告",
-                )
-              }
-            />
-            {openPanelBtn}
-          </View>
-        </ItemCard>
-      );
-    }
-
-    case "audit_unacked": {
-      const a = item.audit;
-      return (
-        <ItemCard colors={colors} accentColor={colors.statusWarning}>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-            {projectPill}
-            <Pill
-              icon="ClipboardCheck"
-              label={`未确认审计 · ${a.verdict}`}
-              color={colors.statusWarning}
-              backgroundColor={colors.surface1}
-              borderColor={colors.statusWarning}
-            />
-            <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
-              {a.path}
-            </Text>
-          </View>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            <ActionButton
-              compact
-              icon="CheckCheck"
-              label="确认已读"
-              variant="secondary"
-              colors={colors}
-              disabled={busy}
-              onPress={() =>
-                void run(
-                  item.workspaceId,
-                  { op: "ack_audit", data: { path: a.path, sha256: a.sha256 } },
-                  "审计报告已确认",
                 )
               }
             />

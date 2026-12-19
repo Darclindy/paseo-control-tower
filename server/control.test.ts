@@ -8,6 +8,7 @@ import { isAbsolute, join } from "node:path";
 import {
   userOnlyOps,
   toolInputs,
+  stateSchema,
   verdictSchema,
   configSchema,
   contractSchema,
@@ -15,6 +16,7 @@ import {
   scheduleRecordSchema,
   type State,
 } from "../shared/contracts";
+import { z } from "zod";
 import {
   apply,
   empty,
@@ -26,10 +28,9 @@ import {
   workerView,
   MAX_CLOSED,
 } from "./model";
-import { auditResult, inspect } from "./audit";
+import { normalizeAuditPath } from "./audit";
 import {
   filterSchedulesForRoot,
-  parseScheduleOutput,
   mergeScheduleRecord,
   formatScheduleAlert,
   resolveRunFailure,
@@ -129,7 +130,7 @@ test("hook instructions observe actual role; only compactions force a handoff", 
   assert.match(instructions(s, "worker"), /DB\/Orders/);
   assert.match(instructions(s, "a"), /只做决策/);
   // Turns are reference only: plugin notifications are turns too.
-  s.chief!.turns = s.chief!.hardTurns + 100;
+  s.chief!.turns = 150;
   assert.equal(overdue(s.chief!), false);
   assert.doesNotMatch(instructions(s, "a"), /换班/);
   s.chief!.compactCount = cfg.maxCompacts - 1;
@@ -141,30 +142,15 @@ test("hook instructions observe actual role; only compactions force a handoff", 
   // Time in office alone no longer forces a handoff.
   assert.equal(overdue(s.chief!, Date.now() + 25 * 3600000), false);
 });
-test("audit parser, scoped paths and hash-bound acknowledgment", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "ct-audit-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  writeFileSync(join(root, "report"), "ACTION REQUIRED");
-  const a = await inspect(root, "report");
-  assert.equal(a.verdict, "ACTION REQUIRED");
-  const s = chief();
-  s.auditFiles.push(a);
-  assert.match(instructions(s, "a"), /未消费审计/);
-  assert.throws(() =>
-    act(s, { op: "ack_audit", data: { path: "report", sha256: "old" } }),
-  );
-  act(s, { op: "ack_audit", data: { path: "report", sha256: a.sha256 } });
-  assert.equal(a.unacked, false);
+test("normalizeAuditPath resolves repo-relative paths across platforms", () => {
   assert.equal(
-    auditResult("p", Buffer.from("all clear"), "now").unacked,
-    false,
+    normalizeAuditPath("C:\\repo", "C:\\repo\\docs\\audits\\r.md"),
+    "docs/audits/r.md",
   );
   assert.equal(
-    auditResult("p", Buffer.from("PREMISE_ALERT"), "now").unacked,
-    true,
+    normalizeAuditPath("/repo", "/repo/docs/audits/r.md"),
+    "docs/audits/r.md",
   );
-  assert.throws(() => configSchema.parse({ auditPaths: ["../report"] }));
-  await assert.rejects(inspect(root, ".."));
 });
 test("state transactions survive restart and publish only committed changes", (t) => {
   const root = mkdtempSync(join(tmpdir(), "ct-store-"));
@@ -176,7 +162,10 @@ test("state transactions survive restart and publish only committed changes", (t
   assert.throws(() =>
     store.update("one", (s) => {
       s.root = "bad";
-      act(s, register);
+      act(s, {
+        op: "register_worker",
+        data: { ...register.data, agentId: "worker_conflict" },
+      });
     }),
   );
   assert.equal(new Store(root).read("one").root, "");
@@ -212,7 +201,6 @@ test("registered hooks, native tools, dispatcher and handoff share workspace aut
         values: {
           ...cfg,
           maxCompacts: 2,
-          deniedCommandPatterns: ["forbidden"],
         },
       }),
     }),
@@ -285,7 +273,7 @@ test("registered hooks, native tools, dispatcher and handoff share workspace aut
     },
     ctx,
   );
-  assert.equal(open.tools.length, 15);
+  assert.equal(open.tools.length, 13);
   assert.match(open.appendSystemPrompt.join(" "), /只做决策/);
   const invoke = (name: string, agentId: string, data: unknown) =>
     open.tools
@@ -325,17 +313,6 @@ test("registered hooks, native tools, dispatcher and handoff share workspace aut
   assert.equal(auto.state.chief.compactCount, 0);
   assert.match(sent.at(-1)!, /交接简报/);
   assert.deepEqual(notes.map((n) => n.title), ["大管家已自动换班"]);
-  await assert.rejects(
-    hooks.get("terminal.create.before")!({
-      request: {
-        workspaceId: "w",
-        source: "agent",
-        command: "forbidden",
-        args: [],
-      },
-    }),
-    /禁令/,
-  );
   const result = await rpc({ op: "rotate", agentId: auto.state.chief.agentId });
   assert.notEqual(result.state.chief.agentId, auto.state.chief.agentId);
   assert.equal(result.state.chief.turns, 0);
@@ -533,47 +510,8 @@ test("project-scoped sharing allows cross-worktree workers, custom alertId, self
   assert.doesNotMatch(workerStatus.text, /无需重复调用/);
   assert.doesNotThrow(() => JSON.parse(workerStatus.text));
 
-  // 6. Custom alertId preserved and resolvable by that ID
-  await rpc("wks_main", { op: "manage_alert", data: {
-    action: "open",
-    alertId: "ALERT-API-DRIFT",
-    severity: "critical",
-    source: "audit-1800",
-    summary: "parity drift",
-  } });
-  await assert.rejects(
-    rpc("wks_main", { op: "manage_alert", data: {
-      action: "open",
-      alertId: "ALERT-API-DRIFT",
-      severity: "warning",
-      source: "dup",
-      summary: "dup",
-    } }),
-    /同名红牌/,
-  );
-  await rpc("wks_main", { op: "manage_alert", data: {
-    action: "resolve",
-    alertId: "ALERT-API-DRIFT",
-  } });
   const chiefCompact = await invoke("ct_get_status", "chief1", "wks_main", {});
   assert.equal(chiefCompact.structuredContent.self.role, "chief");
-  assert.match(chiefCompact.text, /"resolvedAlertsCount":1/);
-
-  // 7. Push-audit ack works with repo-relative OR absolute path even before auditPaths is configured
-  await assert.rejects(
-    invoke("ct_ack_audit", "chief1", "wks_main", {
-      path: auditRel,
-      sha256: expectedSha,
-    }),
-    /未找到审计文件/,
-  );
-  await invoke("ct_ack_audit", "chief1", "wks_main", {
-    path: join(repo, "2026-01-01_audit.md"),
-    sha256: expectedSha,
-  });
-  const afterAck = await rpc("wks_main", { op: "get_status", data: {} });
-  assert.equal(afterAck.state.auditFiles.length, 1);
-  assert.equal(afterAck.state.auditFiles[0].unacked, false);
 });
 
 test("legacy workspace state migrates seamlessly to project scope", (t) => {
@@ -717,16 +655,6 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
     },
   });
 
-  // Outgoing chief saves soft handoff notes via prepare_handoff
-  const prepared = await rpc({
-    op: "prepare_handoff",
-    data: { notes: "用户偏好大白话汇报，少堆术语" },
-  });
-  // The Chief's own notes are kept on record but not written into the brief.
-  assert.doesNotMatch(prepared.brief, /用户偏好大白话汇报/);
-  assert.match(prepared.brief, /AGENTS\.md/);
-  assert.match(prepared.brief, /health checks 100% green/);
-
   // Rotate with archivePrevious: true
   const rotated = await rpc({
     op: "rotate",
@@ -762,20 +690,6 @@ test("rotate inherits mode/thinking, detects AGENTS.md, carries recentClosedWork
 });
 
 test("schedule output parser, failed-run merge, and ct_submit_report chief routing form a closed loop", async (t) => {
-  const sampleOutput = [
-    "状态：`🔴 PREMISE_ALERT`",
-    "产物：[2026-01-01_audit.md](file:///C:/repo/docs/audits/2026-01-01_audit.md)",
-    "### 核心摘要",
-    "1. **数据同步断裂**：离线批处理与线上实时服务存在 3 处字段口径不一致。",
-    "2. **服务超时阻断**：高峰期接口响应超时率升至 12%，需要立即排查连接池。",
-  ].join("\n");
-  const parsed = parseScheduleOutput(sampleOutput, "C:\\repo");
-  assert.equal(parsed.verdict, "CRITICAL");
-  assert.equal(parsed.reportPath, "docs/audits/2026-01-01_audit.md");
-  assert.ok(parsed.findings.length >= 2);
-  assert.equal(parsed.findings[0].severity, "critical");
-  assert.match(parsed.findings[0].title, /数据同步断裂/);
-
   const failedMerged = mergeScheduleRecord(
     {
       id: "sched-ops",
@@ -952,31 +866,7 @@ test("schedule output parser, failed-run merge, and ct_submit_report chief routi
   assert.match(chiefPrompt, /禁止裸抛内部 ID/);
   assert.match(chiefPrompt, /数字必带人话参照系/);
 
-  // Edit finding, promote finding to red alert, dismiss second finding, delete, and ack
-  await rpc({
-    op: "manage_schedule",
-    data: {
-      action: "upsert_finding",
-      scheduleId: "a8a119bc",
-      finding: {
-        id: "api-latency",
-        severity: "critical",
-        category: "ops",
-        title: "接口延迟已编辑标题",
-        detail: "更新后的详情",
-        suggestion: "压至 1.0 秒",
-      },
-    },
-  });
-  await rpc({
-    op: "manage_schedule",
-    data: {
-      action: "promote_finding",
-      scheduleId: "a8a119bc",
-      findingId: "api-latency",
-      alertId: "ALERT-API-1S",
-    },
-  });
+  // Dismiss second finding and ack report
   await rpc({
     op: "manage_schedule",
     data: {
@@ -994,16 +884,8 @@ test("schedule output parser, failed-run merge, and ct_submit_report chief routi
     st.state.schedules[0].lastReport.reportPath,
     "docs/audits/LATEST_REPORT.md",
   );
-  assert.equal(st.state.schedules[0].lastReport.findings[0].title, "接口延迟已编辑标题");
-  assert.equal(st.state.schedules[0].lastReport.findings[0].status, "promoted");
-  assert.equal(st.state.schedules[0].lastReport.findings[0].alertId, "ALERT-API-1S");
+  assert.equal(st.state.schedules[0].lastReport.findings[0].title, "核心接口延迟略超 2.5 秒红线");
   assert.equal(st.state.schedules[0].lastReport.findings[1].status, "dismissed");
-  assert.ok(
-    st.state.redAlerts.some(
-      (a: { alertId: string; status: string }) =>
-        a.alertId === "ALERT-API-1S" && a.status === "open",
-    ),
-  );
 
   await rpc({
     op: "manage_schedule",
@@ -1270,27 +1152,25 @@ test("host preferences inject softly into chief only and hot-reload via ct_get_s
   assert.doesNotMatch(observerStatus.text, /"userPreferences"/);
 });
 
-test("schedule tiers default to liveness, persist across merges, format tier-aware alerts, and keep brief handoffNotes deduplicated", () => {
-  // Backward compatibility: legacy schedule without tier defaults to liveness
+test("schedule kind persists across merges, formatScheduleAlert truncates at 5 findings, and brief keeps handoffNotes deduplicated", () => {
   const legacy = scheduleRecordSchema.parse({
     scheduleId: "sched_legacy",
     name: "health-2h",
+    tier: "meta",
   });
-  assert.equal(legacy.tier, "liveness");
+  assert.equal(legacy.kind, "patrol");
 
-  // Update tier & preserve across mergeScheduleRecord
   const s = chief();
   s.schedules.push({
     ...legacy,
     scheduleId: "sched_meta",
     name: "meta-audit-3d",
-    tier: "liveness",
   });
   act(s, {
     op: "manage_schedule",
-    data: { action: "update", scheduleId: "sched_meta", tier: "meta" },
+    data: { action: "update", scheduleId: "sched_meta", kind: "job" },
   });
-  assert.equal(s.schedules[0].tier, "meta");
+  assert.equal(s.schedules[0].kind, "job");
 
   const merged = mergeScheduleRecord(
     {
@@ -1302,18 +1182,17 @@ test("schedule tiers default to liveness, persist across merges, format tier-awa
     s.schedules[0],
     "/repo",
   );
-  assert.equal(merged.tier, "meta");
+  assert.equal(merged.kind, "job");
 
-  // Role instructions include complexity/blind-spot principle for Chief and tier hints for meta/quality
   const chiefInstr = instructions(s, "a");
   assert.match(chiefInstr, /复杂度与测试盲区/);
+  s.schedules[0].kind = "patrol";
   const patrolInstr = instructions(s, "meta_runner", {
     scheduleId: "sched_meta",
   });
   assert.match(patrolInstr, /定时巡检/);
   assert.doesNotMatch(patrolInstr, /独立外部监理/);
 
-  // One kind of patrol alert, whatever tier an old record carries.
   const sixFindings = Array.from({ length: 6 }, (_, i) => ({
     id: `f-${i + 1}`,
     severity: "warning" as const,
@@ -1323,20 +1202,17 @@ test("schedule tiers default to liveness, persist across merges, format tier-awa
     suggestion: "",
     status: "open" as const,
   }));
-  for (const tier of ["liveness", "meta", "quality"] as const) {
-    const alert = formatScheduleAlert({
-      name: "health-2h",
-      tier,
-      verdict: "WARNING",
-      summary: "延迟升高",
-      findings: sixFindings,
-      reportPath: null,
-      error: null,
-    });
-    assert.match(alert, /定时巡检汇报/);
-    assert.match(alert, /5\. \[warning\/collab·新\] 发现项 5/);
-    assert.doesNotMatch(alert, /6\. \[warning\/collab·新\] 发现项 6/);
-  }
+  const alert = formatScheduleAlert({
+    name: "health-2h",
+    verdict: "WARNING",
+    summary: "延迟升高",
+    findings: sixFindings,
+    reportPath: null,
+    error: null,
+  });
+  assert.match(alert, /定时巡检汇报/);
+  assert.match(alert, /5\. \[warning\/collab·新\] 发现项 5/);
+  assert.doesNotMatch(alert, /6\. \[warning\/collab·新\] 发现项 6/);
 
   // brief() includes handoffNotes once in the prose header, not duplicated inside JSON
   const handoffText = brief(s, {
@@ -1359,7 +1235,6 @@ const fields = {
     { id: "E2", text: "安全拦截率不回退" },
   ],
   redLines: ["不得放宽安全阈值"],
-  tier: "high",
 };
 function contracted() {
   const s = chief();
@@ -1381,7 +1256,7 @@ const passing = {
 function seat(s: State, agentId: string, track = "t") {
   act(s, {
     op: "register_reviewer",
-    reviewer: { agentId, track, kind: "acceptance", provider: "codex", commit: "abc", noteLength: 0 },
+    reviewer: { agentId, track, provider: "codex", commit: "abc", noteLength: 0 },
   });
 }
 function verdict(s: State, data: unknown, meta: Record<string, unknown> = {}) {
@@ -1769,7 +1644,7 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   const order = { track: "t", goal: "重做排序", workspaceId: "w", provider: "gemini/pro", leases: ["DB/Orders"] };
   await assert.rejects(invoke("ct_dispatch_worker", "worker", order), /大管家/);
   await assert.rejects(invoke("ct_dispatch_worker", "chief", { ...order, track: "nope" }), /没有生效中的契约/);
-  await assert.rejects(invoke("ct_dispatch_worker", "chief", { ...order, note: "x".repeat(501) }));
+  await assert.rejects(invoke("ct_dispatch_worker", "chief", { ...order, note: "x".repeat(2001) }));
   const dispatched = await invoke("ct_dispatch_worker", "chief", { ...order, note: "从 ranking/ 目录看起" });
   assert.match(dispatched.text, /任务书由总控台按契约生成/);
   const workerId = created[0].agentId;
@@ -1800,7 +1675,7 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
     /同一模型来源/,
   );
   await assert.rejects(
-    invoke("ct_request_review", "chief", { ...review, provider: "codex", note: "x".repeat(301) }),
+    invoke("ct_request_review", "chief", { ...review, provider: "codex", note: "x".repeat(2001) }),
   );
   await invoke("ct_request_review", "chief", { ...review, provider: "codex/gpt" });
   // The user can start a review from the panel without going through the Chief.
@@ -1998,22 +1873,19 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   assert.equal(st.sentinels[0].lastOk, false);
   assert.match(st.sentinels[0].lastOutput, /backup is 30h old/);
   assert.doesNotMatch(st.sentinels[0].lastOutput, /Command failed:/);
-  assert.equal(st.redAlerts.filter((x) => x.alertId === "sentinel:" + sid && x.status === "open").length, 1);
   assert.match(notes.at(-1)!.title, /哨兵未通过 · 备份新鲜度/);
   assert.equal(notes.at(-1)!.body, "backup is 30h old");
   assert.match(toChief().at(-1)!, /🔴 哨兵「备份新鲜度」未通过/);
-  // Still failing: no second alert, no second notification.
+  // Still failing: no second notification.
   const quiet = [notes.length, toChief().length];
   st = (await rpc({ op: "manage_sentinel", data: { action: "run", sentinelId: sid } })).state as State;
   assert.deepEqual([notes.length, toChief().length], quiet);
-  assert.equal(st.redAlerts.filter((x) => x.alertId === "sentinel:" + sid).length, 1);
   await rpc({
     op: "manage_sentinel",
     data: { action: "upsert", sentinel: { ...sentinel, sentinelId: sid, command: "true" } },
   });
   st = (await rpc({ op: "manage_sentinel", data: { action: "run", sentinelId: sid } })).state as State;
   assert.equal(st.sentinels[0].lastOk, true);
-  assert.equal(st.redAlerts.some((x) => x.alertId === "sentinel:" + sid && x.status === "open"), false);
   // A warning-level sentinel tells the Chief and the panel, and leaves the user alone.
   await rpc({
     op: "manage_sentinel",
@@ -2025,9 +1897,8 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   const beforeSoft = notes.length;
   st = (await rpc({ op: "manage_sentinel", data: { action: "run", sentinelId: "soft" } })).state as State;
   assert.equal(notes.length, beforeSoft);
-  assert.equal(st.redAlerts.find((x) => x.alertId === "sentinel:soft")!.severity, "warning");
+  assert.equal(st.sentinels.find((x) => x.sentinelId === "soft")!.severity, "warning");
   assert.match(toChief().at(-1)!, /🟡 哨兵「磁盘余量」未通过（警告级/);
-  // Regrading it while it is failing regrades the open alert.
   await rpc({
     op: "manage_sentinel",
     data: {
@@ -2036,7 +1907,7 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
     },
   });
   st = (await rpc({ op: "get_status", data: {} })).state as State;
-  assert.equal(st.redAlerts.find((x) => x.alertId === "sentinel:soft")!.severity, "critical");
+  assert.equal(st.sentinels.find((x) => x.sentinelId === "soft")!.severity, "critical");
   await rpc({ op: "manage_sentinel", data: { action: "delete", sentinelId: "soft" } });
   // A close gate keeps the lease open until the worker's own directory passes.
   const active = st.workers.find((w) => w.status === "active")!;
@@ -2055,8 +1926,6 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
   await assert.rejects(invoke("ct_close_worker", active.agentId, close), /收工检查「测试必须通过」未通过/);
   st = (await rpc({ op: "get_status", data: {} })).state as State;
   assert.equal(st.workers.find((w) => w.workerId === active.workerId)!.status, "active");
-  // A failed gate is the worker's to fix; it does not raise a red alert on its own.
-  assert.equal(st.redAlerts.filter((x) => x.status === "open" && x.source.includes("测试必须通过")).length, 0);
   assert.equal(toChief().length, beforeClose);
   writeFileSync(join(activeDir, "passed.txt"), "ok");
   await Promise.all([1, 2].map(() => invoke("ct_close_worker", active.agentId, close)));
@@ -2192,13 +2061,10 @@ test("an acceptance PASS archives the contract out of every prompt; a new revisi
   const s = contracted();
   act(s, { op: "lock_contract", track: "t" });
   assert.match(instructions(s, "a"), /让排序更贴近真实热度/);
-  // A challenge PASS does not close the track.
-  assert.equal(verdict(s, { ...passing, kind: "challenge" }).overall, "PASS");
-  assert.equal(s.contracts[0].archivedAtUtc, null);
   assert.equal(verdict(s, passing).overall, "PASS");
   assert.notEqual(s.contracts[0].archivedAtUtc, null);
   assert.doesNotMatch(instructions(s, "a"), /让排序更贴近真实热度/);
-  const status = compactStatus(s, "a", null, []);
+  const status = compactStatus(s, "a", null);
   if (!("archivedContractsCount" in status)) throw Error("expected the compact form");
   assert.equal(status.contracts.length, 0);
   assert.equal(status.archivedContractsCount, 1);
@@ -2297,7 +2163,6 @@ test("a reviewer gets its own detached checkout of the commit, with the range to
   assert.equal(readFileSync(join(repo, "a.txt"), "utf8"), "still editing\n");
 
   const text = reviewBrief(contractedArchived().contracts[0], {
-    kind: "acceptance",
     commit: "feature",
     checkout: k,
   });
@@ -3099,11 +2964,15 @@ test("cross-project decision inbox aggregates priorities, deduplicates sentinel 
     },
   });
   act(s1, { op: "record_sentinel", sentinelId: "s-bak", ok: false, output: "FAIL: stale 12h" });
-  // Separate non-sentinel warning alert -> appears in attention.
+  // Separate warning sentinel -> appears in attention.
   act(s1, {
-    op: "manage_alert",
-    data: { action: "open", alertId: "a-old", severity: "warning", source: "ops", summary: "旧待办" },
+    op: "manage_sentinel",
+    data: {
+      action: "upsert",
+      sentinel: { sentinelId: "s-warn", name: "磁盘余量观察", command: "exit 1", severity: "warning" },
+    },
   });
+  act(s1, { op: "record_sentinel", sentinelId: "s-warn", ok: false, output: "WARN: 78%" });
   // Proposed decision tombstone -> approval.
   apply(
     s1,
@@ -3183,10 +3052,10 @@ test("cross-project decision inbox aggregates priorities, deduplicates sentinel 
   // Insights: both new and kept appear in group, new comes first, only new counts in badge.
   assert.equal(inbox.byGroup.insight.length, 2);
   assert.equal(inbox.newInsightCount, 1);
-  // Attention: only non-sentinel warning alert a-old (sentinel:s-bak was deduplicated).
+  // Attention: warning sentinel appears in attention.
   assert.deepEqual(
     inbox.byGroup.attention.map((x) => `${x.projectName}:${x.kind}`),
-    ["meme-quant:alert"],
+    ["meme-quant:sentinel"],
   );
   // Badge count = 2 blockers + 2 approvals + 1 new insight + 1 attention = 6 (kept insight excluded).
   assert.equal(inbox.badgeCount, 6);
@@ -3201,7 +3070,6 @@ test("full-fidelity verdict bus carries finding details, reach, suggestions and 
     reviewer: {
       agentId: "judge-1",
       track: "v3-bench",
-      kind: "acceptance",
       provider: "claude",
       commit: "00bb2e4",
       noteLength: 0,
@@ -3263,7 +3131,7 @@ test("full-fidelity verdict bus carries finding details, reach, suggestions and 
   assert.match(recheck, /详情：W1C Δρ 置信区间为 \[-0\.069, \+0\.005\] 跨零/);
 
   // 4. Compact status preserves claimDisputed and blockingFindings across Chief compactions.
-  const status = compactStatus(s, s.chief!.agentId, "w", []);
+  const status = compactStatus(s, s.chief!.agentId, "w");
   assert.ok("latestVerdicts" in status);
   assert.equal(status.latestVerdicts[0].claimDisputed, true);
   assert.equal(status.latestVerdicts[0].blockingFindings.length, 1);
@@ -3287,7 +3155,6 @@ test("study contracts treat rigorous disproof as PASS and empower binding decisi
           { id: "M1", text: "快照严格因果零泄露，对照基线齐全且结论停在实测数据范围内", kind: "measure", noopFails: true },
         ],
         redLines: ["严禁时间穿越与修改线上代码"],
-        tier: "mid",
       },
     }),
     cfg,
@@ -3300,7 +3167,7 @@ test("study contracts treat rigorous disproof as PASS and empower binding decisi
   assert.match(contractText(c), /探索证伪/);
   assert.match(workerBrief(c, { goal: "执行两阶段离线证伪对照" }), /证实或推翻原假设都是满分交付/);
   assert.match(
-    reviewBrief(c, { kind: "acceptance", commit: "5c83e2f" }),
+    reviewBrief(c, { commit: "5c83e2f" }),
     /探索证伪契约[\s\S]*切勿因“候选方案未击败基线”或“原假设被数据证伪”判未达成/,
   );
 
@@ -3310,7 +3177,6 @@ test("study contracts treat rigorous disproof as PASS and empower binding decisi
     reviewer: {
       agentId: "judge-study",
       track: "two-stage-study",
-      kind: "acceptance",
       provider: "claude",
       commit: "5c83e2f",
       noteLength: 0,
@@ -3821,10 +3687,9 @@ test("shouldAutoReview and shouldAutoFix enforce loop safety valves", () => {
     ).auto,
     false,
   );
-  // PASS / INCOMPLETE / challenge / autoFixRounds=0 -> never auto-fix.
+  // PASS / INCOMPLETE / autoFixRounds=0 -> never auto-fix.
   assert.equal(shouldAutoFix(s, { ...failVerdict, overall: "PASS" }, cfg).auto, false);
   assert.equal(shouldAutoFix(s, { ...failVerdict, overall: "INCOMPLETE" }, cfg).auto, false);
-  assert.equal(shouldAutoFix(s, { ...failVerdict, kind: "challenge" }, cfg).auto, false);
   assert.equal(shouldAutoFix(s, failVerdict, { ...cfg, autoFixRounds: 0 }).auto, false);
 });
 
@@ -3954,7 +3819,6 @@ test("plugin-brokered Worker <-> Reviewer loop runs round 1 review and fix inter
       boundary: "常规输入",
       evidence: [{ id: "D1", text: "交付 a.txt", kind: "deliverable", noopFails: true }],
       redLines: ["不删库"],
-      tier: "mid",
       reviewer: "claude/opus",
     },
   });
@@ -3994,7 +3858,6 @@ test("plugin-brokered Worker <-> Reviewer loop runs round 1 review and fix inter
   // 3. Reviewer submits round 1 FAIL -> plugin auto-sends fixBrief back to original Worker WITHOUT waking Chief!
   await invoke("ct_submit_verdict", rev1.agentId, {
     track: "loop-t",
-    kind: "acceptance",
     criteria: [{ evidenceId: "D1", result: "fail", measured: "边界未覆盖", baseline: "空改不成立" }],
     redLinesBroken: [],
     findings: [{ title: "缺少边界处理", detail: "空输入异常", suggestion: "补判空", threatens: "boundary", reach: "常规" }],
@@ -4032,7 +3895,6 @@ test("plugin-brokered Worker <-> Reviewer loop runs round 1 review and fix inter
   // 5. Reviewer submits round 2 FAIL -> exceeds autoFixRounds=1 -> escalates to Chief!
   await invoke("ct_submit_verdict", rev1.agentId, {
     track: "loop-t",
-    kind: "acceptance",
     criteria: [{ evidenceId: "D1", result: "fail", measured: "仍有问题", baseline: "空改不成立" }],
     redLinesBroken: [],
     findings: [{ title: "仍有问题", detail: "复现失败", suggestion: "", threatens: "goal", reach: "常规" }],
@@ -4093,7 +3955,6 @@ test("recheckBrief stops moving goalposts, dead reviewers unblock auto-review, d
     agentId: "rev-dead",
     track: "rc",
     revision: 1,
-    kind: "acceptance",
     provider: "claude/opus",
     commit: "2222222",
     noteLength: 0,
@@ -4125,13 +3986,13 @@ test("recheckBrief stops moving goalposts, dead reviewers unblock auto-review, d
     op: "register_worker",
     data: { agentId: "w-scoped", track: "track-a", goal: "g", worktree: "wt/a", leases: ["a.ts"] },
   });
-  const chiefStatus = compactStatus(s, s.chief!.agentId, null, []);
+  const chiefStatus = compactStatus(s, s.chief!.agentId, null);
   assert.ok("decisions" in chiefStatus && !("chiefPreferences" in chiefStatus));
   assert.equal(chiefStatus.decisions.length, 12);
   assert.equal("verdict" in chiefStatus.decisions[0], false);
   assert.equal(chiefStatus.decisions[0].ban, "禁令 1");
 
-  const workerStatus = compactStatus(s, "w-scoped", null, []);
+  const workerStatus = compactStatus(s, "w-scoped", null);
   assert.ok("decisions" in workerStatus);
   assert.deepEqual(
     workerStatus.decisions.map((d) => d.track).sort(),
@@ -4690,10 +4551,9 @@ test("sentinel failThreshold debounces transient blips, active dirty Worker supp
   );
   assert.equal(s.sentinels[0].failCount, 1);
   assert.equal(s.sentinels[0].lastOk, null);
-  assert.equal(s.redAlerts.length, 0);
   assert.equal(buildInbox([s]).byGroup.blocker.length, 0);
 
-  // Second consecutive failure crosses threshold=2 and opens the alert.
+  // Second consecutive failure crosses threshold=2 and surfaces in Hub Inbox blocker.
   apply(
     s,
     actionSchema.parse({
@@ -4706,7 +4566,6 @@ test("sentinel failThreshold debounces transient blips, active dirty Worker supp
   );
   assert.equal(s.sentinels[0].failCount, 2);
   assert.equal(s.sentinels[0].lastOk, false);
-  assert.equal(s.redAlerts.filter((a) => a.status === "open").length, 1);
   assert.equal(buildInbox([s]).byGroup.blocker.length, 1);
 
   // 3. Integration check: active Worker modifying main repo suppresses dirty-tree sentinel false alarm.
@@ -4801,7 +4660,6 @@ test("sentinel failThreshold debounces transient blips, active dirty Worker supp
   ).state as State;
   assert.equal(duringWorker.sentinels[0].lastOk, null);
   assert.match(duringWorker.sentinels[0].lastOutput, /暂缓未提交改动告警/);
-  assert.equal(duringWorker.redAlerts.length, 0);
   assert.equal(sent.filter((m) => /哨兵「主干干净检查」未通过/.test(m)).length, 0);
 });
 
@@ -4906,4 +4764,294 @@ test("Worker running->idle waits one scan grace window under same Chief, while r
     sentToChief.slice(countBefore).filter((m) => /\[t1\][\s\S]*idle/.test(m)).length,
     1,
   );
+});
+
+test("flat manage_base JSON schema, auto-noopFails agent draft, idempotent register_worker, bare provider resolution, orphan review state cleanup, and legacy JSON compatibility", async (t) => {
+  // 1. Flat JSON schema for ct_manage_base (root type: "object", no root oneOf).
+  const baseSchema = z.toJSONSchema(toolInputs.manage_base) as Record<string, unknown>;
+  assert.equal(baseSchema.type, "object");
+  assert.equal("oneOf" in baseSchema, false);
+
+  // 2. Legacy config & state JSON strip retired keys and degrade "promoted" finding status cleanly.
+  const parsedCfg = configSchema.parse({
+    autoRename: true,
+    maxCompacts: 1,
+    maxAgeHours: 8,
+    warnTurns: 36,
+    hardTurns: 50,
+    auditPaths: ["docs/audit.md"],
+    deniedCommandPatterns: ["rm\\s+-rf"],
+    notifyChief: true,
+  });
+  assert.equal("auditPaths" in parsedCfg, false);
+  assert.equal("deniedCommandPatterns" in parsedCfg, false);
+  assert.equal("maxAgeHours" in parsedCfg, false);
+
+  // 3. Idempotent register_worker on same active agentId, while still guarding lease conflicts.
+  const s = chief();
+  act(s, register);
+  assert.equal(s.workers.length, 1);
+  act(s, {
+    op: "register_worker",
+    data: {
+      ...register.data,
+      goal: "updated goal",
+      leases: ["DB/Orders", "DB/Positions"],
+    },
+  });
+  assert.equal(s.workers.length, 1);
+  assert.equal(s.workers[0].goal, "updated goal");
+  assert.deepEqual(s.workers[0].leases, ["DB/Orders", "DB/Positions"]);
+  assert.throws(
+    () =>
+      act(s, {
+        op: "register_worker",
+        data: { ...register.data, agentId: "other_worker" },
+      }),
+    /冲突/,
+  );
+
+  // 4. Orphan review-checkout JSON pruning on startup + legacy state disk load + tool integration.
+  const home = mkdtempSync(join(tmpdir(), "ct-group12-"));
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const dataDir = join(home, "plugin-data", "paseo-control-tower");
+  const seedStore = new Store(dataDir);
+  const orphanPath = seedStore.file("orphan-rev");
+  writeFileSync(
+    orphanPath,
+    JSON.stringify({
+      ...empty("orphan-rev"),
+      root: join(home, "plugin-data", "paseo-control-tower-reviews", "rev-abc"),
+    }),
+  );
+  const projectRepo = join(home, "repo");
+  mkdirSync(projectRepo, { recursive: true });
+  const legacyPath = seedStore.file("w");
+  writeFileSync(
+    legacyPath,
+    JSON.stringify({
+      ...empty("w"),
+      root: projectRepo,
+      auditFiles: [{ path: "docs/old.md", sha256: "abc", mtimeUtc: "2026-01-01T00:00:00Z", ackedSha256: null }],
+      redAlerts: [{ alertId: "r1", message: "legacy", source: "m", status: "open", createdAtUtc: "2026-01-01T00:00:00Z" }],
+      deniedCommandPatterns: ["rm -rf"],
+      schedules: [
+        {
+          scheduleId: "sc1",
+          name: "Nightly",
+          kind: "patrol",
+          tier: "critical",
+          cron: "0 3 * * *",
+          status: "active",
+          lastReport: {
+            runId: "run1",
+            status: "succeeded",
+            verdict: "WATCH",
+            summary: "ok",
+            findings: [
+              {
+                id: "f1",
+                severity: "warning",
+                title: "Legacy promoted finding",
+                detail: "d",
+                status: "promoted",
+              },
+            ],
+          },
+        },
+      ],
+    }),
+  );
+
+  const hooks = new Map<string, Function>(),
+    handlers = new Map<string, Function>();
+  const stop = contribute({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", values: cfg }),
+    }),
+    addHook: (name: string, fn: Function) => hooks.set(name, fn),
+    handle: (contract: { name: string }, fn: Function) =>
+      handlers.set(contract.name, fn),
+  } as unknown as PluginServerContext);
+  t.after(stop);
+
+  // Orphan review state file is deleted immediately on startup; legacy project file survives & parses cleanly.
+  assert.equal(existsSync(orphanPath), false);
+  assert.equal(existsSync(legacyPath), true);
+
+  const createdAgents: { agentId: string; provider: string }[] = [];
+  const ctx = {
+    paseo: {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "codex",
+              status: "ready",
+              enabled: true,
+              models: [
+                { id: "gpt-5.3-codex", isDefault: false, isSelectable: true },
+                { id: "gpt-5.4", isDefault: true, isSelectable: true },
+              ],
+            },
+          ],
+        }),
+      },
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: { provider: "antigravity", model: "gemini-3.1-pro", status: "running" },
+          }),
+          workspaceId: "w",
+          archivedAt: null,
+          send: async () => {},
+          reload: async () => null,
+        }),
+      },
+      workspaces: {
+        ref: (wid: string) => ({
+          refresh: async () => ({
+            workspaceDirectory:
+              wid === "w-review"
+                ? join(home, "plugin-data", "paseo-control-tower-reviews", "rev-live")
+                : projectRepo,
+          }),
+          agents: {
+            create: async ({
+              agentId,
+              config,
+            }: {
+              agentId: string;
+              config: { provider: string };
+            }) => {
+              createdAgents.push({ agentId, provider: config.provider });
+              return { id: agentId, send: async () => {} };
+            },
+          },
+        }),
+      },
+    },
+  };
+
+  const rpc = (action: unknown) =>
+    handlers.get("tower.control")!(
+      { workspaceId: "w", action: actionSchema.parse(action) },
+      ctx,
+    );
+
+  const loaded = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  assert.equal(loaded.schedules[0].lastReport?.findings[0].status, "open");
+  assert.equal("auditFiles" in loaded, false);
+  assert.equal("redAlerts" in loaded, false);
+
+  // Opening an agent inside a review checkout workspace does not create a new orphan state JSON.
+  await hooks.get("agent.open.before")!(
+    { request: { workspaceId: "w-review", agentId: "rev-temp", purpose: "interactive", tools: [] } },
+    ctx,
+  );
+  assert.equal(existsSync(seedStore.file("w-review")), false);
+
+  await rpc({ op: "crown", agentId: "chief", label: "Chief" });
+  await rpc({ op: "start_contract", requirement: "小步改造并验证自动补 noopFails 与裸 provider 解析" });
+
+  const open = await hooks.get("agent.open.before")!(
+    { request: { workspaceId: "w", agentId: "chief", purpose: "interactive", tools: [] } },
+    ctx,
+  );
+  const invoke = (name: string, agentId: string, data: unknown) =>
+    open.tools
+      .find((tool: { name: string }) => tool.name === name)
+      .execute(data, { ...ctx, agent: { id: agentId, workspaceId: "w" } });
+
+  // User edit_contract omitting noopFails still leaves draft with lockBlockers preventing lock.
+  await rpc({
+    op: "edit_contract",
+    track: "manual-draft",
+    fields: {
+      goal: "测试人工编辑不偷偷篡改 noopFails",
+      boundary: "仅限 src/manual.ts",
+      redLines: ["不破坏兼容"],
+      evidence: [{ text: "单测全绿", kind: "measure" }],
+    },
+  });
+  await assert.rejects(
+    rpc({ op: "lock_contract", track: "manual-draft" }),
+    /什么都不改时不成立/,
+  );
+
+  // Chief ct_draft_contract omitting noopFails auto-marks primary measure evidence so lock succeeds!
+  await invoke("ct_draft_contract", "chief", {
+    track: "fast-track",
+    goal: "验证 Chief 省略 noopFails 时自动标记核心实证并可顺利锁定",
+    boundary: "仅限 src/fast.ts",
+    redLines: ["不触碰无关模块"],
+    evidence: [
+      { id: "E1", text: "新逻辑基准实测通过", kind: "measure" },
+    ],
+  });
+  let st = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  let fastContract = st.contracts.find((c) => c.track === "fast-track")!;
+  assert.equal(fastContract.draft?.evidence[0].noopFails, true);
+  await rpc({ op: "lock_contract", track: "fast-track" });
+  st = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  fastContract = st.contracts.find((c) => c.track === "fast-track")!;
+  assert.equal(fastContract.locked?.evidence[0].noopFails, true);
+
+  // ct_manage_base works via flat schema (set + validation + archive).
+  const basePath = join(projectRepo, "base.json");
+  writeFileSync(basePath, '{"ok":true}\n');
+  await assert.rejects(
+    invoke("ct_manage_base", "chief", { action: "set", baseId: "b1", title: "缺少位置" }),
+    /location/,
+  );
+  await invoke("ct_manage_base", "chief", {
+    action: "set",
+    baseId: "b1",
+    title: "权威样本",
+    location: "base.json",
+    usage: "只读对照",
+  });
+  st = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  assert.equal(st.bases.find((b) => b.baseId === "b1")?.status, "active");
+  await invoke("ct_manage_base", "chief", { action: "archive", baseId: "b1" });
+  st = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  assert.equal(st.bases.find((b) => b.baseId === "b1")?.status, "archived");
+
+  // ct_dispatch_worker resolves bare "codex" -> "codex/gpt-5.4", and ct_close_worker accepts >300-char where.
+  await invoke("ct_dispatch_worker", "chief", {
+    track: "fast-track",
+    workspaceId: "w",
+    provider: "codex",
+    goal: "执行改造并提交详细证据定位",
+    leases: ["src/fast.ts"],
+  });
+  assert.equal(createdAgents.at(-1)?.provider, "codex/gpt-5.4");
+  const dispatchedWorker = createdAgents.at(-1)!.agentId;
+  st = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  const activeWorker = st.workers.find((w) => w.agentId === dispatchedWorker)!;
+  const workerOpen = await hooks.get("agent.open.before")!(
+    { request: { workspaceId: "w", agentId: dispatchedWorker, purpose: "interactive", tools: [] } },
+    ctx,
+  );
+  const closeTool = workerOpen.tools.find((tool: { name: string }) => tool.name === "ct_close_worker");
+  const longWhere = "artifacts/benchmark-report.json :: " + "x".repeat(900);
+  await closeTool.execute(
+    {
+      workerId: activeWorker.workerId,
+      summary: "完成改造并附完整路径与指标",
+      delivered: [{ evidenceId: "E1", where: longWhere }],
+    },
+    { ...ctx, agent: { id: dispatchedWorker, workspaceId: "w" } },
+  );
+  st = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  const closedWorker = st.workers.find((w) => w.agentId === dispatchedWorker)!;
+  assert.equal(closedWorker.status, "closed");
+  assert.equal(closedWorker.delivered?.[0].where.length, longWhere.length);
 });

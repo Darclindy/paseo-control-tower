@@ -132,7 +132,7 @@ export function worthWaking(
 }
 
 /** Tools a Chief past the hard handoff limit may still use: wind down, nothing new. */
-export const HANDOFF_ONLY_OPS = ["get_status", "prepare_handoff", "close_worker"];
+export const HANDOFF_ONLY_OPS = ["get_status", "close_worker"];
 
 type FieldsInput = {
   kind?: ContractFields["kind"];
@@ -145,12 +145,24 @@ type FieldsInput = {
     kind?: "deliverable" | "measure";
   }[];
   redLines: string[];
-  tier: ContractFields["tier"];
   reviewer?: string;
 };
 
-export function normalizeFields(input: FieldsInput): ContractFields {
+export function normalizeFields(
+  input: FieldsInput,
+  opts?: { defaultNoopForAgent?: boolean },
+): ContractFields {
   const used = new Set<string>();
+  const allUnset =
+    Boolean(opts?.defaultNoopForAgent) &&
+    input.evidence.length > 0 &&
+    input.evidence.every((e) => e.noopFails === undefined);
+  const autoNoopIdx = allUnset
+    ? Math.max(
+        0,
+        input.evidence.findIndex((e) => (e.kind ?? "measure") !== "deliverable"),
+      )
+    : -1;
   const evidence = input.evidence.map((e, idx) => {
     let id = (e.id ?? "").trim() || `E${idx + 1}`;
     while (used.has(id)) id = `${id}-${idx + 1}`;
@@ -160,7 +172,7 @@ export function normalizeFields(input: FieldsInput): ContractFields {
     return {
       id,
       text: e.text.trim(),
-      noopFails: Boolean(e.noopFails),
+      noopFails: idx === autoNoopIdx ? true : Boolean(e.noopFails),
       kind: e.kind ?? ("measure" as const),
     };
   });
@@ -170,7 +182,6 @@ export function normalizeFields(input: FieldsInput): ContractFields {
     boundary: input.boundary.trim(),
     evidence,
     redLines: input.redLines.map((r) => r.trim()).filter(Boolean),
-    tier: input.tier,
     reviewer: (input.reviewer ?? "").trim(),
   };
 }
@@ -270,7 +281,7 @@ export function setDraft(
   note = "",
 ) {
   const c = findOrCreate(s, track);
-  c.draft = normalizeFields(fields);
+  c.draft = normalizeFields(fields, { defaultNoopForAgent: by !== "user" });
   c.draftBy = by;
   c.draftNote = note;
   return c;
@@ -400,7 +411,6 @@ export function classifyReport(
 
 export interface VerdictInput {
   track: string;
-  kind: "acceptance" | "challenge";
   commit?: string;
   worktree?: string;
   note?: string;
@@ -468,7 +478,6 @@ function handoverText(h?: Handover | null) {
 export function reviewBrief(
   c: Contract,
   o: {
-    kind: "acceptance" | "challenge";
     commit: string;
     worktree?: string;
     note?: string;
@@ -481,7 +490,7 @@ export function reviewBrief(
   const k = o.checkout;
   const isStudy = c.locked?.kind === "study";
   return [
-    `你是由总控台直接派出的独立审查者，负责轨道「${c.track}」的${o.kind === "challenge" ? "挑战审查" : "验收"}。你不对任何人的进度负责，只对下面这份契约负责。`,
+    `你是由总控台直接派出的独立审查者，负责轨道「${c.track}」的验收。你不对任何人的进度负责，只对下面这份契约负责。`,
     k
       ? [
           `审查对象：提交 ${k.sha}。你所在的目录（${k.path}）就是这次提交的独立检出，只属于你：在这里运行、测试都可以，但你的任何改动都不会被采纳，也不要推送。`,
@@ -621,7 +630,6 @@ export function recordVerdict(
     track: d.track,
     revision: c.revision,
     attempt,
-    kind: d.kind,
     reviewerAgentId: reviewer.agentId,
     reviewerProvider: reviewer.provider,
     subject: {
@@ -650,19 +658,9 @@ export function recordVerdict(
     if (c.failStreak >= cfg.failStreakHalt) c.halted = true;
   } else if (overall === "PASS") {
     c.failStreak = 0;
-    if (cfg.archiveOnPass && d.kind === "acceptance") c.archivedAtUtc = now;
+    if (cfg.archiveOnPass) c.archivedAtUtc = now;
   }
   return verdict;
-}
-
-const TIER_LABEL = { low: "低", mid: "中", high: "高" } as const;
-
-export function tierScope(tier: ContractFields["tier"]) {
-  return tier === "low"
-    ? "只检验「目标是否达成」与「红线」；其余一律记为观察项"
-    : tier === "high"
-      ? "检验目标达成、声称属实、边界内缺陷、红线，并允许对抗性挑战"
-      : "检验目标达成、声称属实、边界内缺陷、红线";
 }
 
 /** The contract as every agent sees it: the locked text only, never the draft. */
@@ -671,7 +669,7 @@ export function contractText(c: Contract) {
   if (!f) return `【意图契约 · ${c.track}】尚未锁定（草稿不具约束力）。`;
   const isStudy = f.kind === "study";
   return [
-    `【意图契约 · ${c.track}${isStudy ? " · 探索证伪" : ""} · 第 ${c.revision} 版${c.postFailRevision ? " · 上一版未通过后修订" : ""} · 档位${TIER_LABEL[f.tier]}】`,
+    `【意图契约 · ${c.track}${isStudy ? " · 探索证伪" : ""} · 第 ${c.revision} 版${c.postFailRevision ? " · 上一版未通过后修订" : ""}】`,
     ...(isStudy
       ? [
           "契约模式：探索证伪（证实或推翻原假设同等算成；只检验口径对称、零泄露、对照完整与结论克制，不预设候选方案必须胜出）",
@@ -685,7 +683,7 @@ export function contractText(c: Contract) {
         `  - ${e.id}［${e.kind === "deliverable" ? "产出要求" : "验收度量"}］：${e.text}${e.noopFails ? "（什么都不改时不成立）" : ""}`,
     ),
     f.redLines.length ? "红线：" + f.redLines.join("；") : "红线：（未列）",
-    `审查范围：${tierScope(f.tier)}`,
+    "审查范围：检验目标达成、声称属实、边界内缺陷与红线",
     ...(f.reviewer ? [`审查模型：${f.reviewer}`] : []),
     c.halted
       ? `状态：已连续 ${c.failStreak} 次未通过，派单暂停，等待用户复盘`
@@ -940,8 +938,6 @@ export function draftText(c: Contract) {
       ? d.redLines.map((r) => `- ${mark(!hadLines.has(r))}${r}`)
       : ["- 未列"]),
     "",
-    `**档位** ${mark(prev?.tier !== d.tier)}${TIER_LABEL[d.tier]}`,
-    "",
     `**审查模型** ${mark((prev?.reviewer ?? "") !== d.reviewer)}${d.reviewer || "未指定（验收时由大管家选，或用设置里的默认审查模型）"}`,
     ...(oversized
       ? [
@@ -960,7 +956,7 @@ export function verdictText(v: Verdict) {
   const blockingDetails = v.findings.filter((f) => f.blocking && hasFindingExtra(f));
   const observations = v.findings.filter((f) => !f.blocking);
   return [
-    `${icon} 判决原文 · ${v.track} · 契约第 ${v.revision} 版第 ${v.attempt} 次${v.kind === "challenge" ? "（挑战）" : "（验收）"}${v.round > 1 ? ` · 原审查者第 ${v.round} 轮复验` : ""} · ${v.overall}${v.postFailRevision ? " · 注意：本版契约是上一版未通过后修订的" : ""}`,
+    `${icon} 判决原文 · ${v.track} · 契约第 ${v.revision} 版第 ${v.attempt} 次（验收）${v.round > 1 ? ` · 原审查者第 ${v.round} 轮复验` : ""} · ${v.overall}${v.postFailRevision ? " · 注意：本版契约是上一版未通过后修订的" : ""}`,
     v.subject.commit ? `对象：提交 ${v.subject.commit}` : "对象：未指明提交",
     ...v.criteria.map(
       (c) =>
@@ -1019,7 +1015,6 @@ export function shouldAutoFix(
 ): { auto: boolean; reason: string } {
   if (cfg.autoFixRounds <= 0) return { auto: false, reason: "自动修复内循环已关闭" };
   if (v.overall !== "FAIL") return { auto: false, reason: `判决为 ${v.overall}` };
-  if (v.kind !== "acceptance") return { auto: false, reason: "仅验收判决自动回流" };
   if (
     v.redLinesBroken.length > 0 ||
     v.findings.some((f) => f.blocking && f.threatens === "redline")
