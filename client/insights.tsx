@@ -178,6 +178,7 @@ type SentinelForm = {
   severity: Sentinel["severity"];
   everyMinutes: string;
   timeoutSeconds: string;
+  failThreshold: string;
 };
 const blank: SentinelForm = {
   name: "",
@@ -186,6 +187,7 @@ const blank: SentinelForm = {
   severity: "critical",
   everyMinutes: "60",
   timeoutSeconds: "300",
+  failThreshold: "1",
 };
 
 /** Hard invariants: a command the plugin runs itself. Exit code 0 is healthy; no model is involved. */
@@ -217,6 +219,7 @@ export function SentinelSection({
             severity: t.severity,
             everyMinutes: t.everyMinutes,
             timeoutSeconds: t.timeoutSeconds,
+            failThreshold: t.failThreshold ?? 1,
             enabled: t.enabled,
             ...patch,
           },
@@ -239,6 +242,7 @@ export function SentinelSection({
             severity: form.severity,
             everyMinutes: Math.max(1, Math.round(Number(form.everyMinutes)) || 60),
             timeoutSeconds: Math.max(1, Math.round(Number(form.timeoutSeconds)) || 300),
+            failThreshold: Math.min(10, Math.max(1, Math.round(Number(form.failThreshold)) || 1)),
             enabled: true,
           },
         },
@@ -329,8 +333,16 @@ export function SentinelSection({
             onChangeText={(v) => setForm({ ...form, timeoutSeconds: v })}
             colors={colors}
           />
+          {form.when === "interval" && (
+            <FormField
+              label="连续失败几次才告警（1~10，默认 1；偶发网络抖动可设 2~3）"
+              value={form.failThreshold}
+              onChangeText={(v) => setForm({ ...form, failThreshold: v })}
+              colors={colors}
+            />
+          )}
           <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
-            命令由本机的 Paseo 守护进程直接执行，只有你能在这里新增或修改，Agent 不能。
+            命令由本机的 Paseo 守护进程直接执行；大管家提议的新命令也须经你批准后才会生效。
           </Text>
           <View style={{ flexDirection: "row", gap: 8 }}>
             <ActionButton
@@ -379,7 +391,7 @@ export function SentinelSection({
             </View>
             <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
               {t.when === "interval"
-                ? `每 ${t.everyMinutes} 分钟 · ${t.severity === "critical" ? "严重" : "警告"}级`
+                ? `每 ${t.everyMinutes} 分钟 · ${t.severity === "critical" ? "严重" : "警告"}级${(t.failThreshold ?? 1) > 1 ? ` · 连续 ${t.failThreshold} 次失败告警${t.failCount ? `（已连续失败 ${t.failCount} 次）` : ""}` : ""}`
                 : "Worker 收工时"}{" "}
               · {t.command}
               {t.lastRunAtUtc
@@ -389,6 +401,60 @@ export function SentinelSection({
                 ? ` · 自 ${t.failingSinceUtc.slice(5, 16).replace("T", " ")} UTC 起未通过`
                 : ""}
             </Text>
+            {t.proposedCommand ? (
+              <View
+                style={{
+                  backgroundColor: colors.surface0,
+                  borderColor: colors.accent,
+                  borderWidth: 1,
+                  borderRadius: 8,
+                  padding: 8,
+                  gap: 6,
+                }}
+              >
+                <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                  {`大管家提议更新命令${t.proposedReason ? `（${t.proposedReason}）` : ""}：`}
+                </Text>
+                <Text style={{ color: colors.accent, fontSize: 12, lineHeight: 17 }}>
+                  {t.proposedCommand}
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                  <ActionButton
+                    compact
+                    icon="Check"
+                    label="批准并重跑"
+                    variant="primary"
+                    colors={colors}
+                    disabled={busy}
+                    onPress={() =>
+                      void run(
+                        {
+                          op: "manage_sentinel",
+                          data: { action: "approve_proposal", sentinelId: t.sentinelId },
+                        },
+                        "已批准新命令并触发检查",
+                      )
+                    }
+                  />
+                  <ActionButton
+                    compact
+                    label="驳回提议"
+                    variant="ghost"
+                    colors={colors}
+                    disabled={busy}
+                    onPress={() =>
+                      void run(
+                        {
+                          op: "manage_sentinel",
+                          data: { action: "reject_proposal", sentinelId: t.sentinelId },
+                        },
+                        "已驳回命令修改提议",
+                      )
+                    }
+                  />
+                </View>
+              </View>
+            ) : null}
             {openOutput === t.sentinelId && t.lastOutput ? (
               <Text
                 style={{
@@ -443,6 +509,7 @@ export function SentinelSection({
                     severity: t.severity,
                     everyMinutes: String(t.everyMinutes),
                     timeoutSeconds: String(t.timeoutSeconds),
+                    failThreshold: String(t.failThreshold ?? 1),
                   })
                 }
               />

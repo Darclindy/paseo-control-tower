@@ -32,6 +32,72 @@ export function installPills(client: PluginClientContext) {
     }
   }
 
+  async function spawnAdvisor(
+    workspaceId: string,
+    preset: "progress" | "audit" | "brainstorm",
+  ) {
+    const res = await client.rpc(control, {
+      workspaceId,
+      action: { op: "open_advisor", preset },
+    });
+    if (res.agentId) {
+      client.openScreen({
+        screenId: "hub",
+        params: {
+          workspaceId,
+          jumpAgentId: res.agentId,
+          ts: String(Date.now()),
+        },
+      });
+    }
+  }
+
+  async function handoffFromHere(
+    workspaceId: string,
+    agentId: string,
+    kind: "contract" | "task" | "decision",
+  ) {
+    await client.rpc(control, {
+      workspaceId,
+      action: { op: "prompt_handoff", agentId, kind },
+    });
+  }
+
+  function advisorMenuItems(workspaceId: string) {
+    return [
+      {
+        kind: "item" as const,
+        id: "adv-progress",
+        title: "新开参谋窗 · 进展与架构导览",
+        icon: "Lightbulb",
+        behavior: {
+          kind: "action" as const,
+          onPress: () => void spawnAdvisor(workspaceId, "progress"),
+        },
+      },
+      {
+        kind: "item" as const,
+        id: "adv-audit",
+        title: "新开参谋窗 · 独立挑刺查账",
+        icon: "Search",
+        behavior: {
+          kind: "action" as const,
+          onPress: () => void spawnAdvisor(workspaceId, "audit"),
+        },
+      },
+      {
+        kind: "item" as const,
+        id: "adv-brainstorm",
+        title: "新开参谋窗 · 新点子自由推演",
+        icon: "Sparkles",
+        behavior: {
+          kind: "action" as const,
+          onPress: () => void spawnAdvisor(workspaceId, "brainstorm"),
+        },
+      },
+    ];
+  }
+
   function render(id: string) {
     const pill = pills.get(id);
     if (!pill) return;
@@ -42,25 +108,33 @@ export function installPills(client: PluginClientContext) {
       worker = state.workers.some(
         (w) => w.status === "active" && w.agentId === id,
       ),
+      isAdvisor = !chief && !worker && state.advisorAgentIds.includes(id),
       hasOtherChief = Boolean(state.chief && !chief);
-    const label = chief ? "大管家" : worker ? "Worker" : "总控台";
+    const label = chief
+      ? "大管家"
+      : worker
+        ? "Worker"
+        : isAdvisor
+          ? "参谋"
+          : "总控台";
     const title = chief
-      ? "当前为大管家，点击打开总控台"
+      ? "当前为大管家：打开总控台或新开跨模型只读参谋窗"
       : worker
         ? "当前为活跃 Worker，点击打开总控台"
-        : hasOtherChief
-          ? "本项目已有大管家在值，点击打开总控台"
-          : "打开总控台，或把当前会话设为大管家";
+        : isAdvisor
+          ? "当前为只读参谋窗：一键整理结论转交大管家或记入决策红线"
+          : hasOtherChief
+            ? "本项目已有大管家：一键把当前讨论转交大管家，或打开总控台"
+            : "打开总控台、设为大管家，或新开只读参谋窗";
     pill.reg.update({
-      icon: worker ? "Wrench" : "Crown",
+      icon: worker ? "Wrench" : isAdvisor ? "Lightbulb" : "Crown",
       label,
       title,
       disabled: false,
-      // Opening the tower is one click; becoming Chief is a deliberate second step.
-      behavior:
-        chief || worker || hasOtherChief
-          ? { kind: "action", onPress: () => openTower(workspaceId) }
-          : {
+      behavior: worker
+        ? { kind: "action", onPress: () => openTower(workspaceId) }
+        : chief
+          ? {
               kind: "menu",
               items: [
                 {
@@ -68,31 +142,113 @@ export function installPills(client: PluginClientContext) {
                   id: "open",
                   title: "打开总控台",
                   icon: "LayoutDashboard",
-                  behavior: { kind: "action", onPress: () => openTower(workspaceId) },
-                },
-                {
-                  kind: "item",
-                  id: "crown",
-                  title: "设为大管家",
-                  icon: "Crown",
                   behavior: {
                     kind: "action",
-                    async onPress() {
-                      await client.rpc(control, {
-                        workspaceId,
-                        action: {
-                          op: "crown",
-                          agentId: id,
-                          label: pill.agentTitle || id,
-                          workspaceId,
-                        },
-                      });
-                      openTower(workspaceId);
-                    },
+                    onPress: () => openTower(workspaceId),
                   },
                 },
+                { kind: "separator", id: "sep-adv" },
+                ...advisorMenuItems(workspaceId),
               ],
-            },
+            }
+          : hasOtherChief
+            ? {
+                kind: "menu",
+                items: [
+                  {
+                    kind: "item",
+                    id: "handoff-contract",
+                    title: "整理方案并转交大管家立契约",
+                    icon: "Lock",
+                    behavior: {
+                      kind: "action",
+                      onPress: () =>
+                        void handoffFromHere(workspaceId, id, "contract"),
+                    },
+                  },
+                  {
+                    kind: "item",
+                    id: "handoff-task",
+                    title: "整理并交给大管家按日常任务办",
+                    icon: "Send",
+                    behavior: {
+                      kind: "action",
+                      onPress: () =>
+                        void handoffFromHere(workspaceId, id, "task"),
+                    },
+                  },
+                  {
+                    kind: "item",
+                    id: "handoff-decision",
+                    title: "提议记入项目决策红线",
+                    icon: "ShieldCheck",
+                    behavior: {
+                      kind: "action",
+                      onPress: () =>
+                        void handoffFromHere(workspaceId, id, "decision"),
+                    },
+                  },
+                  { kind: "separator", id: "sep-more" },
+                  {
+                    kind: "item",
+                    id: "more-advisor",
+                    title: "再开一个跨模型参谋窗",
+                    icon: "Lightbulb",
+                    behavior: {
+                      kind: "menu",
+                      items: advisorMenuItems(workspaceId),
+                    },
+                  },
+                  {
+                    kind: "item",
+                    id: "open",
+                    title: "打开总控台",
+                    icon: "LayoutDashboard",
+                    behavior: {
+                      kind: "action",
+                      onPress: () => openTower(workspaceId),
+                    },
+                  },
+                ],
+              }
+            : {
+                kind: "menu",
+                items: [
+                  {
+                    kind: "item",
+                    id: "open",
+                    title: "打开总控台",
+                    icon: "LayoutDashboard",
+                    behavior: {
+                      kind: "action",
+                      onPress: () => openTower(workspaceId),
+                    },
+                  },
+                  {
+                    kind: "item",
+                    id: "crown",
+                    title: "设为大管家",
+                    icon: "Crown",
+                    behavior: {
+                      kind: "action",
+                      async onPress() {
+                        await client.rpc(control, {
+                          workspaceId,
+                          action: {
+                            op: "crown",
+                            agentId: id,
+                            label: pill.agentTitle || id,
+                            workspaceId,
+                          },
+                        });
+                        openTower(workspaceId);
+                      },
+                    },
+                  },
+                  { kind: "separator", id: "sep-adv" },
+                  ...advisorMenuItems(workspaceId),
+                ],
+              },
     });
     renderLock(id, workspaceId, chief ? state : null);
   }

@@ -15,6 +15,7 @@ import {
   overview,
   inputs,
   toolInputs,
+  handoffInputSchema,
   actionSchema,
   userOnlyOps,
   type Action,
@@ -59,6 +60,9 @@ import {
   crown,
   overdue,
   instructions,
+  advisorInstructions,
+  advisorBrief,
+  extractInlineContractRequest,
   towerRole,
   ROLE_KEY,
   crownGreeting,
@@ -104,7 +108,98 @@ export default function contribute(server: PluginServerContext) {
   // Sessions spawned by a tower member stay managed on reopen even after Chief steps down,
   // without mutating request.metadata inside agent.open.before (which Paseo forbids).
   const delegatedAgents = new Set<string>();
+  const seenInlineContract = new Set<string>();
+  const WORKER_IDLE_GRACE_MS = 25000;
   const known = new Map<string, PluginHandlerContext["paseo"]>();
+
+  async function syncInlineContract(
+    scopeId: string,
+    chiefId: string,
+    paseo: PluginHandlerContext["paseo"] | undefined,
+    expectedTurnId?: string | null,
+  ) {
+    if (!paseo) return;
+    try {
+      const timeline = paseo.agents.ref(chiefId).timeline;
+      if (!timeline?.refetch) return;
+      const page = await timeline.refetch({
+        direction: "tail",
+        limit: 2,
+        wholeTurns: true,
+      });
+      const entry = [...(page?.entries ?? [])]
+        .reverse()
+        .find(
+          (e) =>
+            e.item.type === "user_message" &&
+            (!expectedTurnId || !e.turnId || e.turnId === expectedTurnId),
+        );
+      if (!entry || entry.item.type !== "user_message") return;
+      const req = extractInlineContractRequest(entry.item.text);
+      if (!req) return;
+      const dedupeKey = `${chiefId}:${entry.turnId ?? entry.item.messageId ?? entry.seqStart ?? req}`;
+      if (seenInlineContract.has(dedupeKey)) return;
+      seenInlineContract.add(dedupeKey);
+      store.update(scopeId, (s) => {
+        if (s.chief?.agentId === chiefId) {
+          s.contractRequest = {
+            requirement: req,
+            requestedAtUtc: new Date().toISOString(),
+          };
+        }
+      });
+    } catch (e) {
+      console.warn("Control Tower inline /contract sync", e);
+    }
+  }
+
+  async function pickAdvisorProvider(
+    s: State,
+    cwd: string,
+    requested: string | undefined,
+    defaultReviewer: string,
+    paseo: PluginHandlerContext["paseo"],
+  ): Promise<string> {
+    if (requested?.trim()) return requested.trim();
+    let chiefProvider = "";
+    if (s.chief) {
+      try {
+        const info = await paseo.agents.ref(s.chief.agentId).refresh();
+        if (info?.agent.provider) {
+          chiefProvider = info.agent.model
+            ? `${info.agent.provider}/${info.agent.model}`
+            : info.agent.provider;
+        }
+      } catch {
+        // ignore missing or unreachable chief agent
+      }
+    }
+    const chiefFamily = chiefProvider ? providerFamily(chiefProvider) : "";
+    const candidates: string[] = [];
+    if (defaultReviewer.trim()) candidates.push(defaultReviewer.trim());
+    let hasSnapshot = false;
+    try {
+      const snap = await paseo.providers?.snapshot?.({ cwd: cwd || undefined });
+      if (snap?.entries?.length) {
+        hasSnapshot = true;
+        for (const entry of snap.entries) {
+          if (entry.status === "ready" && entry.enabled !== false) {
+            candidates.push(entry.provider);
+          }
+        }
+      }
+    } catch {
+      // Test mocks may omit providers.snapshot
+    }
+    if (!hasSnapshot && !candidates.length) {
+      candidates.push("codex", "claude", "antigravity");
+    }
+    if (chiefFamily) {
+      const cross = candidates.find((c) => providerFamily(c) !== chiefFamily);
+      if (cross) return cross;
+    }
+    return candidates[0] || chiefProvider || "antigravity";
+  }
   const sendingClose = new Set<string>();
   async function notifyClose(scope: string, id: string, paseo: PluginHandlerContext["paseo"]) {
     if (sendingClose.has(id)) return;
@@ -349,24 +444,66 @@ export default function contribute(server: PluginServerContext) {
   /** Runs one sentinel in the project root, records the result and reports a change of state. */
   async function checkSentinel(scopeId: string, t: Sentinel, cfg: Awaited<ReturnType<typeof config>>) {
     const key = scopeId + ":" + t.sentinelId;
-    const root = store.read(scopeId).root;
-    if (runningSentinels.has(key) || !root || !existsSync(root)) return store.read(scopeId);
+    const beforeState = store.read(scopeId);
+    const root = beforeState.root;
+    if (runningSentinels.has(key) || !root || !existsSync(root)) return beforeState;
+    const prevOk =
+      beforeState.sentinels.find((x) => x.sentinelId === t.sentinelId)?.lastOk ??
+      null;
     runningSentinels.add(key);
     try {
       const result = await execSentinel(t, root);
+      let suppressed = false;
+      if (
+        !result.ok &&
+        t.when === "interval" &&
+        /\b(dirty|uncommitted|clean and aligned|git status|working tree)\b/i.test(
+          `${t.command}\n${result.output}`,
+        )
+      ) {
+        const current = store.read(scopeId);
+        const rootNorm = normRoot(root);
+        const hasActiveInRootWorker = current.workers.some((w) => {
+          if (w.status !== "active") return false;
+          const wDir = normRoot(
+            isAbsolute(w.worktree) ? w.worktree : join(root, w.worktree),
+          );
+          return wDir === rootNorm || wDir.startsWith(rootNorm + "/");
+        });
+        if (hasActiveInRootWorker) {
+          const repoState = await inspectRepo(root, {
+            fetch: false,
+            autoSync: false,
+          });
+          if ((repoState?.dirty ?? 0) > 0) suppressed = true;
+        }
+      }
       const state = store.update(scopeId, (s) =>
-        apply(s, { op: "record_sentinel", sentinelId: t.sentinelId, ...result }, cfg),
+        apply(
+          s,
+          {
+            op: "record_sentinel",
+            sentinelId: t.sentinelId,
+            ...result,
+            ...(suppressed ? { suppressed: true } : {}),
+          },
+          cfg,
+        ),
       );
-      const changed = t.lastOk !== result.ok && !(t.lastOk === null && result.ok);
+      const nextSentinel = state.sentinels.find(
+        (x) => x.sentinelId === t.sentinelId,
+      );
+      const nextOk = nextSentinel?.lastOk ?? null;
+      const changed = prevOk !== nextOk && !(prevOk === null && nextOk === true);
       if (!changed) return state;
       const paseo = known.get(scopeId);
       // Only a critical sentinel interrupts the user; a warning goes to the Chief and the panel.
-      if (!result.ok && t.severity === "critical") {
+      if (nextOk === false && t.severity === "critical") {
         try {
           await server.notifications.send({
             title: `哨兵未通过 · ${t.name}`,
             body: lastLine(result.output) || "命令以非零状态退出",
-            key: `sentinel:${scopeId}:${t.sentinelId}:${state.sentinels.find((x) => x.sentinelId === t.sentinelId)?.failingSinceUtc}`,
+            key: `sentinel:${scopeId}:${t.sentinelId}:${nextSentinel?.failingSinceUtc}`,
             ...(state.chief
               ? { open: { type: "agent" as const, agentId: state.chief.agentId } }
               : {}),
@@ -378,7 +515,7 @@ export default function contribute(server: PluginServerContext) {
       if (state.chief && paseo)
         try {
           await paseo.agents.ref(state.chief.agentId).send(
-            result.ok
+            nextOk
               ? `🟢 哨兵「${t.name}」已恢复通过，对应红牌已自动关闭。`
               : `${t.severity === "critical" ? "🔴" : "🟡"} 哨兵「${t.name}」未通过（${t.severity === "critical" ? "严重" : "警告"}级，这是确定性检查，命令：${t.command}）。输出末尾：\n${result.output.slice(-600)}\n请安排处理；检查恢复通过后红牌会自动关闭。`,
             { activeTurnBehavior: "queue" },
@@ -583,6 +720,100 @@ export default function contribute(server: PluginServerContext) {
     if (a.op === "sync_schedules") {
       const synced = await syncProjectSchedules(scopeId, paseo, resolvedRoot);
       return { state: synced };
+    }
+
+    if (a.op === "open_advisor") {
+      const current = store.read(scopeId);
+      const rootDir = current.root || resolvedRoot;
+      const targetWorkspaceId = current.chief?.workspaceId || callerWorkspaceId;
+      const provider = await pickAdvisorProvider(
+        current,
+        rootDir,
+        a.provider,
+        cfg.reviewerProvider,
+        paseo,
+      );
+      const presetTitle =
+        a.preset === "audit"
+          ? "💡 参谋 · 独立查账"
+          : a.preset === "brainstorm"
+            ? "💡 参谋 · 自由推演"
+            : "💡 参谋 · 进展导览";
+      const agentId = randomUUID();
+      const state = store.update(
+        scopeId,
+        (s) => {
+          if (resolvedRoot && !s.root) s.root = resolvedRoot;
+          s.advisorAgentIds = [
+            ...s.advisorAgentIds.filter((id) => id !== agentId),
+            agentId,
+          ].slice(-30);
+        },
+        cfg.deniedCommandPatterns,
+      );
+      try {
+        const modeId = reviewerMode(cfg.reviewerModeId, provider);
+        const created = await paseo.workspaces
+          .ref(targetWorkspaceId)
+          .agents.create({
+            agentId,
+            config: { provider, ...(modeId ? { modeId } : {}) },
+            title: presetTitle,
+          });
+        await created.send(advisorBrief(state, a.preset));
+        return { state: store.read(scopeId), agentId: created.id };
+      } catch (e) {
+        store.update(scopeId, (s) => {
+          s.advisorAgentIds = s.advisorAgentIds.filter((id) => id !== agentId);
+        });
+        throw e;
+      }
+    }
+
+    if (a.op === "prompt_handoff") {
+      const ref = paseo.agents.ref(a.agentId);
+      await ref.refresh();
+      if (!ref.workspaceId || ref.archivedAt)
+        throw Error("会话不存在或已归档");
+      const agentScope = await resolveScope(
+        ref.workspaceId,
+        paseo,
+        cfg.deniedCommandPatterns,
+      );
+      if (agentScope.scopeId !== scopeId)
+        throw Error("会话不属于当前项目");
+      const current = store.read(scopeId);
+      if (current.chief?.agentId === a.agentId)
+        throw Error("当前会话本身就是大管家，无需转交");
+      if ((a.kind === "contract" || a.kind === "task") && !current.chief)
+        throw Error("当前项目尚未启用大管家：请先将主会话设为大管家");
+      const wasAdvisor = current.advisorAgentIds.includes(a.agentId);
+      const state = store.update(
+        scopeId,
+        (s) => {
+          if (resolvedRoot && !s.root) s.root = resolvedRoot;
+          s.advisorAgentIds = [
+            ...s.advisorAgentIds.filter((id) => id !== a.agentId),
+            a.agentId,
+          ].slice(-30);
+        },
+        cfg.deniedCommandPatterns,
+      );
+      if (!wasAdvisor) {
+        try {
+          await ref.reload?.();
+        } catch (e) {
+          console.warn("Control Tower advisor reload on handoff", a.agentId, e);
+        }
+      }
+      const prompt =
+        a.kind === "contract"
+          ? "用户在总控台点击了【整理方案并转交大管家立契约】。请提炼我们刚才讨论确认的核心目标、范围边界、关键产物路径与验收建议，调用一次 ct_handoff_to_chief（kind='contract'，填好 summary、可选 track 与 artifacts 路径列表）正式转交现役大管家起草契约，完成后简短告知用户。"
+          : a.kind === "task"
+            ? "用户在总控台点击了【整理并交给大管家按日常任务办】。请提炼我们刚才确认的需求背景、执行要点与参考路径，调用一次 ct_handoff_to_chief（kind='task'，填好 summary 与可选 artifacts）转交现役大管家直接安排落实，完成后简短告知用户。"
+            : "用户在总控台点击了【提议记入项目决策红线】。请将我们刚才确认的结论提炼为结构化决策墓碑，调用一次 ct_handoff_to_chief（kind='decision'，填好 verdict 结论、evidence 证据与 ban 后续禁令，以及可选 track），提交至总控台收件箱待用户一键确认生效。";
+      await ref.send(prompt, { activeTurnBehavior: "queue" });
+      return { state, agentId: a.agentId };
     }
 
     if (a.op === "manage_schedule") {
@@ -1153,10 +1384,25 @@ export default function contribute(server: PluginServerContext) {
       }
     }
 
+    if (
+      a.op === "draft_contract" &&
+      caller &&
+      store.read(scopeId).chief?.agentId === caller &&
+      !store.read(scopeId).contractRequest
+    ) {
+      await syncInlineContract(scopeId, caller, paseo);
+    }
+
     let newBinding = false;
     const state = store.update(
       scopeId,
       (s) => {
+        if (
+          caller &&
+          s.chief?.agentId === caller &&
+          actionToApply.op === "handoff_to_chief"
+        )
+          throw Error("现役大管家无需调用 ct_handoff_to_chief 转交自己");
         if (
           caller &&
           s.chief?.agentId === caller &&
@@ -1173,6 +1419,7 @@ export default function contribute(server: PluginServerContext) {
             "prepare_handoff",
             "submit_report",
             "submit_verdict",
+            "handoff_to_chief",
           ].includes(actionToApply.op) &&
           s.chief?.agentId !== caller
         ) {
@@ -1606,6 +1853,7 @@ export default function contribute(server: PluginServerContext) {
     if (
       actionToApply.op === "decide_insight" &&
       actionToApply.decision === "adopt" &&
+      !caller &&
       state.chief
     ) {
       const id = actionToApply.insightId;
@@ -1625,11 +1873,72 @@ export default function contribute(server: PluginServerContext) {
           console.warn("Control Tower insight notify chief", e);
         }
     }
-    if (actionToApply.op === "manage_sentinel" && actionToApply.data.action === "run") {
+    if (actionToApply.op === "handoff_to_chief") {
+      const d = handoffInputSchema.parse(actionToApply.data);
+      if (d.kind === "decision") {
+        return {
+          state,
+          brief:
+            "已提交决策红线提议至总控台收件箱（状态：待确认），用户在总控台一键确认后即正式生效。",
+        };
+      }
+      if (state.chief) {
+        const artifactLines = d.artifacts.length
+          ? ["关联产物/文件路径：", ...d.artifacts.map((p) => `- ${p}`)]
+          : [];
+        const trackLine = d.track?.trim() ? `建议轨道：${d.track.trim()}` : "";
+        const msg =
+          d.kind === "contract"
+            ? [
+                `📝 【旁路参谋转交 · 契约需求】（来自会话 ${caller ?? "参谋窗"}，契约起草权限已自动开启）：`,
+                trackLine,
+                (d.summary ?? "").trim(),
+                ...artifactLines,
+                "",
+                "请先按需阅读上述关联文件，使用 ct_draft_contract 起草契约并将返回全文原样贴给用户（若存在用户未拍板的阈值或关键分歧，先向用户简明确认）。",
+              ]
+                .filter(Boolean)
+                .join("\n")
+            : [
+                `📨 【旁路参谋转交 · 日常任务】（来自会话 ${caller ?? "参谋窗"}）：`,
+                trackLine,
+                (d.summary ?? "").trim(),
+                ...artifactLines,
+                "",
+                "用户已在旁路窗口讨论确认上述事项并转交给你按日常任务推进。请核对上下文后直接拆解派 Worker 落实（若你判断风险高、难回退，再向用户建议改走 /contract）。",
+              ]
+                .filter(Boolean)
+                .join("\n");
+        try {
+          await paseo.agents
+            .ref(state.chief.agentId)
+            .send(msg, { activeTurnBehavior: "queue" });
+        } catch (e) {
+          console.warn("Control Tower handoff notify chief", e);
+        }
+      }
+      return {
+        state,
+        brief:
+          d.kind === "contract"
+            ? "已将方案与产物路径正式投递给现役大管家，并已开启契约起草权限（contractRequest）。用户可以切回大管家会话审阅契约。"
+            : "已将日常任务摘要与参考路径正式投递给现役大管家跟进落实。",
+      };
+    }
+    if (
+      actionToApply.op === "manage_sentinel" &&
+      (actionToApply.data.action === "run" ||
+        actionToApply.data.action === "approve_proposal")
+    ) {
       const id = actionToApply.data.sentinelId;
       const t = state.sentinels.find((x) => x.sentinelId === id);
       if (!t) throw Error("未知哨兵：" + id);
-      return { state: await checkSentinel(scopeId, t, cfg) };
+      if (
+        actionToApply.data.action === "run" ||
+        (t.enabled && t.when === "interval")
+      ) {
+        return { state: await checkSentinel(scopeId, t, cfg) };
+      }
     }
     return {
       state,
@@ -1789,6 +2098,10 @@ export default function contribute(server: PluginServerContext) {
             "Chief only. Register or archive a shared read-only project base (cleaned dataset, frozen benchmark harness, or baseline bundle) so every Worker and independent reviewer reuses the exact same foundation and write leases overlapping its path are blocked. Optionally pass verdictId of a PASS verdict that verified it.",
           prepare_handoff:
             "Generate the handoff brief for rotating to a new Chief. The brief is built by Control Tower from recorded facts (contracts, verdicts, active workers, repo state); notes you pass are kept for the record but are not sent to your successor.",
+          propose_sentinel:
+            "Chief only. Propose an updated command for an existing sentinel when hostnames, paths, or flags changed (give sentinelId, new command, and a short plain-language reason). Does not execute until the user approves it with one click in Control Tower Inbox.",
+          decide_insight:
+            "Chief only. Update a patrol insight's status (adopt, keep, dismiss, reopen) after the user has explicitly decided on it in conversation, keeping the Control Tower Inbox in sync.",
           submit_report:
             "Submit a structured JSON patrol/audit report (verdict, plain-language summary, findings: [{ severity, category, title, detail, suggestion }], optional reportPath) to Control Tower. Renders editable finding cards and routes alerts to the active Chief.",
         } as Record<string, string>
@@ -1797,9 +2110,13 @@ export default function contribute(server: PluginServerContext) {
         const id = ctx.agent.workspaceId;
         if (!id) throw Error("缺少工作区");
         const cfg = await config();
+        const parsedAction =
+          op === "decide_insight"
+            ? actionSchema.parse({ op, ...(data as Record<string, unknown>) })
+            : actionSchema.parse({ op, data });
         const result = await dispatch(
           id,
-          actionSchema.parse({ op, data }),
+          parsedAction,
           ctx,
           ctx.agent.id,
         );
@@ -1833,6 +2150,31 @@ export default function contribute(server: PluginServerContext) {
     }),
   );
 
+  const handoffTool = defineAgentTool({
+    name: "ct_handoff_to_chief",
+    input: handoffInputSchema,
+    description:
+      "Advisor / side-session bridge tool. Call ONLY when the user asks to hand off a discussed plan/task to the active Chief or record a project decision rule. Pass kind='contract' (opens contractRequest and wakes Chief to draft a contract; provide summary, optional track and artifacts), kind='task' (wakes Chief for a routine task; provide summary and optional artifacts), or kind='decision' (submits a proposed decision tombstone to Control Tower Inbox; provide verdict, evidence, ban, and optional track).",
+    async execute(data, ctx) {
+      const id = ctx.agent.workspaceId;
+      if (!id) throw Error("缺少工作区");
+      const result = await dispatch(
+        id,
+        actionSchema.parse({ op: "handoff_to_chief", data }),
+        ctx,
+        ctx.agent.id,
+      );
+      return {
+        text: result.brief ?? "已转交",
+        structuredContent: result,
+      };
+    },
+  });
+  const advisorTools = [
+    ...tools.filter((t) => t.name === "ct_get_status"),
+    handoffTool,
+  ];
+
   server.addHook("agent.open.before", async ({ request }, ctx) => {
     if (!request.workspaceId || request.purpose === "history") return;
     const cfg = await config();
@@ -1859,8 +2201,18 @@ export default function contribute(server: PluginServerContext) {
     const role =
       towerRole(s, request.agentId, request.labels, request.metadata) ??
       (delegatedAgents.has(request.agentId) ? "delegated" : null);
-    // A session the user opened by hand is not the tower's: no tools, no role text.
-    if (!role) return;
+    // A session the user opened by hand is left alone unless opened/promoted as an Advisor.
+    if (!role) {
+      if (!s.advisorAgentIds.includes(request.agentId)) return;
+      const prompt = advisorInstructions(s);
+      return {
+        ...request,
+        tools: [...request.tools, ...advisorTools],
+        appendSystemPrompt: prompt
+          ? [...(request.appendSystemPrompt ?? []), prompt]
+          : request.appendSystemPrompt,
+      };
+    }
     if (role === "delegated") delegatedAgents.add(request.agentId);
     const prompt = instructions(s, request.agentId, {
       scheduleId,
@@ -1898,6 +2250,9 @@ export default function contribute(server: PluginServerContext) {
       ? (await resolveScope(agent.workspaceId, ctx.paseo)).scopeId
       : (workspaceToScope.get(agent.workspaceId) ?? agent.workspaceId);
     if (!store.exists(scopeId)) return;
+    if (store.read(scopeId).chief?.agentId === agent.id) {
+      await syncInlineContract(scopeId, agent.id, ctx?.paseo, turnId);
+    }
     store.update(scopeId, (s) => {
       const c = s.chief;
       if (c?.agentId === agent.id && (!turnId || turnId !== c.lastTurn)) {
@@ -2083,31 +2438,81 @@ export default function contribute(server: PluginServerContext) {
               const transitionedFromRunning =
                 w.lastObservedStatus === "running" &&
                 currentStatus !== "running";
+              const nowMs = Date.now();
+              const nowIso = new Date(nowMs).toISOString();
+              const rotatedSinceStart = Boolean(
+                s.chief &&
+                  Date.parse(s.chief.boundAtUtc) > Date.parse(w.startedAtUtc),
+              );
 
-              if (
-                (w.staleReason ?? null) !== reason ||
-                (w.lastObservedStatus ?? null) !== currentStatus
-              ) {
-                const updated = store.update(s.workspaceId, (x) => {
-                  const target = x.workers.find(
-                    (item) => item.workerId === w.workerId,
-                  );
-                  if (target && target.status === "active") {
-                    target.staleReason = reason;
-                    target.lastObservedStatus = currentStatus;
-                  }
-                });
-                // refresh() can race a self-close that already queued its own receipt.
+              if (currentStatus === "running") {
                 if (
-                  transitionedFromRunning && updated.chief &&
-                  updated.workers.some((x) => x.workerId === w.workerId && x.status === "active")
+                  (w.staleReason ?? null) !== reason ||
+                  (w.lastObservedStatus ?? null) !== "running" ||
+                  w.idleSinceUtc ||
+                  w.idleNotified
                 ) {
-                  await paseo.agents
-                    .ref(updated.chief.agentId)
-                    .send(
-                      `🔔 Worker 状态更新：[${w.track}] ${w.goal}（agentId=${w.agentId}，workerId=${w.workerId}）已由 running 变为 ${currentStatus}。请用 get_agent_activity 验收结果，完工后及时调用 ct_close_worker 释放租约。`,
-                      { activeTurnBehavior: "queue" },
+                  store.update(s.workspaceId, (x) => {
+                    const target = x.workers.find(
+                      (item) => item.workerId === w.workerId,
                     );
+                    if (target && target.status === "active") {
+                      target.staleReason = reason;
+                      target.lastObservedStatus = "running";
+                      target.idleSinceUtc = null;
+                      target.idleNotified = false;
+                    }
+                  });
+                }
+              } else {
+                const nextIdleSince =
+                  reason === null && !rotatedSinceStart
+                    ? (w.idleSinceUtc ?? (transitionedFromRunning ? nowIso : null))
+                    : null;
+                const immediateNotify =
+                  (reason !== null || rotatedSinceStart) &&
+                  transitionedFromRunning;
+                const delayedIdleNotify =
+                  reason === null &&
+                  !rotatedSinceStart &&
+                  !w.idleNotified &&
+                  nextIdleSince !== null &&
+                  nowMs - Date.parse(nextIdleSince) >= WORKER_IDLE_GRACE_MS;
+                const shouldNotify = immediateNotify || delayedIdleNotify;
+
+                if (
+                  (w.staleReason ?? null) !== reason ||
+                  (w.lastObservedStatus ?? null) !== currentStatus ||
+                  (w.idleSinceUtc ?? null) !== nextIdleSince ||
+                  shouldNotify
+                ) {
+                  const updated = store.update(s.workspaceId, (x) => {
+                    const target = x.workers.find(
+                      (item) => item.workerId === w.workerId,
+                    );
+                    if (target && target.status === "active") {
+                      target.staleReason = reason;
+                      target.lastObservedStatus = currentStatus;
+                      target.idleSinceUtc = nextIdleSince;
+                      if (shouldNotify) target.idleNotified = true;
+                    }
+                  });
+                  // Wait one grace window on normal running -> idle under the same Chief so
+                  // Paseo's native notifyOnFinish + ct_close_worker don't trigger a duplicate turn.
+                  if (
+                    shouldNotify &&
+                    updated.chief &&
+                    updated.workers.some(
+                      (x) => x.workerId === w.workerId && x.status === "active",
+                    )
+                  ) {
+                    await paseo.agents
+                      .ref(updated.chief.agentId)
+                      .send(
+                        `🔔 Worker 状态更新：[${w.track}] ${w.goal}（agentId=${w.agentId}，workerId=${w.workerId}）已由 running 变为 ${currentStatus}。请用 get_agent_activity 验收结果，完工后及时调用 ct_close_worker 释放租约。`,
+                        { activeTurnBehavior: "queue" },
+                      );
+                  }
                 }
               }
             } catch (e) {

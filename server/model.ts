@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import {
+  handoffInputSchema,
   inputs,
   type Action,
   type Config,
@@ -49,9 +50,64 @@ export function empty(workspaceId: string, defaults: string[] = []): State {
     schedules: [],
     insights: [],
     sentinels: [],
+    advisorAgentIds: [],
     auditFiles: [],
     deniedCommandPatterns: defaults,
   };
+}
+
+const SYSTEM_MESSAGE_PREFIXES = [
+  "📝 ",
+  "🔔 ",
+  "✅ ",
+  "❌ ",
+  "⚠️ ",
+  "🔴 ",
+  "🟡 ",
+  "🟢 ",
+  "🧭 ",
+  "⏰ ",
+  "📨 ",
+  "交接简报（",
+  "你是本项目的【大管家",
+  "用户采纳了一条巡检洞见",
+  "新审计待确认：",
+  "草稿已保存",
+  "契约已生效",
+];
+
+/**
+ * Recognises `/contract` placed on any standalone line outside fenced code blocks
+ * (e.g. a file path on line 1 and `/contract ...` on line 2, or a handoff message).
+ */
+export function extractInlineContractRequest(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (SYSTEM_MESSAGE_PREFIXES.some((p) => trimmed.startsWith(p))) return null;
+  const lines = text.split(/\r?\n/);
+  let inFence = false;
+  let matched = false;
+  const kept: string[] = [];
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      kept.push(line);
+      continue;
+    }
+    if (!inFence) {
+      const m = /^\s*\/contract(?:\s+(.*))?$/.exec(line);
+      if (m) {
+        matched = true;
+        const rest = (m[1] ?? "").trim();
+        if (rest) kept.push(rest);
+        continue;
+      }
+    }
+    kept.push(line);
+  }
+  if (!matched) return null;
+  const joined = kept.join("\n").trim();
+  return (joined || "用户发起契约流程").slice(0, 4000);
 }
 export function overdue(c: NonNullable<State["chief"]>, now = Date.now()) {
   // Neither wall-clock age nor turn count measures burned context (plugin notifications
@@ -847,6 +903,17 @@ export function apply(
       pruneInsights(s);
       return;
     }
+    case "propose_sentinel": {
+      const d = inputs.propose_sentinel.parse(a.data);
+      const t = s.sentinels.find((x) => x.sentinelId === d.sentinelId);
+      if (!t) throw Error("未知哨兵：" + d.sentinelId);
+      const nextCmd = d.command.trim();
+      if (nextCmd === t.command.trim())
+        throw Error("提议的新命令与当前哨兵命令相同");
+      t.proposedCommand = nextCmd;
+      t.proposedReason = d.reason.trim();
+      return;
+    }
     case "manage_sentinel": {
       const d = a.data;
       if (d.action === "upsert") {
@@ -857,7 +924,10 @@ export function apply(
           lastRunAtUtc: null,
           lastOk: null,
           lastOutput: "",
+          failCount: 0,
           failingSinceUtc: null,
+          proposedCommand: null,
+          proposedReason: null,
           ...old,
           name: d.sentinel.name,
           command: d.sentinel.command,
@@ -865,11 +935,21 @@ export function apply(
           severity: d.sentinel.severity,
           everyMinutes: d.sentinel.everyMinutes,
           timeoutSeconds: d.sentinel.timeoutSeconds,
+          failThreshold: d.sentinel.failThreshold,
           enabled: d.sentinel.enabled,
         };
         // A different command is a different check: the old result says nothing about it.
-        if (old && old.command !== next.command)
-          Object.assign(next, { lastOk: null, lastOutput: "", failingSinceUtc: null });
+        if (old && old.command !== next.command) {
+          Object.assign(next, {
+            lastOk: null,
+            lastOutput: "",
+            failCount: 0,
+            failingSinceUtc: null,
+            proposedCommand: null,
+            proposedReason: null,
+          });
+          closeSentinelAlert(s, id, now);
+        }
         s.sentinels = [...s.sentinels.filter((x) => x.sentinelId !== id), next];
         // Regrading a failing sentinel regrades the alert it already raised.
         for (const x of s.redAlerts)
@@ -878,6 +958,23 @@ export function apply(
       } else if (d.action === "delete") {
         s.sentinels = s.sentinels.filter((x) => x.sentinelId !== d.sentinelId);
         closeSentinelAlert(s, d.sentinelId, now);
+      } else if (d.action === "approve_proposal") {
+        const t = s.sentinels.find((x) => x.sentinelId === d.sentinelId);
+        if (!t) throw Error("未知哨兵：" + d.sentinelId);
+        if (!t.proposedCommand) throw Error("该哨兵当前没有待批准的命令修改提议");
+        t.command = t.proposedCommand;
+        t.proposedCommand = null;
+        t.proposedReason = null;
+        t.lastOk = null;
+        t.lastOutput = "";
+        t.failCount = 0;
+        t.failingSinceUtc = null;
+        closeSentinelAlert(s, t.sentinelId, now);
+      } else if (d.action === "reject_proposal") {
+        const t = s.sentinels.find((x) => x.sentinelId === d.sentinelId);
+        if (!t) throw Error("未知哨兵：" + d.sentinelId);
+        t.proposedCommand = null;
+        t.proposedReason = null;
       }
       // "run" is carried out by the server; there is nothing to record until it reports.
       return;
@@ -886,32 +983,107 @@ export function apply(
       const t = s.sentinels.find((x) => x.sentinelId === a.sentinelId);
       if (!t) return;
       t.lastRunAtUtc = now;
-      t.lastOk = a.ok;
+      if (a.suppressed) {
+        t.lastOutput = (
+          "[活跃 Worker 正在写入工作区，暂缓未提交改动告警]\n" + a.output
+        ).slice(-1500);
+        return;
+      }
       t.lastOutput = a.output.slice(-1500);
       const alertId = sentinelAlertId(t.sentinelId);
       if (a.ok) {
+        t.lastOk = true;
+        t.failCount = 0;
         t.failingSinceUtc = null;
         closeSentinelAlert(s, t.sentinelId, now);
       } else {
-        t.failingSinceUtc ??= now;
-        // Timer checks raise a red alert; a close-gate failure is the worker's to fix first.
-        if (
-          t.when === "interval" &&
-          !s.redAlerts.some((x) => x.alertId === alertId && x.status === "open")
-        )
-          s.redAlerts.push({
-            alertId,
-            severity: t.severity,
-            source: "哨兵 · " + t.name,
-            summary: `硬指标检查未通过：${t.name}`,
-            status: "open",
-            openedAtUtc: now,
-            resolvedAtUtc: null,
-          });
+        t.failCount = (t.failCount ?? 0) + 1;
+        const threshold =
+          t.when === "worker_close" ? 1 : (t.failThreshold ?? 1);
+        if (t.failCount >= threshold) {
+          t.lastOk = false;
+          t.failingSinceUtc ??= now;
+          // Timer checks raise a red alert; a close-gate failure is the worker's to fix first.
+          if (
+            t.when === "interval" &&
+            !s.redAlerts.some((x) => x.alertId === alertId && x.status === "open")
+          )
+            s.redAlerts.push({
+              alertId,
+              severity: t.severity,
+              source: "哨兵 · " + t.name,
+              summary: `硬指标检查未通过：${t.name}`,
+              status: "open",
+              openedAtUtc: now,
+              resolvedAtUtc: null,
+            });
+        }
       }
       prune(s);
       return;
     }
+    case "handoff_to_chief": {
+      const d = handoffInputSchema.parse(a.data);
+      if (d.kind === "decision") {
+        const verdict = (d.verdict ?? "").trim();
+        const evidence = (d.evidence ?? "").trim();
+        const ban = (d.ban ?? "").trim();
+        if (!verdict || !evidence || !ban)
+          throw Error(
+            "提交决策红线提议（kind=decision）时，必须填写 verdict、evidence 与 ban",
+          );
+        const duplicate = s.decisions.some(
+          (x) =>
+            x.verdict === verdict && x.evidence === evidence && x.ban === ban,
+        );
+        if (duplicate) return;
+        let nextNum = s.decisions.length + 1;
+        let decisionId = `DEC-${nextNum}`;
+        while (s.decisions.some((x) => x.decisionId === decisionId)) {
+          nextNum++;
+          decisionId = `DEC-${nextNum}`;
+        }
+        s.decisions.push({
+          decisionId,
+          track: (d.track ?? "").trim() || "global",
+          verdict,
+          evidence,
+          ban,
+          status: "proposed",
+          createdAtUtc: now,
+          supersededBy: null,
+          supersededAtUtc: null,
+          supersededReason: null,
+          basis: null,
+        });
+        return;
+      }
+      const summary = (d.summary ?? "").trim();
+      if (!summary)
+        throw Error(
+          "转交大管家（kind=contract 或 task）时，必须填写 summary 方案摘要",
+        );
+      if (!s.chief)
+        throw Error(
+          "当前项目尚未设置大管家：请先将主会话设为大管家后再转交",
+        );
+      if (d.kind === "contract") {
+        const artifactLines = d.artifacts.length
+          ? `\n关联产物路径：\n${d.artifacts.map((p) => `- ${p}`).join("\n")}`
+          : "";
+        const trackPrefix = d.track?.trim()
+          ? `[建议轨道：${d.track.trim()}]\n`
+          : "";
+        s.contractRequest = {
+          requirement: `${trackPrefix}${summary}${artifactLines}`.slice(0, 4000),
+          requestedAtUtc: now,
+        };
+      }
+      return;
+    }
+    case "open_advisor":
+    case "prompt_handoff":
+      throw Error("参谋窗操作必须通过宿主派发");
     case "rotate":
       throw Error("换班必须通过宿主操作");
   }
@@ -1115,6 +1287,7 @@ export function instructions(
       "- 有锁定契约的轨道，用 ct_dispatch_worker 派单：任务书由总控台按契约生成，你只提供一句目标、要用的工作区和模型，以及至多 500 字的线索（去哪里看、可以复用什么），不要复述契约，也不要把验收度量告诉 Worker。Worker 正常收工后总控台会自动送独立审查，并在常规首次未通过时自动把审查原文交回原 Worker 修复（不打扰你）；仅当通过验收、遇阻/部分交付、触碰红线、或连续未通过超限时才唤醒你介入决策。如需手动派修复或手动送审，仍可调用 ct_dispatch_worker 与 ct_request_review。",
       "- 没有契约的日常派单由你自己写：写清目标、边界和怎样算完成即可，实现方式留给 Worker；你的技术判断写成「线索」而不是要求，不写「必须通过」「务必清零」这类话。Worker 报告做不到或发现你的前提有误，是有效交付。",
       "- 如果你判断某个日常需求其实风险高、范围大或难以回退（数据迁移、对外接口、删除数据、上线发布等），向用户说明理由并建议改用 /contract；可回退的部分照常推进，不可回退的操作等用户答复后再做。",
+      "- 台账销账与哨兵提议：当用户在对话中已明确拍板采纳或忽略某条巡检洞见（insights）时，顺手调用 ct_decide_insight 更新状态以免收件箱堆积；若环境/路径变更导致哨兵（sentinels）命令过时报错，调用 ct_propose_sentinel 提交新命令与原因，交由用户在总控台收件箱一键批准重跑。",
       "- 流程由总控台强制，不必背规则：工具不允许时会直接拒绝并说明原因，照报错处理即可。",
       s.contractRequest
         ? `📝 用户已用 /contract 发起契约流程，需求原文：${s.contractRequest.requirement}`
@@ -1188,6 +1361,83 @@ export function instructions(
     "- Worker 汇报格式：Header 1–3 行写状态、产物路径、关键验证/反证；Body 自由表达，长日志落盘。（若派单要求严格 JSON 等特定格式，以派单为准。）",
     ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
   ].join("\n");
+}
+
+export function advisorInstructions(s: State) {
+  return [
+    "你是本项目的【只读参谋会话（Control Tower Advisor）】——与大管家解耦的独立思考、查账与推演窗口。",
+    "- 只读边界：默认严禁直接修改受版本管理的业务代码、提交代码或重启生产/常驻服务；你可以自由只读检索代码、git 历史、日志与总控台状态（ct_get_status），需要测算验证时可在未跟踪临时目录写一次性只读探测脚本。",
+    "- 畅所欲言、客观独立：无需背负派单流程负担，实话实说指出现有方案盲区、复杂度代价或替代思路。",
+    "- 禁止擅自惊动大管家：只有当用户明确表示“交由大管家跟进/立契约/记入红线”时，才调用 ct_handoff_to_chief（kind='contract' 转交起草契约、kind='task' 转交日常任务、kind='decision' 提议项目决策红线到总控台收件箱）。",
+    ...s.deniedCommandPatterns.map((p) => "禁止命令正则：" + p),
+  ].join("\n");
+}
+
+export function advisorBrief(
+  s: State,
+  preset: "progress" | "audit" | "brainstorm" = "progress",
+) {
+  const lead =
+    preset === "audit"
+      ? "用户新开了这个【独立挑刺/查账参谋窗】。请结合下方总控台台账快照，按需只读抽查仓库最近改动、活跃契约或交付记录，帮用户独立审视潜在风险、口径漏洞或架构隐患，并先给出一份简明人话体检开场白："
+      : preset === "brainstorm"
+        ? "用户新开了这个【新点子自由推演参谋窗】（只读，不打扰大管家）。请先快速浏览下方项目台账快照建立背景认知，然后用 2~3 句话简短打个招呼，请用户抛出想推演的想法："
+        : "用户新开了这个【项目进展与架构导览参谋窗】。请结合下方总控台台账快照（必要时只读查看关键代码/最近提交），用通俗人话向用户梳理当前项目进展、正在推进的轨道、悬而未决的风险或待拍板事项：";
+  const snapshot = {
+    root: s.root,
+    chief: s.chief
+      ? {
+          label: s.chief.label,
+          agentId: s.chief.agentId,
+          generation: s.generation,
+        }
+      : null,
+    contracts: liveContracts(s).map((c) => ({
+      track: c.track,
+      revision: c.revision,
+      locked: c.locked,
+      hasDraft: Boolean(c.draft),
+      failStreak: c.failStreak,
+      halted: c.halted,
+    })),
+    activeWorkers: s.workers
+      .filter((w) => w.status === "active")
+      .map((w) => ({
+        workerId: w.workerId,
+        track: w.track,
+        goal: w.goal,
+        leases: w.leases,
+      })),
+    recentClosedWorkers: s.workers
+      .filter((w) => w.status === "closed")
+      .slice(-5)
+      .map((w) => ({
+        track: w.track,
+        goal: w.goal,
+        outcome: w.outcome ?? "completed",
+        summary: w.summary.slice(0, 300),
+        endedAtUtc: w.endedAtUtc,
+      })),
+    openAlerts: s.redAlerts.filter((a) => a.status === "open"),
+    failingSentinels: s.sentinels
+      .filter((t) => t.enabled && t.lastOk === false)
+      .map((t) => ({
+        name: t.name,
+        command: t.command,
+        lastOutput: t.lastOutput.slice(-300),
+      })),
+    pendingInsights: s.insights
+      .filter((i) => i.status === "new" || i.status === "kept")
+      .map((i) => ({ headline: i.headline, suggestion: i.suggestion })),
+    activeDecisions: s.decisions
+      .filter((d) => d.status === "active")
+      .map((d) => ({
+        decisionId: d.decisionId,
+        track: d.track,
+        ban: d.ban,
+      })),
+  };
+  return [lead, JSON.stringify(snapshot, null, 2)].join("\n\n");
 }
 
 /** What a reviewer may raise, derived from the live locked contracts rather than from taste. */
@@ -1287,7 +1537,9 @@ export function compactStatus(
         ? ("chief" as const)
         : activeWorker
           ? ("worker" as const)
-          : ("observer" as const),
+          : s.advisorAgentIds.includes(agentId)
+            ? ("advisor" as const)
+            : ("observer" as const),
     worker: activeWorker
       ? {
           workerId: activeWorker.workerId,
@@ -1341,6 +1593,8 @@ export function compactStatus(
       workers: s.workers,
       redAlerts: s.redAlerts,
       schedules: s.schedules,
+      insights: s.insights,
+      sentinels: s.sentinels,
       auditFiles: s.auditFiles,
       decisions: s.decisions,
       deniedCommandPatterns: s.deniedCommandPatterns,
@@ -1419,6 +1673,26 @@ export function compactStatus(
     resolvedAlertsCount: s.redAlerts.filter((a) => a.status === "resolved")
       .length,
     schedules: scheduleSummaries,
+    insights: s.insights
+      .filter((i) => i.status === "new" || i.status === "kept")
+      .map((i) => ({
+        insightId: i.insightId,
+        status: i.status,
+        headline: i.headline,
+        suggestion: i.suggestion,
+      })),
+    sentinels: s.sentinels.map((t) => ({
+      sentinelId: t.sentinelId,
+      name: t.name,
+      command: t.command,
+      when: t.when,
+      severity: t.severity,
+      enabled: t.enabled,
+      lastOk: t.lastOk,
+      failCount: t.failCount,
+      failThreshold: t.failThreshold,
+      proposedCommand: t.proposedCommand,
+    })),
     unackedScheduleIssuesCount: s.schedules.filter(
       (sc) =>
         sc.lastReport &&

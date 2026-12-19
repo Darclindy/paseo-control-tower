@@ -92,6 +92,16 @@ export type InboxItem =
     }
   | {
       id: string;
+      group: "approval";
+      kind: "sentinel_proposed";
+      state: State;
+      workspaceId: string;
+      projectName: string;
+      sentinel: Sentinel;
+      countsInBadge: boolean;
+    }
+  | {
+      id: string;
       group: "insight";
       kind: "insight";
       state: State;
@@ -205,7 +215,25 @@ export function buildInbox(states: State[]): InboxModel {
     // 1. Failing interval sentinels (deduplicate their mirrored sentinel:<id> red alerts below).
     const shownSentinelAlerts = new Set<string>();
     for (const t of s.sentinels) {
-      if (!t.enabled || t.when !== "interval" || t.lastOk !== false) continue;
+      if (t.proposedCommand) {
+        projectItems.push({
+          id: `${s.workspaceId}:sentinel-proposal:${t.sentinelId}`,
+          group: "approval",
+          kind: "sentinel_proposed",
+          state: s,
+          workspaceId,
+          projectName,
+          sentinel: t,
+          countsInBadge: true,
+        });
+      }
+      if (
+        !t.enabled ||
+        t.when !== "interval" ||
+        t.lastOk !== false ||
+        (t.failCount ?? 1) < (t.failThreshold ?? 1)
+      )
+        continue;
       shownSentinelAlerts.add("sentinel:" + t.sentinelId);
       projectItems.push({
         id: `${s.workspaceId}:sentinel:${t.sentinelId}`,

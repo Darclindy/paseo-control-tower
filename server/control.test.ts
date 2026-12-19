@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
   userOnlyOps,
+  toolInputs,
   verdictSchema,
   configSchema,
   contractSchema,
@@ -17,6 +18,7 @@ import {
 import {
   apply,
   empty,
+  extractInlineContractRequest,
   instructions,
   overdue,
   brief,
@@ -283,7 +285,7 @@ test("registered hooks, native tools, dispatcher and handoff share workspace aut
     },
     ctx,
   );
-  assert.equal(open.tools.length, 13);
+  assert.equal(open.tools.length, 15);
   assert.match(open.appendSystemPrompt.join(" "), /只做决策/);
   const invoke = (name: string, agentId: string, data: unknown) =>
     open.tools
@@ -1873,8 +1875,10 @@ test("server: contract ops are user-only, verdicts reach the user verbatim, work
 
   // ---- Patrol memory, insights and sentinels ----
   const names2 = open.tools.map((x: { name: string }) => x.name);
-  for (const op of ["decide_insight", "manage_sentinel", "record_sentinel"])
+  for (const op of ["manage_sentinel", "record_sentinel", "open_advisor", "prompt_handoff"])
     assert.equal(names2.includes("ct_" + op), false);
+  for (const op of ["decide_insight", "propose_sentinel"])
+    assert.equal(names2.includes("ct_" + op), true);
   const finding = {
     title: "缓存命中率下降",
     detail: "从 92% 降到 61%",
@@ -4215,4 +4219,691 @@ test("schedules wake Chief only on CRITICAL/FAILED; WATCH and WARNING stay quiet
   )!;
   assert.equal(watchItem.countsInBadge, false);
   assert.equal(warnItem.countsInBadge, true);
+});
+
+test("multi-line /contract outside code fences opens contractRequest and unblocks ct_draft_contract", async (t) => {
+  assert.equal(
+    extractInlineContractRequest(
+      "/home/pc/.gemini/brain/plan.md\n/contract 按这份方案推进",
+    ),
+    "/home/pc/.gemini/brain/plan.md\n按这份方案推进",
+  );
+  assert.equal(
+    extractInlineContractRequest("/home/pc/.gemini/brain/plan.md\n  /contract  "),
+    "/home/pc/.gemini/brain/plan.md",
+  );
+  assert.equal(
+    extractInlineContractRequest("示例：\n```\n/contract 不要触发\n```\n普通说明"),
+    null,
+  );
+  assert.equal(
+    extractInlineContractRequest("📝 用户要求这件事走契约流程\n/contract 系统消息不重复触发"),
+    null,
+  );
+
+  const home = mkdtempSync(join(tmpdir(), "ct-inline-contract-"));
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const hooks = new Map<string, Function>(),
+    handlers = new Map<string, Function>();
+  const stop = contribute({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", values: cfg }),
+    }),
+    addHook: (name: string, fn: Function) => hooks.set(name, fn),
+    handle: (contract: { name: string }, fn: Function) =>
+      handlers.set(contract.name, fn),
+  } as unknown as PluginServerContext);
+  t.after(stop);
+
+  let latestUserText = "/tmp/plan.md\n/contract 验证假设 A 与基线同窗对称";
+  const ctx = {
+    paseo: {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({
+            agent: { provider: "antigravity", model: "m", status: "idle" },
+          }),
+          workspaceId: "w",
+          archivedAt: null,
+          send: async () => {},
+          reload: async () => null,
+          timeline: {
+            refetch: async () => ({
+              entries: [
+                {
+                  turnId: "t-inline-1",
+                  seqStart: 1,
+                  item: { type: "user_message", text: latestUserText },
+                },
+              ],
+            }),
+          },
+        }),
+      },
+      workspaces: {
+        ref: () => ({ refresh: async () => ({ workspaceDirectory: home }) }),
+      },
+    },
+  };
+  const rpc = (action: unknown) =>
+    handlers.get("tower.control")!(
+      { workspaceId: "w", action: actionSchema.parse(action) },
+      ctx,
+    );
+  await rpc({ op: "crown", agentId: "chief", label: "Chief" });
+  const chiefOpen = await hooks.get("agent.open.before")!(
+    {
+      request: {
+        workspaceId: "w",
+        agentId: "chief",
+        purpose: "interactive",
+        tools: [],
+      },
+    },
+    ctx,
+  );
+  const draftTool = chiefOpen.tools.find(
+    (tool: { name: string }) => tool.name === "ct_draft_contract",
+  );
+  // Even before agent.turn.before runs, draft_contract syncs the timeline fallback race-freely.
+  const res = await draftTool.execute(
+    {
+      track: "hyp-a",
+      kind: "study",
+      goal: "验证假设 A",
+      boundary: "仅读离线样本",
+      evidence: [
+        {
+          id: "E1",
+          kind: "deliverable",
+          text: "输出同窗对照脚本与结果 JSON",
+          noopFails: true,
+        },
+        {
+          id: "E2",
+          kind: "measure",
+          text: "独立复跑确认零时间穿越且样本数一致",
+          noopFails: true,
+        },
+      ],
+      redLines: ["不碰线上配置"],
+    },
+    { ...ctx, agent: { id: "chief", workspaceId: "w" } },
+  );
+  assert.match(res.text, /草稿已保存/);
+  latestUserText = "普通对话";
+});
+
+test("read-only Advisor sessions and side-session handoff bridge keep manual sessions clean until promoted", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "ct-advisor-"));
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const hooks = new Map<string, Function>(),
+    handlers = new Map<string, Function>();
+  const stop = contribute({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", values: cfg }),
+    }),
+    addHook: (name: string, fn: Function) => hooks.set(name, fn),
+    handle: (contract: { name: string }, fn: Function) =>
+      handlers.set(contract.name, fn),
+  } as unknown as PluginServerContext);
+  t.after(stop);
+
+  const sent: Array<{ to: string; text: string }> = [];
+  const created: Array<{ id: string; provider: string; title: string }> = [];
+  const reloaded: string[] = [];
+  const ctx = {
+    paseo: {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "antigravity", status: "ready", enabled: true },
+            { provider: "codex", status: "ready", enabled: true },
+          ],
+        }),
+      },
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              provider: id === "chief" ? "antigravity" : "claude",
+              model: "m",
+              status: "idle",
+            },
+          }),
+          workspaceId: "w",
+          archivedAt: null,
+          send: async (text: string) => {
+            sent.push({ to: id, text });
+          },
+          reload: async () => {
+            reloaded.push(id);
+            return null;
+          },
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({ workspaceDirectory: home }),
+          agents: {
+            create: async (opts: {
+              agentId: string;
+              config: { provider: string };
+              title: string;
+            }) => {
+              created.push({
+                id: opts.agentId,
+                provider: opts.config.provider,
+                title: opts.title,
+              });
+              return {
+                id: opts.agentId,
+                send: async (text: string) => {
+                  sent.push({ to: opts.agentId, text });
+                },
+              };
+            },
+          },
+        }),
+      },
+    },
+  };
+  const rpc = (action: unknown) =>
+    handlers.get("tower.control")!(
+      { workspaceId: "w", action: actionSchema.parse(action) },
+      ctx,
+    );
+  const open = (agentId: string) =>
+    hooks.get("agent.open.before")!(
+      {
+        request: {
+          workspaceId: "w",
+          agentId,
+          purpose: "interactive",
+          tools: [],
+        },
+      },
+      ctx,
+    );
+
+  await rpc({ op: "crown", agentId: "chief", label: "Chief" });
+  // Ordinary hand-opened session remains completely untouched.
+  assert.equal(await open("manual-chat"), undefined);
+
+  // Opening an Advisor picks a cross-family provider (codex != antigravity) and injects only 2 bridge tools.
+  const opened = await rpc({ op: "open_advisor", preset: "audit" });
+  assert.ok(opened.agentId);
+  assert.equal(created[0].provider, "codex");
+  assert.match(created[0].title, /独立查账/);
+  const advisorOpen = await open(opened.agentId);
+  assert.deepEqual(
+    advisorOpen.tools.map((tool: { name: string }) => tool.name),
+    ["ct_get_status", "ct_handoff_to_chief"],
+  );
+  assert.match(advisorOpen.appendSystemPrompt.join("\n"), /只读参谋会话/);
+
+  // User clicks a handoff action in the manual session: promotes & reloads it, and prompts it to hand off.
+  await rpc({
+    op: "prompt_handoff",
+    agentId: "manual-chat",
+    kind: "contract",
+  });
+  assert.ok(reloaded.includes("manual-chat"));
+  const promotedOpen = await open("manual-chat");
+  assert.deepEqual(
+    promotedOpen.tools.map((tool: { name: string }) => tool.name),
+    ["ct_get_status", "ct_handoff_to_chief"],
+  );
+  const handoffTool = promotedOpen.tools.find(
+    (tool: { name: string }) => tool.name === "ct_handoff_to_chief",
+  );
+  await handoffTool.execute(
+    {
+      kind: "contract",
+      track: "ws-feed",
+      summary: "切换订单薄订阅至独立心跳连接",
+      artifacts: ["/tmp/spec.md"],
+    },
+    { ...ctx, agent: { id: "manual-chat", workspaceId: "w" } },
+  );
+  const afterContractHandoff = (await rpc({ op: "get_status", data: {} }))
+    .state as State;
+  assert.match(afterContractHandoff.contractRequest?.requirement ?? "", /ws-feed/);
+  assert.match(afterContractHandoff.contractRequest?.requirement ?? "", /\/tmp\/spec\.md/);
+  assert.ok(
+    sent.some(
+      (m) => m.to === "chief" && /旁路参谋转交 · 契约需求/.test(m.text),
+    ),
+  );
+
+  // Submitting a decision tombstone proposal goes into Hub Inbox approvals without waking Chief.
+  const chiefSentBefore = sent.filter((m) => m.to === "chief").length;
+  await handoffTool.execute(
+    {
+      kind: "decision",
+      track: "global",
+      verdict: "放弃裸轮询",
+      evidence: "实测 p99 延迟超标 4 倍",
+      ban: "禁止在高频链路新增 REST 轮询",
+    },
+    { ...ctx, agent: { id: "manual-chat", workspaceId: "w" } },
+  );
+  assert.equal(sent.filter((m) => m.to === "chief").length, chiefSentBefore);
+  const afterDecision = (await rpc({ op: "get_status", data: {} }))
+    .state as State;
+  assert.equal(afterDecision.decisions.at(-1)?.status, "proposed");
+});
+
+test("Chief reconciles insights without self-notify loop and proposes sentinel updates for user approval", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "ct-reconcile-"));
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const hooks = new Map<string, Function>(),
+    handlers = new Map<string, Function>();
+  const stop = contribute({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", values: cfg }),
+    }),
+    addHook: (name: string, fn: Function) => hooks.set(name, fn),
+    handle: (contract: { name: string }, fn: Function) =>
+      handlers.set(contract.name, fn),
+  } as unknown as PluginServerContext);
+  t.after(stop);
+
+  const sent: Array<{ to: string; text: string }> = [];
+  const ctx = {
+    paseo: {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: { provider: "antigravity", model: "m", status: "idle" },
+          }),
+          workspaceId: "w",
+          archivedAt: null,
+          send: async (text: string) => {
+            sent.push({ to: id, text });
+          },
+          reload: async () => null,
+          timeline: { append: async () => {} },
+        }),
+      },
+      workspaces: {
+        ref: () => ({ refresh: async () => ({ workspaceDirectory: home }) }),
+      },
+    },
+  };
+  const rpc = (action: unknown) =>
+    handlers.get("tower.control")!(
+      { workspaceId: "w", action: actionSchema.parse(action) },
+      ctx,
+    );
+  await rpc({ op: "crown", agentId: "chief", label: "Chief" });
+  const chiefOpen = await hooks.get("agent.open.before")!(
+    {
+      request: {
+        workspaceId: "w",
+        agentId: "chief",
+        purpose: "interactive",
+        tools: [],
+      },
+    },
+    ctx,
+  );
+  const invoke = (name: string, data: unknown) =>
+    chiefOpen.tools
+      .find((tool: { name: string }) => tool.name === name)
+      .execute(data, { ...ctx, agent: { id: "chief", workspaceId: "w" } });
+
+  // Seed a patrol insight and a sentinel.
+  await rpc({
+    op: "submit_report",
+    data: {
+      scheduleId: "patrol-1",
+      verdict: "HEALTHY",
+      summary: "一切正常",
+      insights: [
+        {
+          headline: "归档冷日志可节省七成磁盘",
+          observed: "最近 30 天冷日志占 42GB",
+          implication: "磁盘水位下周会触顶",
+          suggestion: "按周压缩归档至冷存储",
+          confidence: "confident",
+        },
+      ],
+    },
+  });
+  await rpc({
+    op: "manage_sentinel",
+    data: {
+      action: "upsert",
+      sentinel: {
+        sentinelId: "s-env",
+        name: "环境连通检查",
+        command: "false",
+        when: "interval",
+        severity: "warning",
+      },
+    },
+  });
+
+  const statusRes = JSON.parse((await invoke("ct_get_status", {})).text);
+  assert.equal(statusRes.insights.length, 1);
+  assert.equal(statusRes.sentinels.length, 1);
+  const insightId = statusRes.insights[0].insightId;
+
+  // Chief calling ct_decide_insight("adopt") updates ledger WITHOUT sending "用户采纳了一条巡检洞见" back to Chief.
+  const sentBefore = sent.length;
+  await invoke("ct_decide_insight", { insightId, decision: "adopt" });
+  assert.equal(sent.length, sentBefore);
+  const afterInsight = (await rpc({ op: "get_status", data: {} })).state as State;
+  assert.equal(afterInsight.insights[0].status, "adopted");
+
+  // Chief proposes an updated sentinel command -> shows up in buildInbox approval -> user approves & runs it!
+  await invoke("ct_propose_sentinel", {
+    sentinelId: "s-env",
+    command: "true",
+    reason: "dev 节点已迁移为 staging，更新检查命令",
+  });
+  const withProposal = (await rpc({ op: "get_status", data: {} })).state as State;
+  const inbox = buildInbox([withProposal]);
+  assert.ok(
+    inbox.byGroup.approval.some(
+      (item) =>
+        item.kind === "sentinel_proposed" && item.sentinel.sentinelId === "s-env",
+    ),
+  );
+  const approved = (
+    await rpc({
+      op: "manage_sentinel",
+      data: { action: "approve_proposal", sentinelId: "s-env" },
+    })
+  ).state as State;
+  const updatedSentinel = approved.sentinels.find((x) => x.sentinelId === "s-env")!;
+  assert.equal(updatedSentinel.command, "true");
+  assert.equal(updatedSentinel.proposedCommand, null);
+  assert.equal(updatedSentinel.lastOk, true);
+});
+
+test("sentinel failThreshold debounces transient blips, active dirty Worker suppresses dirty-tree sentinel, and submit_verdict rejects misspelled criterion keys", async (t) => {
+  // 1. Strict criterion schema catches misspelled keys like measured_actual immediately.
+  assert.throws(() =>
+    toolInputs.submit_verdict.parse({
+      track: "t",
+      summary: "ok",
+      criteria: [
+        {
+          evidenceId: "E1",
+          result: "pass",
+          measured_actual: "123ms",
+        },
+      ],
+    }),
+  );
+
+  // 2. Model-level failThreshold debounce: 1st failure with failThreshold=2 opens no alert; 2nd opens alert.
+  const s = chief();
+  s.root = "/tmp/debounce";
+  apply(
+    s,
+    actionSchema.parse({
+      op: "manage_sentinel",
+      data: {
+        action: "upsert",
+        sentinel: {
+          sentinelId: "s-net",
+          name: "远端心跳",
+          command: "check-net",
+          when: "interval",
+          severity: "critical",
+          failThreshold: 2,
+        },
+      },
+    }),
+    cfg,
+  );
+  apply(
+    s,
+    actionSchema.parse({
+      op: "record_sentinel",
+      sentinelId: "s-net",
+      ok: false,
+      output: "timeout 1",
+    }),
+    cfg,
+  );
+  assert.equal(s.sentinels[0].failCount, 1);
+  assert.equal(s.sentinels[0].lastOk, null);
+  assert.equal(s.redAlerts.length, 0);
+  assert.equal(buildInbox([s]).byGroup.blocker.length, 0);
+
+  // Second consecutive failure crosses threshold=2 and opens the alert.
+  apply(
+    s,
+    actionSchema.parse({
+      op: "record_sentinel",
+      sentinelId: "s-net",
+      ok: false,
+      output: "timeout 2",
+    }),
+    cfg,
+  );
+  assert.equal(s.sentinels[0].failCount, 2);
+  assert.equal(s.sentinels[0].lastOk, false);
+  assert.equal(s.redAlerts.filter((a) => a.status === "open").length, 1);
+  assert.equal(buildInbox([s]).byGroup.blocker.length, 1);
+
+  // 3. Integration check: active Worker modifying main repo suppresses dirty-tree sentinel false alarm.
+  const home = mkdtempSync(join(tmpdir(), "ct-dirty-sentinel-"));
+  const repo = join(home, "repo");
+  mkdirSync(repo, { recursive: true });
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "-b", "main");
+  git("config", "user.email", "t@example.com");
+  git("config", "user.name", "T");
+  writeFileSync(join(repo, "a.txt"), "clean\n");
+  git("add", ".");
+  git("commit", "-m", "init");
+
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const hooks = new Map<string, Function>(),
+    handlers = new Map<string, Function>();
+  const stop = contribute({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", values: cfg }),
+    }),
+    addHook: (name: string, fn: Function) => hooks.set(name, fn),
+    handle: (contract: { name: string }, fn: Function) =>
+      handlers.set(contract.name, fn),
+  } as unknown as PluginServerContext);
+  t.after(stop);
+
+  const sent: string[] = [];
+  const ctx = {
+    paseo: {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({
+            agent: { provider: "antigravity", model: "m", status: "running" },
+          }),
+          workspaceId: "w",
+          archivedAt: null,
+          send: async (text: string) => {
+            sent.push(text);
+          },
+          reload: async () => null,
+        }),
+      },
+      workspaces: {
+        ref: () => ({ refresh: async () => ({ workspaceDirectory: repo }) }),
+      },
+    },
+  };
+  const rpc = (action: unknown) =>
+    handlers.get("tower.control")!(
+      { workspaceId: "w", action: actionSchema.parse(action) },
+      ctx,
+    );
+  await rpc({ op: "crown", agentId: "chief", label: "Chief" });
+  await rpc({
+    op: "register_worker",
+    data: {
+      agentId: "w1",
+      track: "daily",
+      goal: "编辑文件",
+      worktree: repo,
+      leases: ["a.txt"],
+    },
+  });
+  await rpc({
+    op: "manage_sentinel",
+    data: {
+      action: "upsert",
+      sentinel: {
+        sentinelId: "s-clean",
+        name: "主干干净检查",
+        command: 'test -z "$(git status --porcelain)" || (echo "working tree dirty" >&2; exit 1)',
+        when: "interval",
+        severity: "warning",
+      },
+    },
+  });
+  // Make repo dirty while active Worker w1 holds an in-root lease.
+  writeFileSync(join(repo, "a.txt"), "dirty-in-flight\n");
+  const duringWorker = (
+    await rpc({
+      op: "manage_sentinel",
+      data: { action: "run", sentinelId: "s-clean" },
+    })
+  ).state as State;
+  assert.equal(duringWorker.sentinels[0].lastOk, null);
+  assert.match(duringWorker.sentinels[0].lastOutput, /暂缓未提交改动告警/);
+  assert.equal(duringWorker.redAlerts.length, 0);
+  assert.equal(sent.filter((m) => /哨兵「主干干净检查」未通过/.test(m)).length, 0);
+});
+
+test("Worker running->idle waits one scan grace window under same Chief, while running->error wakes Chief immediately", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"] });
+  const home = mkdtempSync(join(tmpdir(), "ct-idle-grace-"));
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const hooks = new Map<string, Function>(),
+    handlers = new Map<string, Function>();
+  const stop = contribute({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", values: cfg }),
+    }),
+    addHook: (name: string, fn: Function) => hooks.set(name, fn),
+    handle: (contract: { name: string }, fn: Function) =>
+      handlers.set(contract.name, fn),
+  } as unknown as PluginServerContext);
+  t.after(stop);
+
+  const workerStates: Record<string, string> = { w1: "running", w2: "running" };
+  const sentToChief: string[] = [];
+  const ctx = {
+    paseo: {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              provider: "antigravity",
+              model: "m",
+              status: workerStates[id] ?? "idle",
+            },
+          }),
+          workspaceId: "w",
+          archivedAt: null,
+          send: async (text: string) => {
+            if (id === "chief") sentToChief.push(text);
+          },
+          reload: async () => null,
+        }),
+      },
+      workspaces: {
+        ref: () => ({ refresh: async () => ({ workspaceDirectory: "" }) }),
+      },
+    },
+  };
+  const rpc = (action: unknown) =>
+    handlers.get("tower.control")!(
+      { workspaceId: "w", action: actionSchema.parse(action) },
+      ctx,
+    );
+  await rpc({ op: "crown", agentId: "chief", label: "Chief" });
+  await rpc({
+    op: "register_worker",
+    data: {
+      agentId: "w1",
+      track: "t1",
+      goal: "常规收工",
+      worktree: join(home, "wt1"),
+      leases: ["l1"],
+    },
+  });
+  await rpc({
+    op: "register_worker",
+    data: {
+      agentId: "w2",
+      track: "t2",
+      goal: "异常崩溃",
+      worktree: join(home, "wt2"),
+      leases: ["l2"],
+    },
+  });
+  const countBefore = sentToChief.length;
+
+  // w1 finishes normally (idle), w2 crashes (error).
+  workerStates.w1 = "idle";
+  workerStates.w2 = "error";
+  t.mock.timers.tick(30_000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  // First scan: w2 (error) notifies immediately; w1 (idle) waits quietly during grace window!
+  assert.equal(
+    sentToChief.slice(countBefore).filter((m) => /\[t1\]/.test(m)).length,
+    0,
+  );
+  assert.equal(
+    sentToChief.slice(countBefore).filter((m) => /\[t2\][\s\S]*error/.test(m)).length,
+    1,
+  );
+
+  // If w1 stays unclosed past the grace window, the next scan nudges Chief once.
+  t.mock.timers.tick(30_000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(
+    sentToChief.slice(countBefore).filter((m) => /\[t1\][\s\S]*idle/.test(m)).length,
+    1,
+  );
 });

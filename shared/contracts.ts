@@ -478,11 +478,15 @@ export const sentinelSchema = z.object({
   severity: z.enum(["warning", "critical"]).default("critical"),
   everyMinutes: z.number().int().positive().default(60),
   timeoutSeconds: z.number().int().positive().max(3600).default(300),
+  failThreshold: z.number().int().min(1).max(10).default(1),
   enabled: z.boolean().default(true),
   lastRunAtUtc: z.string().nullable().default(null),
   lastOk: z.boolean().nullable().default(null),
   lastOutput: z.string().default(""),
+  failCount: z.number().int().nonnegative().default(0),
   failingSinceUtc: z.string().nullable().default(null),
+  proposedCommand: z.string().nullable().default(null),
+  proposedReason: z.string().nullable().default(null),
 });
 export type Sentinel = z.infer<typeof sentinelSchema>;
 const sentinelInput = z.object({
@@ -493,8 +497,20 @@ const sentinelInput = z.object({
   severity: z.enum(["warning", "critical"]).default("critical"),
   everyMinutes: z.number().int().positive().max(10080).default(60),
   timeoutSeconds: z.number().int().positive().max(3600).default(300),
+  failThreshold: z.number().int().min(1).max(10).default(1),
   enabled: z.boolean().default(true),
 });
+
+export const handoffInputSchema = z.object({
+  kind: z.enum(["contract", "task", "decision"]),
+  summary: z.string().trim().max(4000).optional(),
+  artifacts: z.array(str.max(500)).max(10).default([]),
+  track: z.string().trim().max(80).optional(),
+  verdict: z.string().trim().max(500).optional(),
+  evidence: z.string().trim().max(1000).optional(),
+  ban: z.string().trim().max(1000).optional(),
+});
+export type HandoffInput = z.infer<typeof handoffInputSchema>;
 
 const reportExtras = {
   // Known findings the reporter verified as resolved; the title must be one from the ledger.
@@ -561,12 +577,14 @@ export const inputs = {
     note: z.string().trim().max(1000).optional(),
     criteria: z
       .array(
-        z.object({
-          evidenceId: str,
-          result: z.enum(["pass", "fail", "not_tested"]),
-          measured: z.string().default(""),
-          baseline: z.string().default(""),
-        }),
+        z
+          .object({
+            evidenceId: str,
+            result: z.enum(["pass", "fail", "not_tested"]),
+            measured: z.string().default(""),
+            baseline: z.string().default(""),
+          })
+          .strict(),
       )
       .default([]),
     redLinesBroken: z.array(str).default([]),
@@ -604,6 +622,11 @@ export const inputs = {
     }),
   ]),
   prepare_handoff: z.object({ notes: z.string().trim().max(4000).optional() }),
+  propose_sentinel: z.object({
+    sentinelId: str,
+    command: str.max(2000),
+    reason: str.min(4, "请简要写明修改原因").max(300),
+  }),
   submit_report: z.object({
     scheduleId: str.optional(),
     verdict: z.enum([
@@ -670,6 +693,10 @@ export const toolInputs = {
     notifyChief: z.boolean().optional(),
     ...reportExtras,
   }),
+  decide_insight: z.object({
+    insightId: str,
+    decision: z.enum(["adopt", "keep", "dismiss", "reopen"]),
+  }),
 };
 // User-only contract operations: reachable from the panel RPC, never exposed as agent tools.
 export const userOnlyOps = [
@@ -686,9 +713,10 @@ export const userOnlyOps = [
   "unarchive_contract",
   "start_contract",
   "set_auto_lock",
-  "decide_insight",
   "manage_sentinel",
   "record_sentinel",
+  "open_advisor",
+  "prompt_handoff",
 ] as const;
 export const actionSchema = z.discriminatedUnion("op", [
   z.object({
@@ -750,7 +778,15 @@ export const actionSchema = z.discriminatedUnion("op", [
     op: z.literal("manage_sentinel"),
     data: z.discriminatedUnion("action", [
       z.object({ action: z.literal("upsert"), sentinel: sentinelInput }),
-      z.object({ action: z.enum(["delete", "run"]), sentinelId: str }),
+      z.object({
+        action: z.enum([
+          "delete",
+          "run",
+          "approve_proposal",
+          "reject_proposal",
+        ]),
+        sentinelId: str,
+      }),
     ]),
   }),
   // Written by the plugin after it ran the command; never by an agent or the panel.
@@ -759,6 +795,18 @@ export const actionSchema = z.discriminatedUnion("op", [
     sentinelId: str,
     ok: z.boolean(),
     output: z.string(),
+    suppressed: z.boolean().optional(),
+  }),
+  z.object({ op: z.literal("handoff_to_chief"), data: handoffInputSchema }),
+  z.object({
+    op: z.literal("open_advisor"),
+    preset: z.enum(["progress", "audit", "brainstorm"]).default("progress"),
+    provider: z.string().trim().optional(),
+  }),
+  z.object({
+    op: z.literal("prompt_handoff"),
+    agentId: str,
+    kind: z.enum(["contract", "task", "decision"]),
   }),
   z.object({ op: z.literal("sync_schedules") }),
   z.object({
@@ -857,6 +905,8 @@ export const stateSchema = z.object({
       summary: z.string(),
       staleReason: z.string().nullable().optional(),
       lastObservedStatus: z.string().nullable().optional(),
+      idleSinceUtc: z.string().nullable().optional(),
+      idleNotified: z.boolean().optional(),
       closeNoticePending: z.boolean().optional(),
       deliveredCommit: z.string().nullable().optional(),
       // Created and briefed by the plugin from the contract (ct_dispatch_worker).
@@ -925,6 +975,7 @@ export const stateSchema = z.object({
   schedules: z.array(scheduleRecordSchema).default([]),
   insights: z.array(insightSchema).default([]),
   sentinels: z.array(sentinelSchema).default([]),
+  advisorAgentIds: z.array(str).default([]),
   auditFiles: z.array(
     z.object({
       path: str,
@@ -940,7 +991,11 @@ export const scope = z.object({ workspaceId: str });
 export const control = defineRpc({
   name: "tower.control",
   input: scope.extend({ action: actionSchema }),
-  output: z.object({ state: stateSchema, brief: z.string().optional() }),
+  output: z.object({
+    state: stateSchema,
+    brief: z.string().optional(),
+    agentId: z.string().optional(),
+  }),
 });
 export const changes = defineSubscription({
   name: "tower.state",

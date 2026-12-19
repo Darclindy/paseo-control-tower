@@ -1077,6 +1077,76 @@ function InboxItemCard({
       );
     }
 
+    case "sentinel_proposed": {
+      const t = item.sentinel;
+      return (
+        <ItemCard colors={colors} accentColor={colors.accent}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+            {projectPill}
+            <Pill
+              icon="ShieldCheck"
+              label="待批准哨兵命令更新"
+              color={colors.accent}
+              backgroundColor={colors.surface1}
+              borderColor={colors.accent}
+            />
+            <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "700", flexShrink: 1 }}>
+              {t.name}
+            </Text>
+          </View>
+          {Boolean(t.proposedReason) && (
+            <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 18 }}>
+              {`修改原因：${t.proposedReason}`}
+            </Text>
+          )}
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+            {`当前命令：${t.command}`}
+          </Text>
+          <Text style={{ color: colors.accent, fontSize: 12, lineHeight: 18 }}>
+            {`提议新命令：${t.proposedCommand}`}
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <ActionButton
+              compact
+              icon="Check"
+              label="批准并立即重跑"
+              variant="primary"
+              colors={colors}
+              disabled={busy}
+              onPress={() =>
+                void run(
+                  item.workspaceId,
+                  {
+                    op: "manage_sentinel",
+                    data: { action: "approve_proposal", sentinelId: t.sentinelId },
+                  },
+                  `已更新哨兵「${t.name}」命令并重跑`,
+                )
+              }
+            />
+            <ActionButton
+              compact
+              label="驳回"
+              variant="ghost"
+              colors={colors}
+              disabled={busy}
+              onPress={() =>
+                void run(
+                  item.workspaceId,
+                  {
+                    op: "manage_sentinel",
+                    data: { action: "reject_proposal", sentinelId: t.sentinelId },
+                  },
+                  `已驳回哨兵「${t.name}」的修改提议`,
+                )
+              }
+            />
+            {openPanelBtn}
+          </View>
+        </ItemCard>
+      );
+    }
+
     case "insight": {
       const i = item.insight;
       return (
@@ -1925,6 +1995,31 @@ export function ChiefHubScreen({
                 compact
                 variant="primary"
                 onPress={() => openAgent(matchedChiefId, host.id)}
+                colors={c}
+              />
+            )}
+            {openAgent && (
+              <ActionButton
+                icon="Lightbulb"
+                label="新开参谋窗"
+                compact
+                variant="secondary"
+                disabled={busy}
+                onPress={() => {
+                  setBusy(true);
+                  void call({
+                    workspaceId: selectedWorkspaceId,
+                    action: { op: "open_advisor", preset: "progress" },
+                  })
+                    .then((res) => {
+                      toast.show("已开启只读参谋窗", { variant: "success" });
+                      if (res.agentId) openAgent(res.agentId, host.id);
+                    })
+                    .catch((e) =>
+                      toast.error(e instanceof Error ? e.message : String(e)),
+                    )
+                    .finally(() => setBusy(false));
+                }}
                 colors={c}
               />
             )}
