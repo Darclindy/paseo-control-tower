@@ -14,12 +14,14 @@ import {
   control,
   changes,
   overview,
+  pillStates,
   inputs,
   toolInputs,
   handoffInputSchema,
   actionSchema,
   userOnlyOps,
   type Action,
+  type PillScopeSummary,
   type Sentinel,
   type State,
 } from "./shared/contracts";
@@ -2041,6 +2043,44 @@ export default function contribute(server: PluginServerContext) {
       pending = pending
         .then(() => push(readOverviewStates()))
         .catch((e) => console.error("Overview stream", e));
+    };
+    store.events.on("*", emit);
+    signal.addEventListener(
+      "abort",
+      () => store.events.off("*", emit),
+      { once: true },
+    );
+    emit();
+    await new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve(), { once: true }),
+    );
+  });
+
+  function readPillSummaries(): PillScopeSummary[] {
+    return readOverviewStates().map((s) => ({
+      scopeId: s.workspaceId,
+      root: s.root,
+      chiefAgentId: s.chief?.agentId ?? null,
+      activeWorkerAgentIds: s.workers
+        .filter((w) => w.status === "active")
+        .map((w) => w.agentId),
+      advisorAgentIds: s.advisorAgentIds,
+      draftTracks: s.contracts.filter((c) => c.draft).map((c) => c.track),
+    }));
+  }
+
+  server.handle(pillStates, async (_input, { signal, push }) => {
+    if (signal.aborted) return;
+    let pending = Promise.resolve();
+    let lastJson = "";
+    const emit = () => {
+      const summaries = readPillSummaries();
+      const json = JSON.stringify(summaries);
+      if (json === lastJson) return;
+      lastJson = json;
+      pending = pending
+        .then(() => push(summaries))
+        .catch((e) => console.error("Pill stream", e));
     };
     store.events.on("*", emit);
     signal.addEventListener(

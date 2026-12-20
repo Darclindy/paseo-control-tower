@@ -5055,3 +5055,132 @@ test("flat manage_base JSON schema, auto-noopFails agent draft, idempotent regis
   assert.equal(closedWorker.status, "closed");
   assert.equal(closedWorker.delivered?.[0].where.length, longWhere.length);
 });
+
+test("tower.pills streams compact scope summaries and deduplicates unrelated state updates", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "ct-pills-stream-"));
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const handlers = new Map<string, Function>();
+  const stop = contribute({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", values: cfg }),
+    }),
+    addHook: () => {},
+    handle: (contract: { name: string }, fn: Function) =>
+      handlers.set(contract.name, fn),
+  } as unknown as PluginServerContext);
+  t.after(stop);
+
+  const pushed: Array<Array<{
+    scopeId: string;
+    chiefAgentId: string | null;
+    activeWorkerAgentIds: string[];
+    advisorAgentIds: string[];
+    draftTracks: string[];
+  }>> = [];
+  const ac = new AbortController();
+  const streamDone = handlers.get("tower.pills")!(
+    {},
+    {
+      signal: ac.signal,
+      push: async (payload: (typeof pushed)[number]) => {
+        pushed.push(payload);
+      },
+    },
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(pushed.length, 1);
+  assert.deepEqual(pushed[0], []);
+
+  const ctx = {
+    paseo: {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({
+            agent: { provider: "codex", model: "m", status: "running" },
+          }),
+          workspaceId: "wks_abc",
+          archivedAt: null,
+          send: async () => {},
+          reload: async () => null,
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({
+            projectId: "proj-1",
+            projectRootPath: "/tmp/proj-1",
+          }),
+        }),
+      },
+    },
+  };
+  const rpc = (action: unknown) =>
+    handlers.get("tower.control")!(
+      { workspaceId: "wks_abc", action: actionSchema.parse(action) },
+      ctx,
+    );
+
+  await rpc({ op: "crown", agentId: "chief-1", label: "Chief" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(pushed.length, 2);
+  assert.deepEqual(pushed[1], [
+    {
+      scopeId: "project:proj-1",
+      root: "/tmp/proj-1",
+      chiefAgentId: "chief-1",
+      activeWorkerAgentIds: [],
+      advisorAgentIds: [],
+      draftTracks: [],
+    },
+  ]);
+
+  // Unrelated mutation (e.g. adding a base) must NOT emit a duplicate pill summary frame.
+  await rpc({
+    op: "manage_base",
+    data: {
+      action: "set",
+      baseId: "b1",
+      title: "Base",
+      location: "data.csv",
+      usage: "read-only",
+    },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(pushed.length, 2);
+
+  // Active worker + draft contract changes emit immediately.
+  await rpc({
+    op: "register_worker",
+    data: {
+      agentId: "worker-1",
+      track: "t1",
+      goal: "fix",
+      worktree: "/tmp/proj-1",
+      leases: ["a.ts"],
+    },
+  });
+  await rpc({ op: "start_contract", requirement: "add tests" });
+  await rpc({
+    op: "draft_contract",
+    data: {
+      track: "t1",
+      goal: "add tests",
+      boundary: "tests only",
+      evidence: [{ id: "E1", text: "tests pass" }],
+    },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const latest = pushed.at(-1)![0];
+  assert.equal(latest.chiefAgentId, "chief-1");
+  assert.deepEqual(latest.activeWorkerAgentIds, ["worker-1"]);
+  assert.deepEqual(latest.draftTracks, ["t1"]);
+
+  ac.abort();
+  await streamDone;
+});

@@ -887,3 +887,17 @@ export const overview = defineSubscription({
   input: z.object({}),
   event: z.array(stateSchema),
 });
+export const pillScopeSummarySchema = z.object({
+  scopeId: str,
+  root: z.string().default(""),
+  chiefAgentId: z.string().nullable().default(null),
+  activeWorkerAgentIds: z.array(str).default([]),
+  advisorAgentIds: z.array(str).default([]),
+  draftTracks: z.array(str).default([]),
+});
+export type PillScopeSummary = z.infer<typeof pillScopeSummarySchema>;
+export const pillStates = defineSubscription({
+  name: "tower.pills",
+  input: z.object({}),
+  event: z.array(pillScopeSummarySchema),
+});
