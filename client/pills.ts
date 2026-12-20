@@ -311,26 +311,30 @@ export function installPills(client: PluginClientContext) {
           seen.add(id);
           workspaces.add(workspaceId);
           if (!headerButtons.has(workspaceId)) {
-            headerButtons.set(
-              workspaceId,
-              client.addHeaderButton({
-                id: "ct-hdr-" + workspaceId,
+            try {
+              headerButtons.set(
                 workspaceId,
-                button: {
-                  icon: "Crown",
-                  title: "打开总控台",
-                  behavior: {
-                    kind: "action",
-                    onPress() {
-                      client.openScreen({
-                        screenId: "hub",
-                        params: { workspaceId },
-                      });
+                client.addHeaderButton({
+                  id: "ct-hdr",
+                  workspaceId,
+                  button: {
+                    icon: "Crown",
+                    title: "打开总控台",
+                    behavior: {
+                      kind: "action",
+                      onPress() {
+                        client.openScreen({
+                          screenId: "hub",
+                          params: { workspaceId },
+                        });
+                      },
                     },
                   },
-                },
-              }),
-            );
+                }),
+              );
+            } catch (e) {
+              console.warn("Control Tower header button", e);
+            }
           }
           const existing = pills.get(id);
           if (existing) {
@@ -340,7 +344,7 @@ export function installPills(client: PluginClientContext) {
               workspaceId,
               agentTitle: agent.title ?? "",
               reg: client.addComposerPill({
-                id: "ct-" + id,
+                id: "ct",
                 workspaceId,
                 agentId: id,
                 button: {
@@ -351,7 +355,7 @@ export function installPills(client: PluginClientContext) {
                 },
               }),
               lock: client.addComposerPill({
-                id: "ct-lock-" + id,
+                id: "ct-lock",
                 workspaceId,
                 agentId: id,
                 button: {
