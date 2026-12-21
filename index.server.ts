@@ -110,10 +110,30 @@ export default function contribute(server: PluginServerContext) {
   >();
   // Sessions spawned by a tower member stay managed on reopen even after Chief steps down,
   // without mutating request.metadata inside agent.open.before (which Paseo forbids).
-  const delegatedAgents = new Set<string>();
+  // Maps agentId -> scopeId so background cleanup can archive closed delegated sessions.
+  const delegatedAgents = new Map<string, string>();
   const seenInlineContract = new Set<string>();
   const WORKER_IDLE_GRACE_MS = 25000;
+  const WORKER_ARCHIVE_GRACE_MS = 2 * 60000;
   const known = new Map<string, PluginHandlerContext["paseo"]>();
+
+  async function archiveAgentSafe(
+    paseo: PluginHandlerContext["paseo"],
+    agentId: string,
+    label: string,
+  ): Promise<boolean> {
+    const ref = paseo.agents.ref(agentId);
+    if (typeof ref.archive !== "function") return false;
+    try {
+      await ref.archive();
+      return true;
+    } catch (e) {
+      const msg = String((e as Error)?.message ?? e);
+      if (/not found|already archived|404/i.test(msg)) return true;
+      console.warn(`Control Tower archive ${label} agent`, agentId, e);
+      return false;
+    }
+  }
 
   async function syncInlineContract(
     scopeId: string,
@@ -306,9 +326,9 @@ export default function contribute(server: PluginServerContext) {
       const ref = paseo.agents.ref(r.agentId);
       const info = await ref.refresh();
       const cwd = info?.agent.cwd ?? "";
-      if (!cwd.startsWith(reviewsDir)) return;
-      workspaceId = ref.workspaceId ?? null;
+      if (cwd.startsWith(reviewsDir)) workspaceId = ref.workspaceId ?? null;
     }
+    await archiveAgentSafe(paseo, r.agentId, "reviewer");
     if (workspaceId) await paseo.workspaces.archive(workspaceId);
   }
   function seatScope(agentId: string) {
@@ -2230,7 +2250,7 @@ export default function contribute(server: PluginServerContext) {
           : request.appendSystemPrompt,
       };
     }
-    if (role === "delegated") delegatedAgents.add(request.agentId);
+    if (role === "delegated") delegatedAgents.set(request.agentId, seated ?? scopeId);
     const prompt = instructions(s, request.agentId, {
       scheduleId,
       hostPreferences: cfg.chiefPreferences,
@@ -2501,6 +2521,106 @@ export default function contribute(server: PluginServerContext) {
               }
             } catch (e) {
               console.warn("Worker liveness check", w.agentId, e);
+            }
+          }
+          // Closed Worker session auto-archive: retire workers that are no longer needed for
+          // first-fix reuse (superseded by a newer worker, contract passed/archived, non-contract,
+          // or past the 24h reuse window), once they are no longer running.
+          const seenClosedWorkerAgents = new Set<string>();
+          for (const w of s.workers.filter((x) => x.status === "closed" && !x.agentArchived)) {
+            if (closed) return;
+            if (seenClosedWorkerAgents.has(w.agentId)) continue;
+            seenClosedWorkerAgents.add(w.agentId);
+            if (s.workers.some((x) => x.status === "active" && x.agentId === w.agentId)) continue;
+            const latestForAgent = s.workers
+              .filter((x) => x.status === "closed" && x.agentId === w.agentId)
+              .at(-1)!;
+            const endedMs = Date.parse(
+              latestForAgent.endedAtUtc ?? latestForAgent.startedAtUtc,
+            );
+            const ageMs = Date.now() - endedMs;
+            const contract = s.contracts.find((x) => x.track === latestForAgent.track);
+            const openContract =
+              Boolean(contract?.locked) &&
+              !contract!.archivedAtUtc &&
+              !contract!.halted &&
+              s.verdicts
+                .filter(
+                  (v) =>
+                    v.track === latestForAgent.track &&
+                    v.revision === contract!.revision,
+                )
+                .at(-1)?.overall !== "PASS";
+            const isLatestBriefedOnTrack =
+              Boolean(latestForAgent.briefed) &&
+              s.workers
+                .filter(
+                  (x) =>
+                    x.track === latestForAgent.track &&
+                    x.briefed &&
+                    x.status === "closed",
+                )
+                .at(-1)?.agentId === latestForAgent.agentId &&
+              !s.workers.some(
+                (x) =>
+                  x.track === latestForAgent.track &&
+                  x.agentId !== latestForAgent.agentId &&
+                  Date.parse(x.startedAtUtc) > Date.parse(latestForAgent.startedAtUtc),
+              );
+            const keepForReuse =
+              openContract && isLatestBriefedOnTrack && ageMs < 24 * 3600000;
+            if (keepForReuse) continue;
+            try {
+              const info = await paseo.agents.ref(latestForAgent.agentId).refresh();
+              if (!info || info.agent.archivedAt) {
+                store.update(s.workspaceId, (x) => {
+                  for (const item of x.workers)
+                    if (item.agentId === latestForAgent.agentId && item.status === "closed")
+                      item.agentArchived = true;
+                });
+                continue;
+              }
+              if (info.agent.status === "running") continue;
+              const settledNow =
+                info.agent.status === "closed" ||
+                info.agent.status === "error" ||
+                ageMs >= WORKER_ARCHIVE_GRACE_MS;
+              if (!settledNow) continue;
+              if (await archiveAgentSafe(paseo, latestForAgent.agentId, "worker")) {
+                store.update(s.workspaceId, (x) => {
+                  for (const item of x.workers)
+                    if (item.agentId === latestForAgent.agentId && item.status === "closed")
+                      item.agentArchived = true;
+                });
+              }
+            } catch (e) {
+              console.warn("Control Tower worker archive check", latestForAgent.agentId, e);
+            }
+          }
+          // Delegated / research child session fallback: archive sessions spawned by a tower member
+          // once they are closed or errored so ad-hoc research sessions don't pile up.
+          for (const [agentId, dScope] of [...delegatedAgents.entries()]) {
+            if (closed) return;
+            if (dScope !== s.workspaceId) continue;
+            if (
+              s.chief?.agentId === agentId ||
+              s.advisorAgentIds.includes(agentId) ||
+              s.workers.some((x) => x.status === "active" && x.agentId === agentId) ||
+              s.reviewers.some((x) => !x.verdictId && !x.closedReason && x.agentId === agentId)
+            )
+              continue;
+            try {
+              const info = await paseo.agents.ref(agentId).refresh();
+              if (!info || info.agent.archivedAt) {
+                delegatedAgents.delete(agentId);
+                continue;
+              }
+              if (info.agent.status === "closed" || info.agent.status === "error") {
+                if (await archiveAgentSafe(paseo, agentId, "delegated"))
+                  delegatedAgents.delete(agentId);
+              }
+            } catch (e) {
+              console.warn("Control Tower delegated archive check", agentId, e);
             }
           }
           // Reviewer liveness watcher: detect dead/archived reviewers before they stall a track or leak checkouts.

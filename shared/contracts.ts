@@ -830,6 +830,7 @@ export const stateSchema = z.object({
       changedLines: z.number().int().nullable().optional(),
       unreviewed: z.boolean().optional(),
       repoDirty: z.number().int().nullable().optional(),
+      agentArchived: z.boolean().optional(),
     }),
   ),
   contracts: z.array(contractSchema).default([]),

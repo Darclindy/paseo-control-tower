@@ -5184,3 +5184,225 @@ test("tower.pills streams compact scope summaries and deduplicates unrelated sta
   ac.abort();
   await streamDone;
 });
+
+test("background scan auto-archives settled workers, closed delegated sessions, and dead reviewers while preserving reusable briefed workers", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"] });
+  const home = mkdtempSync(join(tmpdir(), "ct-auto-archive-"));
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const hooks = new Map<string, Function>(),
+    handlers = new Map<string, Function>();
+  const stop = contribute({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", values: cfg }),
+    }),
+    addHook: (name: string, fn: Function) => hooks.set(name, fn),
+    handle: (contract: { name: string }, fn: Function) =>
+      handlers.set(contract.name, fn),
+  } as unknown as PluginServerContext);
+  t.after(stop);
+
+  const statuses: Record<string, string> = {
+    chief: "idle",
+    "w-routine": "running",
+    "w-contract-1": "idle",
+    "w-contract-2": "idle",
+    "kid-idle": "idle",
+    "kid-closed": "closed",
+    "rev-dead": "closed",
+  };
+  const archivedAgents: string[] = [];
+  const archivedWorkspaces: string[] = [];
+  const ctx = {
+    paseo: {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              provider: "antigravity",
+              model: "m",
+              status: statuses[id] ?? "idle",
+              archivedAt: archivedAgents.includes(id)
+                ? new Date().toISOString()
+                : null,
+              cwd: id === "rev-dead" ? join(home, "plugin-data", "paseo-control-tower-reviews", id) : home,
+            },
+          }),
+          workspaceId: id === "rev-dead" ? "wks-rev-dead" : "w",
+          archivedAt: archivedAgents.includes(id) ? new Date().toISOString() : null,
+          archive: async () => {
+            archivedAgents.push(id);
+            return { archivedAt: new Date().toISOString() };
+          },
+          send: async () => {},
+          reload: async () => null,
+        }),
+      },
+      workspaces: {
+        ref: () => ({ refresh: async () => ({ workspaceDirectory: "" }) }),
+        archive: async (wid: string) => {
+          archivedWorkspaces.push(wid);
+        },
+      },
+    },
+  };
+  const rpc = (action: unknown) =>
+    handlers.get("tower.control")!(
+      { workspaceId: "w", action: actionSchema.parse(action) },
+      ctx,
+    );
+
+  await rpc({ op: "crown", agentId: "chief", label: "Chief" });
+
+  // Chief prompt reminds Chief to archive delegated research/read-only child sessions.
+  const chiefOpen = await hooks.get("agent.open.before")!(
+    {
+      request: {
+        agentId: "chief",
+        workspaceId: "w",
+        tools: [],
+        appendSystemPrompt: [],
+      },
+    },
+    ctx,
+  );
+  assert.match(chiefOpen.appendSystemPrompt.join("\n"), /archive_agent/);
+
+  // Open two delegated child sessions under Chief (one idle, one closed).
+  for (const kid of ["kid-idle", "kid-closed"]) {
+    await hooks.get("agent.open.before")!(
+      {
+        request: {
+          agentId: kid,
+          workspaceId: "w",
+          labels: { "paseo.parent-agent-id": "chief" },
+          tools: [],
+          appendSystemPrompt: [],
+        },
+      },
+      ctx,
+    );
+  }
+
+  // Register and close a routine (non-contract) worker that is still finishing its turn (running).
+  await rpc({
+    op: "register_worker",
+    data: {
+      agentId: "w-routine",
+      track: "routine",
+      goal: "quick fix",
+      worktree: home,
+      leases: ["a.ts"],
+    },
+  });
+  let st = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  const routineWorkerId = st.workers.find((w) => w.agentId === "w-routine")!.workerId;
+  await rpc({
+    op: "close_worker",
+    data: { workerId: routineWorkerId, summary: "done" },
+  });
+
+  // Seed a locked contract with a closed briefed worker (eligible for sameWorker reuse) and a dead reviewer.
+  const storePath = new Store(join(home, "plugin-data", "paseo-control-tower")).file("w");
+  const persisted = JSON.parse(readFileSync(storePath, "utf8")) as State;
+  const nowIso = new Date().toISOString();
+  persisted.contracts.push(
+    contractSchema.parse({
+      track: "t-contract",
+      revision: 1,
+      locked: {
+        kind: "delivery",
+        goal: "ship feature",
+        boundary: "src/**",
+        redLines: [],
+        evidence: [{ id: "E1", text: "works", kind: "deliverable", noopFails: false }],
+      },
+      draft: null,
+      lockedAtUtc: nowIso,
+      archivedAtUtc: null,
+      halted: false,
+    }),
+  );
+  persisted.workers.push({
+    workerId: "wk-c1",
+    agentId: "w-contract-1",
+    track: "t-contract",
+    goal: "first attempt",
+    worktree: home,
+    leases: ["b.ts"],
+    status: "closed",
+    startedAtUtc: nowIso,
+    endedAtUtc: nowIso,
+    summary: "done",
+    briefed: true,
+  });
+  persisted.reviewers.push({
+    agentId: "rev-dead",
+    track: "t-contract",
+    revision: 1,
+    provider: "codex/gpt-5.4",
+    commit: "abc123",
+    noteLength: 0,
+    createdAtUtc: nowIso,
+    verdictId: null,
+    worktree: null,
+    workspaceId: "wks-rev-dead",
+    tidied: false,
+    previousVerdictId: null,
+    round: 1,
+  });
+  writeFileSync(storePath, JSON.stringify(persisted));
+
+  const flush = async () => {
+    for (let i = 0; i < 6; i++)
+      await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+
+  // First tick: kid-closed & rev-dead (plus its workspace) are archived;
+  // w-routine is still running so NOT archived; kid-idle is idle so NOT archived;
+  // w-contract-1 is kept for sameWorker reuse.
+  t.mock.timers.tick(30_000);
+  await flush();
+  assert.ok(archivedAgents.includes("kid-closed"), "closed delegated session archived");
+  assert.ok(!archivedAgents.includes("kid-idle"), "idle delegated session preserved");
+  assert.ok(archivedAgents.includes("rev-dead"), "dead reviewer agent archived");
+  assert.ok(archivedWorkspaces.includes("wks-rev-dead"), "dead reviewer workspace archived");
+  assert.ok(!archivedAgents.includes("w-routine"), "running worker not interrupted");
+  assert.ok(!archivedAgents.includes("w-contract-1"), "latest briefed worker kept for reuse");
+
+  // Once w-routine becomes idle and passes the 2-minute grace window, it is archived.
+  statuses["w-routine"] = "idle";
+  for (let i = 0; i < 4; i++) {
+    t.mock.timers.tick(30_000);
+    await flush();
+  }
+  assert.ok(archivedAgents.includes("w-routine"), "settled routine worker archived after grace");
+  assert.ok(!archivedAgents.includes("w-contract-1"), "briefed worker still kept within 24h");
+
+  // When a newer worker supersedes w-contract-1 on the same track, w-contract-1 is archived on next tick.
+  const persisted2 = JSON.parse(readFileSync(storePath, "utf8")) as State;
+  persisted2.workers.push({
+    workerId: "wk-c2",
+    agentId: "w-contract-2",
+    track: "t-contract",
+    goal: "second attempt",
+    worktree: home,
+    leases: ["b.ts"],
+    status: "active",
+    startedAtUtc: new Date().toISOString(),
+    endedAtUtc: null,
+    summary: "",
+    briefed: true,
+  });
+  writeFileSync(storePath, JSON.stringify(persisted2));
+
+  t.mock.timers.tick(30_000);
+  await flush();
+  assert.ok(archivedAgents.includes("w-contract-1"), "superseded briefed worker archived");
+  assert.ok(!archivedAgents.includes("w-contract-2"), "active worker never archived");
+});
