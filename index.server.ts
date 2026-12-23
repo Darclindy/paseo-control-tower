@@ -33,7 +33,9 @@ import {
   dedupeFindings,
   hasDisputedClaims,
   insightText,
+  isPartialDeliverableSlice,
   liveContracts,
+  oversizedContractHint,
   providerFamily,
   recheckBrief,
   workerBrief,
@@ -66,6 +68,7 @@ import {
   advisorInstructions,
   advisorBrief,
   extractInlineContractRequest,
+  settleAutoLockContractRequest,
   towerRole,
   ROLE_KEY,
   crownGreeting,
@@ -251,31 +254,142 @@ export default function contribute(server: PluginServerContext) {
     }
     return trimmed;
   }
+
+  async function pickAutoReviewerProvider(
+    s: State,
+    track: string,
+    cwd: string,
+    cfg: Awaited<ReturnType<typeof config>>,
+    paseo: PluginHandlerContext["paseo"],
+  ): Promise<string | undefined> {
+    const c = contractOf(s, track);
+    const configured = [c?.locked?.reviewer, cfg.reviewerProvider]
+      .map((x) => (x ?? "").trim())
+      .filter((x, i, a) => x && a.indexOf(x) === i);
+    const used = new Set<string>();
+    if (cfg.reviewerProviderMustDiffer) {
+      for (const w of s.workers.filter((x) => x.track === track).slice(-8)) {
+        if (w.provider) used.add(providerFamily(w.provider));
+        else {
+          try {
+            const info = await paseo.agents.ref(w.agentId).refresh();
+            if (info?.agent.provider) used.add(providerFamily(info.agent.provider));
+          } catch {
+            // ignore unreachable worker
+          }
+        }
+      }
+      const nonClashing = configured.find((x) => !used.has(providerFamily(x)));
+      if (nonClashing) return resolveProviderSpec(nonClashing, paseo, cwd);
+    } else if (configured.length) {
+      return resolveProviderSpec(configured[0], paseo, cwd);
+    }
+    try {
+      const snap = await paseo.providers?.snapshot?.({ cwd: cwd || undefined });
+      const ready = (snap?.entries ?? []).filter(
+        (e) => e.status === "ready" && e.enabled !== false,
+      );
+      const cross = cfg.reviewerProviderMustDiffer
+        ? ready.find((e) => !used.has(providerFamily(e.provider)))
+        : ready[0];
+      if (cross) return resolveProviderSpec(cross.provider, paseo, cwd);
+    } catch {
+      // Test mocks may omit providers.snapshot
+    }
+    if (!configured.length && s.chief?.agentId) {
+      try {
+        const chiefInfo = await paseo.agents.ref(s.chief.agentId).refresh();
+        if (
+          chiefInfo?.agent.provider &&
+          (!cfg.reviewerProviderMustDiffer ||
+            !used.has(providerFamily(chiefInfo.agent.provider)))
+        ) {
+          return resolveProviderSpec(chiefInfo.agent.provider, paseo, cwd);
+        }
+      } catch {
+        // Optional fallback; request_review will report if no reviewer model is available.
+      }
+    }
+    return undefined;
+  }
+
   const sendingClose = new Set<string>();
-  async function notifyClose(scope: string, id: string, paseo: PluginHandlerContext["paseo"]) {
+  const closeRetryState = new Map<string, { attempts: number; nextAtMs: number }>();
+  async function notifyClose(
+    scope: string,
+    id: string,
+    paseo: PluginHandlerContext["paseo"],
+    autoReviewError?: string,
+  ) {
     if (sendingClose.has(id)) return;
+    const retry = closeRetryState.get(id);
+    if (!autoReviewError && retry && Date.now() < retry.nextAtMs) return;
     sendingClose.add(id);
     try {
       // A concurrent close, retry or Chief rotation may have changed the ledger.
       const current = store.read(scope);
       const w = current.workers.find((x) => x.workerId === id);
-      if (!w?.closeNoticePending || !current.chief) return;
+      if (!w?.closeNoticePending || !current.chief) {
+        closeRetryState.delete(id);
+        return;
+      }
+      const c = contractOf(current, w.track);
+      const partialSlice =
+        c?.locked && isPartialDeliverableSlice(c, w.assignedDeliverables)
+          ? `本单负责子产出：${w.assignedDeliverables!.join("、")}（待整轨全部产出集成齐备后再送独立验收）`
+          : "";
       const text = [
         `🔔 Worker 收工 [${w.track}] ${w.outcome ?? "completed"}（workerId=${id}，agentId=${w.agentId}）`,
         `任务：${w.goal.slice(0, 300)}`,
+        partialSlice,
         w.deliveredCommit && `工作区 HEAD：${w.deliveredCommit}`,
         w.uncommittedAtClose && `未提交改动：${w.uncommittedAtClose} 处`,
         ...(w.delivered ?? []).map((d) => `${d.evidenceId}：${d.where}`),
         `Worker 摘要：${w.summary.slice(0, 1200)}`,
+        autoReviewError
+          ? `⚠️ 自动送审未能启动（${autoReviewError}），已转交你接手：请传入可用异源模型或处理上述问题后调用 ct_request_review 送审。`
+          : "",
         "租约已释放。请核对交付和未解决项，再按任务约定继续。收工不代表验收通过。",
       ].filter(Boolean).join("\n");
       await paseo.agents.ref(current.chief.agentId).send(text, { activeTurnBehavior: "queue" });
+      closeRetryState.delete(id);
       store.update(scope, (s) => {
         const worker = s.workers.find((x) => x.workerId === id);
         if (worker) delete worker.closeNoticePending;
       });
     } catch (e) {
-      console.warn("Control Tower Worker close notification pending", id, e);
+      const msg = String((e as Error)?.message ?? e);
+      if (/already has \d+ queued messages|not found|archived/i.test(msg)) {
+        closeRetryState.delete(id);
+        const chiefId = store.read(scope).chief?.agentId;
+        store.update(scope, (s) => {
+          const worker = s.workers.find((x) => x.workerId === id);
+          if (worker) delete worker.closeNoticePending;
+        });
+        console.warn("Control Tower Worker close notification dropped (chief queue full or unavailable)", id, msg);
+        if (/queued messages/i.test(msg) && chiefId) {
+          try {
+            await server.notifications.send({
+              title: "大管家消息队列已满",
+              body: "现役大管家队列积压已达上限，部分收工通知已转入台账记录；请检查大管家会话或在总控台换班。",
+              key: `chief-queue-full:${scope}:${chiefId}`,
+              open: { type: "agent", agentId: chiefId },
+            });
+          } catch {
+            // ignore notification error
+          }
+        }
+      } else {
+        const attempts = (retry?.attempts ?? 0) + 1;
+        const delayMs =
+          attempts <= 1
+            ? 0
+            : Math.min(30 * 60000, 30000 * 2 ** Math.min(attempts - 1, 6));
+        closeRetryState.set(id, { attempts, nextAtMs: Date.now() + delayMs });
+        if (attempts <= 2) {
+          console.warn("Control Tower Worker close notification pending", id, msg);
+        }
+      }
     } finally {
       sendingClose.delete(id);
     }
@@ -999,6 +1113,10 @@ export default function contribute(server: PluginServerContext) {
         }
         if (sameWorker) agentId = before.agentId;
       }
+      const startDelivery = await worktreeDelivery(
+        current.root || resolvedRoot,
+        worktree,
+      );
       store.update(scopeId, (s) => {
         apply(
           s,
@@ -1007,7 +1125,12 @@ export default function contribute(server: PluginServerContext) {
             data: { agentId, track: d.track, goal: d.goal, worktree, leases: d.leases },
           },
           cfg,
-          { workerWorkspaceId: d.workspaceId, workerStatus: "running" },
+          {
+            workerWorkspaceId: d.workspaceId,
+            workerStatus: "running",
+            workerStartCommit: startDelivery?.head ?? null,
+            assignedDeliverables: d.deliverables,
+          },
         );
         const w = s.workers.find((x) => x.agentId === agentId && x.status === "active");
         if (w) {
@@ -1019,7 +1142,7 @@ export default function contribute(server: PluginServerContext) {
       const bases = activeBases(current);
       const text = failed.length
         ? fixBrief(c, failed, { goal: d.goal, note: d.note, sameWorker, bases })
-        : workerBrief(c, { ...d, bases });
+        : workerBrief(c, { ...d, bases, assignedDeliverables: d.deliverables });
       try {
         if (sameWorker)
           await paseo.agents.ref(agentId).send(text, { activeTurnBehavior: "queue" });
@@ -1311,7 +1434,13 @@ export default function contribute(server: PluginServerContext) {
         );
         worktreeDirty = delivery?.dirty ?? null;
         worktreeHead = delivery?.head ?? null;
-        if (delivery?.head) changed = await changeSize(w.worktree, delivery.head);
+        if (delivery?.head) {
+          const effectiveStart =
+            w.briefed || (w.startCommit && w.startCommit !== delivery.head)
+              ? w.startCommit
+              : null;
+          changed = await changeSize(w.worktree, delivery.head, effectiveStart);
+        }
         // Close gates: the worker's own worktree has to pass before the lease is released.
         // A dead session cannot fix anything, and an explicitly abandoned one is not delivering.
         const rootDir = current.root || resolvedRoot;
@@ -1353,6 +1482,7 @@ export default function contribute(server: PluginServerContext) {
 
     let workerWorkspaceId: string | undefined;
     let workerStatus: string | null = null;
+    let workerStartCommit: string | null | undefined;
     let actionToApply: Action = a;
     let normalizedReportPath: string | null | undefined;
     let resolvedBaseDigest: string | undefined;
@@ -1415,8 +1545,14 @@ export default function contribute(server: PluginServerContext) {
           workspaceId: a.workspaceId ?? ref.workspaceId,
         };
       } else {
+        const regInput = inputs.register_worker.parse(a.data);
         workerWorkspaceId = ref.workspaceId;
         workerStatus = refreshed?.agent.status ?? ref.status ?? null;
+        const startDel = await worktreeDelivery(
+          store.read(scopeId).root || resolvedRoot,
+          regInput.worktree,
+        );
+        workerStartCommit = startDel?.head ?? null;
       }
     }
 
@@ -1480,6 +1616,7 @@ export default function contribute(server: PluginServerContext) {
       apply(s, actionToApply, cfg, {
         workerWorkspaceId,
         workerStatus,
+        workerStartCommit,
         scheduleId: schedMeta?.scheduleId,
         scheduleRunId: schedMeta?.runId,
         callerAgentId: caller,
@@ -1780,6 +1917,7 @@ export default function contribute(server: PluginServerContext) {
       const id = inputs.close_worker.parse(actionToApply.data).workerId;
       const w = state.workers.find((x) => x.workerId === id);
       let autoReviewed = false;
+      let autoReviewError = "";
       if (
         w &&
         caller !== state.chief?.agentId &&
@@ -1791,16 +1929,14 @@ export default function contribute(server: PluginServerContext) {
           const target = s.workers.find((x) => x.workerId === id);
           if (target) delete target.closeNoticePending;
         });
-        let fallbackProvider: string | undefined;
-        const c = contractOf(state, w.track);
-        if (!c?.locked?.reviewer && !cfg.reviewerProvider && state.chief?.agentId) {
-          try {
-            const chiefInfo = await paseo.agents.ref(state.chief.agentId).refresh();
-            if (chiefInfo?.agent.provider) fallbackProvider = chiefInfo.agent.provider;
-          } catch {
-            // Optional fallback; request_review will report if no reviewer model is available.
-          }
-        }
+        const rootDir = state.root || resolvedRoot;
+        const fallbackProvider = await pickAutoReviewerProvider(
+          state,
+          w.track,
+          rootDir,
+          cfg,
+          paseo,
+        );
         try {
           await dispatch(
             w.workspaceId ?? callerWorkspaceId,
@@ -1818,6 +1954,7 @@ export default function contribute(server: PluginServerContext) {
           );
           autoReviewed = true;
         } catch (e) {
+          autoReviewError = e instanceof Error ? e.message : String(e);
           console.warn("Control Tower auto-review fallback to chief", w.track, e);
           store.update(scopeId, (s) => {
             const target = s.workers.find((x) => x.workerId === id);
@@ -1825,7 +1962,8 @@ export default function contribute(server: PluginServerContext) {
           });
         }
       }
-      if (!autoReviewed && w?.closeNoticePending) await notifyClose(scopeId, id, paseo);
+      if (!autoReviewed && w?.closeNoticePending)
+        await notifyClose(scopeId, id, paseo, autoReviewError || undefined);
       if (
         w?.unreviewed &&
         ((w.changedFiles ?? 0) > cfg.largeChangeFiles ||
@@ -1973,13 +2111,19 @@ export default function contribute(server: PluginServerContext) {
   /** What the Chief gets back from drafting: the text to show the user, as the plugin laid it out. */
   function draftReply(state: State, data: unknown) {
     const c = contractOf(state, String((data as { track?: string }).track ?? ""));
-    if (c && !c.draft && c.autoLocked && c.locked)
+    if (c && !c.draft && c.autoLocked && c.locked) {
+      const oversizedHint = oversizedContractHint(c.locked);
+      const splitHint = state.contractRequest
+        ? "（同一轮内如需继续拆解并行小契约，可直接继续调用 ct_draft_contract 创建独立 track。）"
+        : "";
       return [
-        `契约已生效（第 ${c.revision} 版）：用户开启了自动锁定，不需要等 /lock。请把下面两条分隔线之间的内容原样贴给用户知悉，然后直接按契约派单，不要停下来等确认。`,
+        `契约已生效（第 ${c.revision} 版）：用户开启了自动锁定，不需要等 /lock。请把下面两条分隔线之间的内容原样贴给用户知悉，然后直接按契约派单，不要停下来等确认。${splitHint}`,
+        ...(oversizedHint ? [oversizedHint] : []),
         "-----",
         contractText(c),
         "-----",
       ].join("\n");
+    }
     if (!c?.draft) return undefined;
     return [
       state.autoLock
@@ -2129,7 +2273,7 @@ export default function contribute(server: PluginServerContext) {
           draft_contract:
             "Chief only. Draft or propose a revision of a track's intent contract (kind: 'delivery' default or 'study' for hypothesis/attribution studies where rigorous disproof passes equally; goal, usage boundary, success evidence, red lines). Optionally set reviewer to the model that should review this track (e.g. codex/gpt-5.4); pick one from a different source than the model you plan to give the Worker. Drafts are not binding and you cannot make one effective. The tool returns the full draft laid out for reading: paste it to the user verbatim in your reply. The user makes it effective by typing /lock; do not ask them to open the panel.",
           dispatch_worker:
-            "Chief only, for a track with a locked contract. Control Tower creates the Worker in the workspace you name and writes its brief from the contract (goal, boundary, red lines, deliverables; the acceptance measures are withheld). Give a one-line goal, the workspaceId, the provider and leases; note may only point at where to look or what to reuse. Do not restate the contract. After a failed verdict, call it again to dispatch the fix (name the previous Worker's workspace to hand it back to that Worker): Control Tower gives the Worker the reviewer's findings verbatim, so do not retell the verdict, prescribe the root cause or the fix, state expected numbers, or demand a pass.",
+            "Chief only, for a track with a locked contract. Control Tower creates the Worker in the workspace you name and writes its brief from the contract (goal, boundary, red lines, deliverables; the acceptance measures are withheld). Give a one-line goal, the workspaceId, the provider and narrow module/subdirectory leases; optionally pass deliverables: ['E1'] when assigning a specific subset of deliverables to a sub-worker so it can close cleanly as completed without fake partial stops; note may only point at where to look or what to reuse. Do not restate the contract, and do not sleep/poll after dispatching. After a failed verdict, call it again to dispatch the fix (name the previous Worker's workspace to hand it back to that Worker): Control Tower gives the Worker the reviewer's findings verbatim, so do not retell the verdict, prescribe the root cause or the fix, state expected numbers, or demand a pass.",
           request_review:
             "Chief only. Ask Control Tower to dispatch an independent reviewer for a track with a locked contract. Give the commit under review; the reviewer model is the contract's reviewer if set, else your provider, else the default from the settings (when reviewer and Worker must differ, the first of these that does is used); the plugin writes the reviewer's brief from the contract. note may only point at where to look. After a failed verdict, call it again with the fix commit: the same reviewer re-checks only what did not pass.",
           submit_verdict:
@@ -2296,6 +2440,7 @@ export default function contribute(server: PluginServerContext) {
         c.turns++;
         c.lastTurn = turnId;
         c.handoffRequired = overdue(c);
+        settleAutoLockContractRequest(s, false);
       }
     });
   });
@@ -2305,6 +2450,11 @@ export default function contribute(server: PluginServerContext) {
     if (!id || !turnId || !ctx?.paseo) return;
     const { scopeId } = await resolveScope(id, ctx.paseo);
     if (store.read(scopeId).chief?.agentId !== agent.id) return;
+    store.update(scopeId, (s) => {
+      if (s.chief?.agentId === agent.id) {
+        settleAutoLockContractRequest(s, true);
+      }
+    });
     const page = await ctx.paseo.agents
       .ref(agent.id)
       .timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
@@ -2421,6 +2571,15 @@ export default function contribute(server: PluginServerContext) {
             if (closed) return;
             await notifyClose(s.workspaceId, w.workerId, paseo);
           }
+          let chiefRunningNow = false;
+          if (s.chief && s.workers.some((x) => x.status === "active")) {
+            try {
+              const chiefInfo = await paseo.agents.ref(s.chief.agentId).refresh();
+              chiefRunningNow = chiefInfo?.agent.status === "running";
+            } catch {
+              chiefRunningNow = false;
+            }
+          }
           for (const w of s.workers.filter((x) => x.status === "active")) {
             if (closed) return;
             try {
@@ -2476,9 +2635,12 @@ export default function contribute(server: PluginServerContext) {
                 const immediateNotify =
                   (reason !== null || rotatedSinceStart) &&
                   transitionedFromRunning;
+                // Defer normal idle nudges while the Chief is actively running a turn (e.g. handling
+                // Paseo's native finish callback and closing the worker right now) to prevent double-wake.
                 const delayedIdleNotify =
                   reason === null &&
                   !rotatedSinceStart &&
+                  !chiefRunningNow &&
                   !w.idleNotified &&
                   nextIdleSince !== null &&
                   nowMs - Date.parse(nextIdleSince) >= WORKER_IDLE_GRACE_MS;
@@ -2526,8 +2688,16 @@ export default function contribute(server: PluginServerContext) {
           // Closed Worker session auto-archive: retire workers that are no longer needed for
           // first-fix reuse (superseded by a newer worker, contract passed/archived, non-contract,
           // or past the 24h reuse window), once they are no longer running.
+          // Periodically re-check recent already-archived workers so sessions unarchived by a late
+          // peer agent message do not stay leaked in the sidebar forever.
+          const closedCandidates = [
+            ...s.workers.filter((x) => x.status === "closed" && !x.agentArchived),
+            ...(scanTick % 4 === 0
+              ? s.workers.filter((x) => x.status === "closed" && x.agentArchived).slice(-20)
+              : []),
+          ];
           const seenClosedWorkerAgents = new Set<string>();
-          for (const w of s.workers.filter((x) => x.status === "closed" && !x.agentArchived)) {
+          for (const w of closedCandidates) {
             if (closed) return;
             if (seenClosedWorkerAgents.has(w.agentId)) continue;
             seenClosedWorkerAgents.add(w.agentId);
@@ -2573,14 +2743,25 @@ export default function contribute(server: PluginServerContext) {
             try {
               const info = await paseo.agents.ref(latestForAgent.agentId).refresh();
               if (!info || info.agent.archivedAt) {
-                store.update(s.workspaceId, (x) => {
-                  for (const item of x.workers)
-                    if (item.agentId === latestForAgent.agentId && item.status === "closed")
-                      item.agentArchived = true;
-                });
+                if (!latestForAgent.agentArchived) {
+                  store.update(s.workspaceId, (x) => {
+                    for (const item of x.workers)
+                      if (item.agentId === latestForAgent.agentId && item.status === "closed")
+                        item.agentArchived = true;
+                  });
+                }
                 continue;
               }
-              if (info.agent.status === "running") continue;
+              if (info.agent.status === "running") {
+                if (latestForAgent.agentArchived) {
+                  store.update(s.workspaceId, (x) => {
+                    for (const item of x.workers)
+                      if (item.agentId === latestForAgent.agentId && item.status === "closed")
+                        item.agentArchived = false;
+                  });
+                }
+                continue;
+              }
               const settledNow =
                 info.agent.status === "closed" ||
                 info.agent.status === "error" ||
@@ -2595,6 +2776,71 @@ export default function contribute(server: PluginServerContext) {
               }
             } catch (e) {
               console.warn("Control Tower worker archive check", latestForAgent.agentId, e);
+            }
+          }
+          // Settled Worktree workspace auto-archive: once all workers in a dedicated worktree
+          // workspace are closed & archived, no active base/reviewer references it, its tree is
+          // clean, and its contract is archived or its HEAD is merged into main, archive the
+          // workspace so Paseo does not accumulate dozens of idle git watchers.
+          if (scanTick % 4 === 1 && s.root && typeof paseo.workspaces?.archive === "function") {
+            const latestState = store.read(s.workspaceId);
+            const rootNorm = normRoot(s.root);
+            const activeBaseNorms = activeBases(latestState)
+              .map((b) => normRoot(isAbsolute(b.location) ? b.location : join(s.root, b.location)))
+              .filter(Boolean);
+            const checkedWorkspaces = new Set<string>();
+            for (const w of latestState.workers) {
+              if (closed) return;
+              const wid = w.workspaceId;
+              if (!wid || wid === latestState.chief?.workspaceId || w.workspaceArchived) continue;
+              if (checkedWorkspaces.has(wid)) continue;
+              checkedWorkspaces.add(wid);
+              const wtNorm = normRoot(isAbsolute(w.worktree) ? w.worktree : join(s.root, w.worktree));
+              if (!wtNorm || wtNorm === rootNorm) continue;
+              const wsWorkers = latestState.workers.filter((x) => x.workspaceId === wid);
+              if (!wsWorkers.every((x) => x.status === "closed" && x.agentArchived)) continue;
+              if (
+                latestState.reviewers.some(
+                  (r) =>
+                    !r.verdictId &&
+                    !r.closedReason &&
+                    (r.workspaceId === wid || (r.worktree && normRoot(r.worktree) === wtNorm)),
+                )
+              )
+                continue;
+              if (
+                activeBaseNorms.some(
+                  (bn) => bn === wtNorm || bn.startsWith(wtNorm + "/") || wtNorm.startsWith(bn + "/"),
+                )
+              )
+                continue;
+              const delivery = await worktreeDelivery(s.root, w.worktree);
+              if (!delivery || delivery.dirty > 0) continue;
+              const tracksOnWs = [...new Set(wsWorkers.map((x) => x.track))];
+              const allTracksArchived =
+                tracksOnWs.length > 0 &&
+                tracksOnWs.every((tName) => Boolean(contractOf(latestState, tName)?.archivedAtUtc));
+              const merged = allTracksArchived
+                ? true
+                : (await isCommitMerged(s.root, delivery.head)) === true;
+              if (!merged) continue;
+              try {
+                await paseo.workspaces.archive(wid);
+                store.update(s.workspaceId, (x) => {
+                  for (const item of x.workers)
+                    if (item.workspaceId === wid) item.workspaceArchived = true;
+                });
+              } catch (e) {
+                const msg = String((e as Error)?.message ?? e);
+                if (/not found|already archived|404/i.test(msg)) {
+                  store.update(s.workspaceId, (x) => {
+                    for (const item of x.workers)
+                      if (item.workspaceId === wid) item.workspaceArchived = true;
+                  });
+                } else {
+                  console.warn("Control Tower worker workspace archive", wid, e);
+                }
+              }
             }
           }
           // Delegated / research child session fallback: archive sessions spawned by a tower member

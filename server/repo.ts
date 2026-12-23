@@ -265,12 +265,30 @@ export async function removeReviewCheckout(root: string, dir: string) {
   await git(root, ["worktree", "prune"]);
 }
 
-/** How much a delivered commit changed since its branch left the default branch. */
-export async function changeSize(worktree: string, head: string) {
+/**
+ * How much a delivered commit changed: against `startCommit` when given (the Worker's own
+ * delta on a shared integration branch), otherwise against where the branch left the default branch.
+ */
+export async function changeSize(
+  worktree: string,
+  head: string,
+  startCommit?: string | null,
+) {
   try {
-    const remote = await defaultRemoteBranch(worktree);
-    if (!remote || !head) return null;
-    const base = await git(worktree, ["merge-base", head, remote]);
+    if (!head) return null;
+    let base = "";
+    if (startCommit) {
+      const resolvedStart = await resolveCommit(worktree, startCommit);
+      if (resolvedStart) {
+        if (resolvedStart === head) return { files: 0, lines: 0 };
+        base = resolvedStart;
+      }
+    }
+    if (!base) {
+      const remote = await defaultRemoteBranch(worktree);
+      if (!remote) return null;
+      base = await git(worktree, ["merge-base", head, remote]);
+    }
     if (!base || base === head) return { files: 0, lines: 0 };
     const stat = await git(worktree, ["diff", "--shortstat", `${base}..${head}`]);
     const n = (re: RegExp) => Number(stat.match(re)?.[1] ?? 0);

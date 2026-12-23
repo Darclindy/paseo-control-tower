@@ -332,7 +332,9 @@ export function lockContract(
   c.lockedAtUtc = now;
   c.postFailRevision = afterFail;
   c.autoLocked = false;
-  // Re-locking is the user's review of a failing streak, so dispatch may resume.
+  // A newly locked revision starts with zero acceptance attempts on this version,
+  // and re-locking is the user's review of a failing streak so dispatch may resume.
+  c.attempts = 0;
   c.failStreak = 0;
   c.halted = false;
   // A new revision reopens a finished track.
@@ -695,22 +697,62 @@ export function deliverablesOf(c: Contract) {
   return (c.locked?.evidence ?? []).filter((e) => e.kind === "deliverable");
 }
 
+export function requiredDeliverablesOf(
+  c: Contract,
+  assigned?: readonly string[],
+) {
+  const all = deliverablesOf(c);
+  if (!assigned?.length) return all;
+  const set = new Set(assigned);
+  return all.filter((e) => set.has(e.id));
+}
+
+export function isPartialDeliverableSlice(
+  c: Contract,
+  assigned?: readonly string[],
+) {
+  if (!assigned?.length) return false;
+  const all = deliverablesOf(c);
+  if (!all.length) return false;
+  const set = new Set(assigned);
+  return all.some((e) => !set.has(e.id));
+}
+
+export function oversizedContractHint(f: ContractFields): string | null {
+  const deliverableCount = f.evidence.filter((e) => e.kind === "deliverable").length;
+  if (f.evidence.length <= 6 && deliverableCount <= 3) return null;
+  return `💡 提示：该契约包含 ${f.evidence.length} 条交付/验收项（产出 ${deliverableCount} 项），单契约过大容易导致多轮返工或子任务被迫部分交付；如可按独立模块或阶段拆分成 2~3 条小契约并行推进，建议先拆再推。`;
+}
+
 /**
  * The contract as a Worker sees it: what to build and what not to break. How the result
  * will be measured is left out, so the Worker builds the thing instead of chasing numbers.
  */
-export function workerContractText(c: Contract) {
+export function workerContractText(
+  c: Contract,
+  assignedDeliverables?: readonly string[],
+) {
   const f = c.locked;
   if (!f) return "";
-  const must = deliverablesOf(c);
+  const allMust = deliverablesOf(c);
+  const must = requiredDeliverablesOf(c, assignedDeliverables);
+  const scoped = isPartialDeliverableSlice(c, assignedDeliverables);
   const isStudy = f.kind === "study";
   return [
     `【任务契约 · ${c.track}${isStudy ? " · 探索证伪" : ""} · 第 ${c.revision} 版】`,
     `目标：${f.goal}`,
     `使用边界：${f.boundary}`,
     f.redLines.length ? "红线（不可触碰）：" + f.redLines.join("；") : "",
-    ...(must.length
-      ? ["必须交付的产出：", ...must.map((e) => `  - ${e.id}：${e.text}`)]
+    ...(allMust.length
+      ? [
+          scoped
+            ? `契约全量产出（本次工单仅需交付 ${must.map((e) => e.id).join("、")}，其余项由其他工单负责）：`
+            : "必须交付的产出：",
+          ...allMust.map(
+            (e) =>
+              `  - ${e.id}${scoped ? (must.some((m) => m.id === e.id) ? "［本单负责］" : "［其他工单］") : ""}：${e.text}`,
+          ),
+        ]
       : []),
     isStudy
       ? "契约模式为【探索证伪】：证实或推翻原假设都是满分交付。独立审查者只检验实验口径是否公平对称、是否零时间穿越/泄露、对照是否齐全、脚本是否可复跑，以及报告结论是否严格停在实测数据支撑的范围内——严禁为了“报喜”挑选有利口径、隐瞒不利结果或夸大结论（越界声称会触发 threatens=claim 直接导致验收不通过）。"
@@ -723,21 +765,29 @@ export function workerContractText(c: Contract) {
 /** The Worker's whole brief, written from the locked contract; the Chief adds a short pointer at most. */
 export function workerBrief(
   c: Contract,
-  o: { goal: string; note?: string; bases?: SharedBase[] },
+  o: {
+    goal: string;
+    note?: string;
+    bases?: SharedBase[];
+    assignedDeliverables?: readonly string[];
+  },
 ) {
-  const must = deliverablesOf(c);
+  const must = requiredDeliverablesOf(c, o.assignedDeliverables);
+  const scoped = isPartialDeliverableSlice(c, o.assignedDeliverables);
   const isStudy = c.locked?.kind === "study";
   return [
     `你是总控台派出的 Worker，负责轨道「${c.track}」：${o.goal}`,
     "",
-    workerContractText(c),
+    workerContractText(c, o.assignedDeliverables),
     ...basesText(o.bases, "worker"),
     "",
     "怎么做：",
     "1. 在你所在的工作目录里完成改动。交付物通常是提交到你自己分支上的一个或多个提交；如果上面的使用边界不允许改动受版本管理的文件，交付物就是你写在约定位置的文件，不需要提交。",
     "2. 做完后自己跑一遍能快速确认「没弄坏」的检查（如单元测试）即可；耗时长的评估留给审查者。",
     must.length
-      ? `3. 收工时调用 ct_close_worker，并在 delivered 里逐条写明上面每项产出落在哪里（${must.map((e) => e.id).join("、")}），缺一条都无法收工。`
+      ? scoped
+        ? `3. 收工时调用 ct_close_worker，并在 delivered 里写明本单负责的产出落在哪里（${must.map((e) => e.id).join("、")}）即可按 completed 正常收工，无需填写其他工单负责的产出项，也不要仅因未承担其他工单的项而填 partial。`
+        : `3. 收工时调用 ct_close_worker，并在 delivered 里逐条写明上面每项产出落在哪里（${must.map((e) => e.id).join("、")}），缺一条都无法收工。`
       : "3. 收工时调用 ct_close_worker 提交摘要。",
     isStudy
       ? "4. 需要触碰红线才能继续时，停下来在回复里说明，不要自行变通。若实验数据推翻了原假设，把可复跑脚本与如实证伪的报告作为正式产出完整交付（照常填好 delivered 收工送审，这会直接通过探索契约）；被外部条件卡住或只能完成一部分时，用 ct_close_worker 的 outcome（blocked / partial / invalidated）加 reason 如实收工。"
@@ -903,8 +953,7 @@ export function draftText(c: Contract) {
   const line = (e: ContractFields["evidence"][number]) =>
     `- ${mark(!had.has(e.text))}${e.id}：${e.text}${e.noopFails ? "（什么都不改时不成立）" : ""}`;
   const showKind = d.kind === "study" || Boolean(prev && prev.kind !== d.kind);
-  const deliverableCount = d.evidence.filter((e) => e.kind === "deliverable").length;
-  const oversized = d.evidence.length > 6 || deliverableCount > 3;
+  const oversizedHint = oversizedContractHint(d);
   return [
     `**契约草稿 · ${c.track}**${prev ? `（拟替换第 ${c.revision} 版，尚未生效）` : "（尚未生效）"}`,
     ...(showKind
@@ -939,12 +988,7 @@ export function draftText(c: Contract) {
       : ["- 未列"]),
     "",
     `**审查模型** ${mark((prev?.reviewer ?? "") !== d.reviewer)}${d.reviewer || "未指定（验收时由大管家选，或用设置里的默认审查模型）"}`,
-    ...(oversized
-      ? [
-          "",
-          `💡 提示：该契约包含 ${d.evidence.length} 条交付/验收项（产出 ${deliverableCount} 项），单契约过大容易导致多轮返工；如可按独立模块或阶段拆分成 2~3 条小契约并行推进，建议先拆再锁。`,
-        ]
-      : []),
+    ...(oversizedHint ? ["", oversizedHint] : []),
     "",
     "确认无误请输入 `/lock` 让它生效；要改哪里直接说。",
   ].join("\n");
@@ -997,6 +1041,8 @@ export function shouldAutoReview(
   if (!w.deliveredCommit) return false;
   const c = contractOf(s, w.track);
   if (!c?.locked || c.archivedAtUtc || c.halted) return false;
+  // Sub-deliverable workers escalate back to Chief for integration; whole-track deliveries auto-review.
+  if (isPartialDeliverableSlice(c, w.assignedDeliverables)) return false;
   // Do not double-dispatch if an active reviewer is already open on this track.
   if (s.reviewers.some((r) => r.track === w.track && !r.verdictId && !r.closedReason))
     return false;

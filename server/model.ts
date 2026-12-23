@@ -22,6 +22,7 @@ import {
   deliverablesOf,
   hasDisputedClaims,
   liveContracts,
+  requiredDeliverablesOf,
   workerContractText,
   lockContract,
   recordVerdict,
@@ -144,6 +145,24 @@ function resource(v: string, root: string) {
     .replace(/\/$/, "")
     .toLowerCase();
 }
+/**
+ * Maps a lease path inside a separate git worktree back onto the project root's logical path,
+ * so shared read-only bases and cross-worktree write-lease conflict checks cannot be bypassed
+ * merely by prefixing leases with `/path/to/worktrees/<slug>/...`.
+ */
+function leaseResource(v: string, worktree: string, root: string) {
+  const raw = resource(v, root);
+  if (!root || !worktree) return raw;
+  const wtKey = resource(worktree, root);
+  const rootKey = resource(root, "");
+  if (wtKey && rootKey && wtKey !== rootKey) {
+    if (raw === wtKey) return rootKey;
+    if (raw.startsWith(wtKey + "/")) {
+      return posix.join(rootKey, raw.slice(wtKey.length + 1));
+    }
+  }
+  return raw;
+}
 function overlaps(a: string, b: string) {
   return a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
 }
@@ -164,6 +183,17 @@ function baseResourceKey(location: string, root: string): string | null {
     return null;
   }
 }
+export function settleAutoLockContractRequest(s: State, force = false) {
+  if (
+    s.autoLock &&
+    s.contractRequest &&
+    s.contractRequest.draftedTurn !== undefined &&
+    !s.contracts.some((c) => c.draft) &&
+    (force || (s.chief?.turns ?? 0) > s.contractRequest.draftedTurn)
+  ) {
+    s.contractRequest = null;
+  }
+}
 export function apply(
   s: State,
   a: Action,
@@ -171,6 +201,8 @@ export function apply(
   meta?: {
     workerWorkspaceId?: string;
     workerStatus?: string | null;
+    workerStartCommit?: string | null;
+    assignedDeliverables?: string[];
     scheduleId?: string;
     scheduleRunId?: string;
     callerAgentId?: string;
@@ -210,30 +242,56 @@ export function apply(
       if (s.chief && (overdue(s.chief) || s.chief.agentId === d.agentId))
         throw Error("大管家身份或水位禁止派单");
       assertDispatchAllowed(s, d.track, cfg);
-      const keys = [d.worktree, ...d.leases].map((v) => resource(v, s.root));
-      if (keys.some((k) => !k || k === "." || k.split("/").includes("..")))
+      const trackContract = contractOf(s, d.track);
+      let normalizedAssigned: string[] | undefined;
+      if (meta?.assignedDeliverables?.length) {
+        const validDeliverables = trackContract
+          ? deliverablesOf(trackContract).map((e) => e.id)
+          : [];
+        const invalid = meta.assignedDeliverables.filter(
+          (id) => !validDeliverables.includes(id),
+        );
+        if (invalid.length)
+          throw Error(
+            `deliverables 包含无效或非产出项编号（${invalid.join("、")}）；该契约的有效产出项为：${validDeliverables.join("、") || "（无）"}`,
+          );
+        normalizedAssigned = [...new Set(meta.assignedDeliverables)];
+      }
+      const rawKeys = [d.worktree, ...d.leases].map((v) => resource(v, s.root));
+      if (rawKeys.some((k) => !k || k === "." || k.split("/").includes("..")))
         throw Error("资源名无效");
-      const leaseKeys = d.leases.map((v) => resource(stripGlob(v), s.root));
+      const logicalLeaseKeys = d.leases.map((v) =>
+        leaseResource(stripGlob(v), d.worktree, s.root),
+      );
+      const rawLeaseKeys = d.leases.map((v) => resource(stripGlob(v), s.root));
       for (const b of activeBases(s)) {
         const bKey = baseResourceKey(b.location, s.root);
-        if (bKey && leaseKeys.some((lk) => overlaps(lk, bKey)))
+        if (
+          bKey &&
+          (logicalLeaseKeys.some((lk) => overlaps(lk, bKey)) ||
+            rawLeaseKeys.some((rk) => overlaps(rk, bKey)))
+        )
           throw Error(
-            `共享只读基座保护：租约与生效中的共享基座「${b.baseId}」（${b.location}）重叠；基座仅供各轨道只读复用，确需更新请先归档该基座`,
+            `共享只读基座保护：租约与生效中的共享基座「${b.baseId}」（${b.location}）重叠；基座仅供各轨道只读复用，确需更新请先归档该基座，或将租约收窄到不覆盖基座的子目录/文件`,
           );
       }
+      const keys = [
+        resource(d.worktree, s.root),
+        ...d.leases.map((v) => leaseResource(stripGlob(v), d.worktree, s.root)),
+      ];
       const existingSelf = s.workers.find(
         (w) => w.status === "active" && w.agentId === d.agentId,
       );
       for (const w of s.workers.filter(
         (w) => w.status === "active" && w.agentId !== d.agentId,
       )) {
-        if (
-          [w.worktree, ...w.leases]
-            .map((v) => resource(v, s.root))
-            .some((k) => keys.some((other) => overlaps(k, other)))
-        )
+        const otherKeys = [
+          resource(w.worktree, s.root),
+          ...w.leases.map((v) => leaseResource(stripGlob(v), w.worktree, s.root)),
+        ];
+        if (otherKeys.some((k) => keys.some((other) => overlaps(k, other))))
           throw Error(
-            `Worker 或资源租约冲突：与在跑 Worker(${w.workerId}，租约：${w.leases.join(", ")}) 的目录或资源重叠`,
+            `Worker 或资源租约冲突：与在跑 Worker(${w.workerId}，租约：${w.leases.join(", ")}) 的目录或逻辑路径重叠`,
           );
       }
       if (existingSelf) {
@@ -241,6 +299,8 @@ export function apply(
         existingSelf.goal = d.goal;
         existingSelf.worktree = d.worktree;
         existingSelf.leases = d.leases;
+        if (normalizedAssigned)
+          existingSelf.assignedDeliverables = normalizedAssigned;
         if (meta?.workerWorkspaceId)
           existingSelf.workspaceId = meta.workerWorkspaceId;
         if (meta?.workerStatus)
@@ -251,6 +311,10 @@ export function apply(
         ...d,
         workerId: randomUUID(),
         workspaceId: meta?.workerWorkspaceId,
+        ...(meta?.workerStartCommit !== undefined
+          ? { startCommit: meta.workerStartCommit }
+          : {}),
+        ...(normalizedAssigned ? { assignedDeliverables: normalizedAssigned } : {}),
         status: "active",
         startedAtUtc: now,
         endedAtUtc: null,
@@ -258,13 +322,7 @@ export function apply(
         staleReason: null,
         lastObservedStatus: meta?.workerStatus ?? null,
       });
-      if (
-        s.autoLock &&
-        s.contractRequest &&
-        !s.contracts.some((c) => c.draft) &&
-        contractOf(s, d.track)?.autoLocked
-      )
-        s.contractRequest = null;
+      settleAutoLockContractRequest(s, false);
       return;
     }
     case "close_worker": {
@@ -286,10 +344,13 @@ export function apply(
           throw Error(
             `Worker 的工作目录还有 ${dirty} 处未提交改动（${w.worktree}）：交付物必须是一个提交。请先在该分支提交，再关闭；确属不需要保留的改动，可传 leaveUncommitted=true 并写明 reason（会在总控台留痕）。做不下去或前提被推翻时，用 outcome=blocked / partial / invalidated 加 reason 如实收工`,
           );
-        // A briefed Worker answers for the contract's deliverables, one by one: this is what
-        // catches an output that was planned and then quietly never landed.
+        // A briefed Worker answers for the contract's deliverables (or its assigned slice),
+        // one by one: this is what catches an output that was planned and then quietly never landed.
         const contract = liveContracts(s).find((c) => c.track === w.track);
-        const must = w.briefed && contract ? deliverablesOf(contract) : [];
+        const must =
+          w.briefed && contract
+            ? requiredDeliverablesOf(contract, w.assignedDeliverables)
+            : [];
         const missing = must.filter(
           (e) => !d.delivered?.some((x) => x.evidenceId === e.id),
         );
@@ -320,6 +381,9 @@ export function apply(
             dirty > 0 ? (d.reason ?? (gone ? "会话已结束，无法提交" : "")) : null,
           repoDirty: null,
         });
+        if (contractOf(s, w.track)?.autoLocked) {
+          settleAutoLockContractRequest(s, true);
+        }
         prune(s);
       }
       return;
@@ -330,6 +394,7 @@ export function apply(
     case "draft_contract": {
       const d = inputs.draft_contract.parse(a.data);
       const { track, note, ...fields } = d;
+      settleAutoLockContractRequest(s, false);
       // Everyday work needs no contract. A new track enters the contract process only when
       // the user asked for it; revising an existing contract is always the Chief's to draft.
       if (meta?.callerAgentId && !contractOf(s, track) && !s.contractRequest)
@@ -338,11 +403,15 @@ export function apply(
         );
       setDraft(s, track, fields, meta?.callerAgentId ?? "user", note ?? "");
       // With auto-lock on, the Chief's draft takes effect as if the user had typed /lock.
-      // Not after a failed verdict: changing what counts as success then stays the user's call.
+      // Keep contractRequest alive for the remainder of the Chief's current turn so it can
+      // interleave drafting and dispatching 2-3 parallel split contracts before the turn ends.
       const drafted = contractOf(s, track);
       if (s.autoLock && meta?.callerAgentId && drafted && drafted.failStreak === 0) {
         lockContract(s, track, now, "自动锁定");
         drafted.autoLocked = true;
+        if (s.contractRequest) {
+          s.contractRequest.draftedTurn ??= s.chief?.turns ?? 0;
+        }
       }
       return;
     }
@@ -1123,12 +1192,13 @@ export function instructions(
       "- 多条轨道需要共用同一份清洗底表、冻结评测靶场或基准产物时，调用 ct_manage_base 登记为【共享只读基座】：总控台会自动下发给所有 Worker 与独立审查者，并拦截覆盖该路径的写租约，避免各分支重复造轮子或口径漂移。",
       ...(s.autoLock
         ? [
-            "- 本项目已开启自动锁定：你用 ct_draft_contract 提交的契约立即生效，不需要等用户输入 /lock；把工具返回的契约全文原样贴给用户知悉后，直接派单。例外：验收未通过之后的修订仍需用户亲自 /lock。契约流程仍然只在用户输入 /contract 后启动。",
+            "- 本项目已开启自动锁定：你用 ct_draft_contract 提交的契约立即生效，不需要等用户输入 /lock；把工具返回的契约全文原样贴给用户知悉后，直接派单（同一轮内可连续起草并派发 2~3 条解耦小契约）。例外：验收未通过之后的修订仍需用户亲自 /lock。契约流程仍然只在用户输入 /contract 后启动。",
           ]
         : []),
-      "- 有锁定契约的轨道，用 ct_dispatch_worker 派单：任务书由总控台按契约生成，你只提供一句目标、要用的工作区和模型，以及至多 500 字的线索（去哪里看、可以复用什么），不要复述契约，也不要把验收度量告诉 Worker。Worker 正常收工后总控台会自动送独立审查，并在常规首次未通过时自动把审查原文交回原 Worker 修复（不打扰你）；仅当通过验收、遇阻/部分交付、触碰红线、或连续未通过超限时才唤醒你介入决策。如需手动派修复或手动送审，仍可调用 ct_dispatch_worker 与 ct_request_review。",
+      "- 有锁定契约的轨道，用 ct_dispatch_worker 派单：任务书由总控台按契约生成，你只提供一句目标、要用的工作区和模型，以及至多 500 字的线索（去哪里看、可以复用什么），不要复述契约，也不要把验收度量告诉 Worker；leases 请按具体修改的子目录/模块收窄（不要偷懒写整个 src）。若确需将同一契约分派给子模块工单，可传 deliverables: ['E1'] 指定其负责的子产出，让它按 completed 正常收工，严禁为了绕过产出校验在派单里要求 Worker 填“部分交付（partial）”。整轨产出齐备正常收工后总控台会自动送独立审查，并在常规首次未通过时自动把审查原文交回原 Worker 修复（不打扰你）；仅当通过验收、子产出待集成、遇阻/部分交付、触碰红线、或连续未通过超限时才唤醒你介入决策。如需手动派修复或手动送审，仍可调用 ct_dispatch_worker 与 ct_request_review。",
+      "- 严禁主动轮询盯梢：派单或送审后请立即结束当前回复轮次等待事件通知，严禁调用 sleep，也严禁循环调用 get_agent_activity、ct_get_status 或 git log 等待子任务完成。",
       "- 没有契约的日常派单由你自己写：写清目标、边界和怎样算完成即可，实现方式留给 Worker；你的技术判断写成「线索」而不是要求，不写「必须通过」「务必清零」这类话。Worker 报告做不到或发现你的前提有误，是有效交付。",
-      "- 派出的调研、只读核查、独立复核或临时子会话，在读完结果且不再需要追问后，顺手调用 archive_agent 归档，避免会话列表积压。",
+      "- 会话与工作区回收边界：由 ct_dispatch_worker 派出的契约 Worker 与独立审查者由总控台自动管理 24h 返工复用与归档，严禁你手动对它们调用 archive_agent（否则会破坏首轮返工复用并引发重复唤醒）；仅你自己临时创建的非契约调研/只读子会话，在读完结果且不再追问后顺手调用 archive_agent 归档。临时 Worktree 分支合入主干或废弃后，顺手调用 archive_workspace 回收工作区，避免工作区无限堆积。",
       "- 如果你判断某个日常需求其实风险高、范围大或难以回退（数据迁移、对外接口、删除数据、上线发布等），向用户说明理由并建议改用 /contract；可回退的部分照常推进，不可回退的操作等用户答复后再做。",
       "- 台账销账与哨兵提议：当用户在对话中已明确拍板采纳或忽略某条巡检洞见（insights）时，顺手调用 ct_decide_insight 更新状态以免收件箱堆积；若环境/路径变更导致哨兵（sentinels）命令过时报错，调用 ct_propose_sentinel 提交新命令与原因，交由用户在总控台收件箱一键批准重跑。",
       "- 流程由总控台强制，不必背规则：工具不允许时会直接拒绝并说明原因，照报错处理即可。",
@@ -1174,7 +1244,7 @@ export function instructions(
       "- 做不下去不必硬做：被外部条件卡住、只能完成一部分、或者证据推翻了任务的前提，都可以用 ct_close_worker 的 outcome（blocked / partial / invalidated）加 reason 如实收工，这是有效交付。",
       ...liveContracts(s)
         .filter((x) => x.track === worker.track && x.locked)
-        .map(workerContractText),
+        .map((x) => workerContractText(x, worker.assignedDeliverables)),
       ...basesText(s.bases, "worker"),
       "- Worker 汇报格式：Header 用 1–3 行写清状态、关键产物路径、核心验证或反证；Body 自由表达洞察，长日志写入磁盘产物。（若派单明确要求严格 JSON 等结构化格式，以派单要求为准。）",
     ].join("\n");

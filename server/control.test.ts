@@ -2576,16 +2576,21 @@ test("auto-lock makes the Chief's draft binding at once, except after a failed v
   draft();
   const c = s.contracts[0];
   assert.deepEqual([Boolean(c.locked), c.draft, c.revision, c.autoLocked], [true, null, 1, true]);
-  // In autoLock mode, contractRequest stays open so the Chief can split into parallel small contracts,
-  // then closes as soon as the first Worker is registered on an auto-locked track.
-  draft({ track: "t-split" });
-  assert.equal(s.contracts.length, 2);
+  // In autoLock mode, contractRequest stays open throughout the Chief's drafting turn even when
+  // Chief interleaves drafting and dispatching parallel split contracts, then closes on the next turn.
   act(s, {
     op: "register_worker",
     data: { agentId: "w-auto", track: "t", goal: "落地", worktree: "wt/t", leases: ["src/t.ts"] },
   });
-  assert.equal(s.contractRequest, null);
+  draft({ track: "t-split" });
+  assert.equal(s.contracts.length, 2);
+  act(s, {
+    op: "register_worker",
+    data: { agentId: "w-split", track: "t-split", goal: "并行落地", worktree: "wt/t-split", leases: ["src/split.ts"] },
+  });
+  s.chief!.turns += 1;
   assert.throws(() => draft({ track: "t-late" }), /契约流程只由用户发起/);
+  assert.equal(s.contractRequest, null);
   assert.match(instructions(s, s.chief!.agentId), /已开启自动锁定[\s\S]*验收未通过之后的修订仍需用户亲自/);
   // A revision before any failure also takes effect; the old version stays in the history.
   draft({ goal: "让排序更贴近真实热度（含长尾）" });
@@ -5405,4 +5410,477 @@ test("background scan auto-archives settled workers, closed delegated sessions, 
   await flush();
   assert.ok(archivedAgents.includes("w-contract-1"), "superseded briefed worker archived");
   assert.ok(!archivedAgents.includes("w-contract-2"), "active worker never archived");
+});
+
+test("session pathology fixes: interleaved autoLock split, cross-provider auto-review fallback & visible error, worktree lease rebasing, scoped deliverables, incremental changeSize, queue-full breaker, re-archive & merged worktree cleanup", async (t) => {
+  // 1. Worktree-prefixed absolute leases cannot bypass shared read-only bases or sibling worktree conflicts,
+  //    while disjoint sub-module leases in separate worktrees run in parallel.
+  const s = chief();
+  s.root = "/repo/quant";
+  act(s, {
+    op: "manage_base",
+    data: {
+      action: "set",
+      baseId: "feed-v1",
+      title: "冻结行情基座",
+      location: "src/shadow/input/testnet",
+      usage: "只读复用",
+    },
+  });
+  // Broad worktree lease `/worktrees/exec/src` overlaps `src/shadow/input/testnet` once rebased onto `/repo/quant`!
+  assert.throws(
+    () =>
+      act(s, {
+        op: "register_worker",
+        data: {
+          agentId: "w-broad",
+          track: "exec",
+          goal: "偷懒锁整个 src",
+          worktree: "/worktrees/exec",
+          leases: ["/worktrees/exec/src"],
+        },
+      }),
+    /共享只读基座保护/,
+  );
+  // Narrow lease outside base succeeds; second worktree trying the same module conflicts; disjoint module succeeds!
+  act(s, {
+    op: "register_worker",
+    data: {
+      agentId: "w-exec",
+      track: "exec",
+      goal: "执行器",
+      worktree: "/worktrees/exec",
+      leases: ["/worktrees/exec/src/bin/exec"],
+    },
+  });
+  assert.throws(
+    () =>
+      act(s, {
+        op: "register_worker",
+        data: {
+          agentId: "w-dup",
+          track: "exec",
+          goal: "同模块冲突",
+          worktree: "/worktrees/dup",
+          leases: ["/worktrees/dup/src/bin/exec/main.rs"],
+        },
+      }),
+    /租约冲突/,
+  );
+  act(s, {
+    op: "register_worker",
+    data: {
+      agentId: "w-ledger",
+      track: "exec",
+      goal: "独立账本模块",
+      worktree: "/worktrees/ledger",
+      leases: ["/worktrees/ledger/src/testnet_ledger.rs"],
+    },
+  });
+  assert.equal(s.workers.filter((w) => w.status === "active").length, 2);
+
+  // 2. lockContract resets attempts=0 on a newly locked revision; Chief prompt explicitly bans sleep/polling and manual contract worker archiving.
+  act(s, {
+    op: "edit_contract",
+    track: "rev-reset",
+    fields: {
+      goal: "v1",
+      boundary: "src/**",
+      redLines: [],
+      evidence: [{ id: "E1", text: "m1", kind: "measure", noopFails: true }],
+    },
+  });
+  act(s, { op: "lock_contract", track: "rev-reset" });
+  const revC = s.contracts.find((c) => c.track === "rev-reset")!;
+  revC.attempts = 3;
+  act(s, {
+    op: "edit_contract",
+    track: "rev-reset",
+    fields: {
+      goal: "v2",
+      boundary: "src/**",
+      redLines: [],
+      evidence: [{ id: "E1", text: "m2", kind: "measure", noopFails: true }],
+    },
+  });
+  act(s, { op: "lock_contract", track: "rev-reset" });
+  assert.equal(revC.revision, 2);
+  assert.equal(revC.attempts, 0);
+  assert.match(instructions(s, s.chief!.agentId), /严禁调用 sleep/);
+  assert.match(instructions(s, s.chief!.agentId), /严禁你手动对它们调用 archive_agent/);
+
+  // 3. Incremental changeSize measures startCommit..head instead of cumulative branch diff.
+  const gitRoot = mkdtempSync(join(tmpdir(), "ct-inc-size-"));
+  t.after(() => rmSync(gitRoot, { recursive: true, force: true }));
+  const g = (cwd: string, ...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+      cwd,
+      encoding: "utf8",
+    }).trim();
+  g(gitRoot, "init", "-q", "-b", "main");
+  writeFileSync(join(gitRoot, "base.txt"), "base\n");
+  g(gitRoot, "add", ".");
+  g(gitRoot, "commit", "-q", "-m", "init");
+  const mainSha = g(gitRoot, "rev-parse", "HEAD");
+  g(gitRoot, "update-ref", "refs/remotes/origin/main", mainSha);
+
+  const wtMerged = join(gitRoot, "..", "wt-merged-" + Date.now());
+  const wtBaseRef = join(gitRoot, "..", "wt-baseref-" + Date.now());
+  t.after(() => {
+    rmSync(wtMerged, { recursive: true, force: true });
+    rmSync(wtBaseRef, { recursive: true, force: true });
+  });
+  g(gitRoot, "worktree", "add", "-q", "-b", "feat/big", wtMerged, "main");
+  for (let i = 0; i < 6; i++) {
+    writeFileSync(join(wtMerged, `f${i}.txt`), `line1\nline2\n`);
+  }
+  g(wtMerged, "add", ".");
+  g(wtMerged, "commit", "-q", "-m", "big prior batch");
+  const priorHead = g(wtMerged, "rev-parse", "HEAD");
+  writeFileSync(join(wtMerged, "small.txt"), "one-liner\n");
+  g(wtMerged, "add", ".");
+  g(wtMerged, "commit", "-q", "-m", "tiny worker delta");
+  const newHead = g(wtMerged, "rev-parse", "HEAD");
+  assert.deepEqual(await changeSize(wtMerged, newHead), { files: 7, lines: 13 });
+  assert.deepEqual(await changeSize(wtMerged, newHead, priorHead), { files: 1, lines: 1 });
+
+  g(gitRoot, "worktree", "add", "-q", "-b", "feat/baseref", wtBaseRef, "main");
+  // Fast-forward main to include wtMerged's commit so wtMerged is merged while wtBaseRef is referenced by a base.
+  g(gitRoot, "merge", "--ff-only", "feat/big");
+  g(gitRoot, "update-ref", "refs/remotes/origin/main", g(gitRoot, "rev-parse", "HEAD"));
+
+  // 4. Full server integration: interleaved autoLock draft+dispatch, scoped deliverables,
+  //    cross-provider auto-review via providers.snapshot, visible auto-review error fallback,
+  //    queue-full breaker, peer-unarchived worker re-archive, and merged worktree workspace cleanup.
+  t.mock.timers.enable({ apis: ["setInterval", "Date"] });
+  const home = mkdtempSync(join(tmpdir(), "ct-fixes-srv-"));
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  let snapshotProviders = [
+    {
+      provider: "codex",
+      status: "ready",
+      enabled: true,
+      models: [{ id: "gpt-6.3-astra", isDefault: true, isSelectable: true }],
+    },
+    {
+      provider: "antigravity",
+      status: "ready",
+      enabled: true,
+      models: [{ id: "gemini-3.1-pro", isDefault: true, isSelectable: true }],
+    },
+  ];
+  const hooks = new Map<string, Function>(),
+    handlers = new Map<string, Function>();
+  const notifications: { title: string; body?: string; key?: string }[] = [];
+  const stop = contribute({
+    registerSettings: () => ({
+      read: async () => ({
+        status: "ready",
+        values: {
+          ...cfg,
+          reviewerProviderMustDiffer: true,
+          // Clashes with codex workers! Auto-review must fall back to antigravity from snapshot.
+          reviewerProvider: "codex/gpt-6.3-astra",
+        },
+      }),
+    }),
+    addHook: (name: string, fn: Function) => hooks.set(name, fn),
+    handle: (contract: { name: string }, fn: Function) =>
+      handlers.set(contract.name, fn),
+    notifications: {
+      send: async (n: { title: string; body?: string; key?: string }) => {
+        notifications.push(n);
+      },
+    },
+  } as unknown as PluginServerContext);
+  t.after(stop);
+
+  const agentProviders: Record<string, string> = { chief: "codex/gpt-6.3-astra" };
+  const agentStatuses: Record<string, string> = { chief: "idle" };
+  const archivedAgents = new Set<string>();
+  const archivedWorkspaces = new Set<string>();
+  const sentToChief: string[] = [];
+  let chiefQueueFull = false;
+  const wsDirs: Record<string, string> = {
+    "wks-main": gitRoot,
+    "wks-merged": wtMerged,
+    "wks-baseref": wtBaseRef,
+  };
+
+  const ctx = {
+    paseo: {
+      providers: {
+        snapshot: async () => ({ entries: snapshotProviders }),
+      },
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              provider: agentProviders[id] ?? "codex/gpt-6.3-astra",
+              status: agentStatuses[id] ?? "idle",
+              archivedAt: archivedAgents.has(id) ? new Date().toISOString() : null,
+              cwd: gitRoot,
+            },
+          }),
+          workspaceId: "wks-main",
+          get archivedAt() {
+            return archivedAgents.has(id) ? new Date().toISOString() : null;
+          },
+          archive: async () => {
+            archivedAgents.add(id);
+            return { archivedAt: new Date().toISOString() };
+          },
+          send: async (text: string) => {
+            if (id === "chief") {
+              if (chiefQueueFull) {
+                throw Error("Agent chief already has 100 queued messages");
+              }
+              sentToChief.push(text);
+            }
+          },
+          reload: async () => null,
+          timeline: {
+            refetch: async () => ({ entries: [] }),
+            append: async () => ({ seq: 1, epoch: "e" }),
+          },
+        }),
+      },
+      workspaces: {
+        create: async ({ title }: { title: string }) => {
+          const id = "wks-rev-" + archivedWorkspaces.size;
+          return {
+            id,
+            agents: {
+              create: async ({ agentId, config }: { agentId: string; config: { provider: string } }) => {
+                agentProviders[agentId] = config.provider;
+                return { id: agentId, send: async () => {} };
+              },
+            },
+          };
+        },
+        archive: async (wid: string) => {
+          archivedWorkspaces.add(wid);
+        },
+        ref: (wid: string) => ({
+          refresh: async () => ({
+            projectId: "prj-fixes",
+            projectRootPath: gitRoot,
+            workspaceDirectory: wsDirs[wid] ?? gitRoot,
+          }),
+          agents: {
+            create: async ({ agentId, config }: { agentId: string; config: { provider: string } }) => {
+              agentProviders[agentId] = config.provider;
+              agentStatuses[agentId] = "running";
+              return { id: agentId, send: async () => {} };
+            },
+          },
+        }),
+      },
+    },
+  };
+
+  const rpc = (action: unknown, workspaceId = "wks-main") =>
+    handlers.get("tower.control")!(
+      { workspaceId, action: actionSchema.parse(action) },
+      ctx,
+    );
+
+  await rpc({ op: "crown", agentId: "chief", label: "Chief" });
+  await rpc({ op: "set_auto_lock", on: true });
+  await rpc({ op: "start_contract", requirement: "拆两条小契约并行推进并测试自动审查" });
+
+  const chiefOpen = await hooks.get("agent.open.before")!(
+    { request: { workspaceId: "wks-main", agentId: "chief", purpose: "interactive", tools: [] } },
+    ctx,
+  );
+  const invoke = (name: string, agentId: string, workspaceId: string, data: unknown) =>
+    chiefOpen.tools
+      .find((tool: { name: string }) => tool.name === name)
+      .execute(data, { ...ctx, agent: { id: agentId, workspaceId } });
+
+  await hooks.get("agent.turn.before")!(
+    { agent: { id: "chief", workspaceId: "wks-main" }, turnId: "turn-1" },
+    ctx,
+  );
+
+  // Draft track-1 (with 4 deliverables -> autoLock reply STILL surfaces oversized hint!) + dispatch sub-worker for E1 only!
+  const draft1Res = await invoke("ct_draft_contract", "chief", "wks-main", {
+    track: "track-1",
+    goal: "实现行情与账本",
+    boundary: "src/**",
+    redLines: ["不碰实盘"],
+    evidence: [
+      { id: "E1", text: "交付行情模块", kind: "deliverable" },
+      { id: "E2", text: "交付账本模块", kind: "deliverable" },
+      { id: "E3", text: "交付恢复模块", kind: "deliverable" },
+      { id: "E4", text: "交付配置", kind: "deliverable" },
+      { id: "E5", text: "独立核验一致", kind: "measure", noopFails: true },
+    ],
+  });
+  assert.match(draft1Res.text, /💡 提示：该契约包含 5 条交付\/验收项（产出 4 项）/);
+
+  await invoke("ct_dispatch_worker", "chief", "wks-main", {
+    track: "track-1",
+    workspaceId: "wks-merged",
+    provider: "codex/gpt-6.3-astra",
+    goal: "仅实现 E1 行情子模块",
+    leases: [join(wtMerged, "src/feed")],
+    deliverables: ["E1"],
+  });
+
+  // Interleaved second draft in the SAME Chief turn succeeds despite dispatch_worker on track-1!
+  await invoke("ct_draft_contract", "chief", "wks-main", {
+    track: "track-2",
+    goal: "实现独立对账",
+    boundary: "src/reconcile/**",
+    redLines: ["只读"],
+    evidence: [
+      { id: "E1", text: "交付对账模块", kind: "deliverable" },
+      { id: "E2", text: "独立复算零误差", kind: "measure", noopFails: true },
+    ],
+  });
+  await invoke("ct_dispatch_worker", "chief", "wks-main", {
+    track: "track-2",
+    workspaceId: "wks-baseref",
+    provider: "codex/gpt-6.3-astra",
+    goal: "完成全部对账模块",
+    leases: [join(wtBaseRef, "src/reconcile")],
+  });
+
+  // Ending Chief's turn settles contractRequest so later unprompted drafts are rejected.
+  await hooks.get("agent.turn.after")!(
+    { agent: { id: "chief", workspaceId: "wks-main" }, turnId: "turn-1" },
+    ctx,
+  );
+  await assert.rejects(
+    invoke("ct_draft_contract", "chief", "wks-main", {
+      track: "track-3",
+      goal: "未授权新契约",
+      boundary: "src/**",
+      redLines: [],
+      evidence: [{ id: "E1", text: "ok", kind: "measure", noopFails: true }],
+    }),
+    /契约流程只由用户发起/,
+  );
+
+  // Scoped sub-worker on track-1 closes cleanly as `completed` supplying ONLY E1 (does NOT trigger premature auto-review).
+  let board = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  const w1 = board.workers.find((w) => w.track === "track-1")!;
+  await invoke("ct_close_worker", w1.agentId, "wks-merged", {
+    workerId: w1.workerId,
+    summary: "E1 子模块完成",
+    delivered: [{ evidenceId: "E1", where: "src/feed/mod.rs" }],
+  });
+  board = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  assert.equal(board.reviewers.length, 0, "partial deliverable slice escalates to Chief instead of premature review");
+  assert.match(sentToChief.at(-1)!, /本单负责子产出：E1/);
+
+  // Full-track worker on track-2 closes as `completed`: auto-review bypasses clashing codex default and picks antigravity!
+  const w2 = board.workers.find((w) => w.track === "track-2")!;
+  await invoke("ct_close_worker", w2.agentId, "wks-baseref", {
+    workerId: w2.workerId,
+    summary: "对账模块全部完成",
+    delivered: [{ evidenceId: "E1", where: "src/reconcile/mod.rs" }],
+  });
+  board = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  assert.equal(board.reviewers.length, 1);
+  assert.equal(board.reviewers[0].provider, "antigravity/gemini-3.1-pro");
+
+  // If NO cross-family provider is available in snapshot, auto-review failure is surfaced explicitly to Chief!
+  snapshotProviders = [snapshotProviders[0]]; // only codex left
+  // Mark existing reviewer dead so another worker close on track-2 attempts auto-review again.
+  await invoke("ct_manage_base", "chief", "wks-main", {
+    action: "set",
+    baseId: "keep-wt-baseref",
+    title: "指向 wtBaseRef 的共享基座",
+    location: join(wtBaseRef, "fixtures"),
+    usage: "保护该 worktree 不被自动归档",
+  });
+  await rpc({ op: "archive_contract", track: "track-1" });
+  await rpc({ op: "start_contract", requirement: "单模型下测试自动送审报错可见性" });
+  await invoke("ct_draft_contract", "chief", "wks-main", {
+    track: "track-no-cross",
+    goal: "测试无异源模型",
+    boundary: "src/nocross/**",
+    redLines: [],
+    evidence: [
+      { id: "E1", text: "交付代码", kind: "deliverable" },
+      { id: "E2", text: "核验通过", kind: "measure", noopFails: true },
+    ],
+  });
+  await invoke("ct_dispatch_worker", "chief", "wks-main", {
+    track: "track-no-cross",
+    workspaceId: "wks-baseref",
+    provider: "codex/gpt-6.3-astra",
+    goal: "在 worktree 交付",
+    leases: [join(wtBaseRef, "src/nocross2")],
+  });
+  board = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  const wNoCrossWt = board.workers.find(
+    (w) => w.track === "track-no-cross" && w.status === "active",
+  )!;
+  await invoke("ct_close_worker", wNoCrossWt.agentId, "wks-baseref", {
+    workerId: wNoCrossWt.workerId,
+    summary: "完成但无异源审查模型",
+    delivered: [{ evidenceId: "E1", where: "src/nocross2/mod.rs" }],
+  });
+  assert.match(sentToChief.at(-1)!, /⚠️ 自动送审未能启动[\s\S]*同一模型来源/);
+
+  // Queue-full circuit breaker: if Chief has 100 queued messages, closeNoticePending is dropped cleanly with 1 user alert.
+  chiefQueueFull = true;
+  await invoke("ct_dispatch_worker", "chief", "wks-main", {
+    track: "track-no-cross",
+    workspaceId: "wks-baseref",
+    provider: "codex/gpt-6.3-astra",
+    goal: "队列已满时收工",
+    leases: [join(wtBaseRef, "src/qfull")],
+  });
+  board = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  const wQFull = board.workers.find(
+    (w) => w.track === "track-no-cross" && w.status === "active",
+  )!;
+  await invoke("ct_close_worker", wQFull.agentId, "wks-baseref", {
+    workerId: wQFull.workerId,
+    summary: "队列满收工",
+    outcome: "partial",
+    reason: "仅做阶段验证不触发送审",
+  });
+  board = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  assert.equal(
+    board.workers.find((w) => w.workerId === wQFull.workerId)?.closeNoticePending,
+    undefined,
+  );
+  assert.ok(notifications.some((n) => /消息队列已满/.test(n.title)));
+  chiefQueueFull = false;
+
+  // Periodic scan:
+  // - Archives w1 (on archived track-1), then if a peer message unarchives w1, re-archives w1 on tick % 4 == 0!
+  // - Auto-archives `wks-merged` (clean, all workers closed & archived, merged/archived track),
+  //   while NEVER archiving `wks-baseref` (referenced by active base `keep-wt-baseref`).
+  agentStatuses[w1.agentId] = "closed";
+  const flush = async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 60));
+  };
+  for (let i = 0; i < 4; i++) {
+    t.mock.timers.tick(30_000);
+    await flush();
+  }
+  assert.ok(archivedAgents.has(w1.agentId), "w1 archived initially");
+  assert.ok(archivedWorkspaces.has("wks-merged"), "merged/archived clean worktree workspace auto-archived");
+  assert.ok(!archivedWorkspaces.has("wks-baseref"), "worktree referenced by active base preserved");
+
+  // Simulate peer `send_agent_prompt` unarchiving w1 after agentArchived was already true!
+  archivedAgents.delete(w1.agentId);
+  for (let i = 0; i < 4; i++) {
+    t.mock.timers.tick(30_000);
+    await flush();
+  }
+  assert.ok(archivedAgents.has(w1.agentId), "peer-unarchived closed worker self-heals back to archived");
 });

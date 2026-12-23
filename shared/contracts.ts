@@ -488,6 +488,7 @@ export const inputs = {
     workspaceId: str,
     provider: str,
     leases: z.array(str).min(1),
+    deliverables: z.array(str).min(1).max(20).optional(),
     note: z.string().trim().max(2000).optional(),
     modeId: z.string().trim().optional(),
   }),
@@ -819,7 +820,9 @@ export const stateSchema = z.object({
       idleNotified: z.boolean().optional(),
       closeNoticePending: z.boolean().optional(),
       deliveredCommit: z.string().nullable().optional(),
+      startCommit: z.string().nullable().optional(),
       briefed: z.boolean().optional(),
+      assignedDeliverables: z.array(str).optional(),
       outcome: z.enum(["completed", "partial", "blocked", "invalidated"]).optional(),
       delivered: z
         .array(z.object({ evidenceId: z.string(), where: z.string() }))
@@ -831,11 +834,16 @@ export const stateSchema = z.object({
       unreviewed: z.boolean().optional(),
       repoDirty: z.number().int().nullable().optional(),
       agentArchived: z.boolean().optional(),
+      workspaceArchived: z.boolean().optional(),
     }),
   ),
   contracts: z.array(contractSchema).default([]),
   contractRequest: z
-    .object({ requirement: z.string(), requestedAtUtc: str })
+    .object({
+      requirement: z.string(),
+      requestedAtUtc: str,
+      draftedTurn: z.number().int().nonnegative().optional(),
+    })
     .nullable()
     .default(null),
   reviewers: z
