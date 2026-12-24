@@ -44,7 +44,10 @@ import {
   dedupeFindings,
   fingerprint,
   isBlockingFinding,
+  isUnsupportedReviewerProvider,
   lockBlockers,
+  rankToolCapableProviders,
+  scopedWorkersSinceLastReview,
   shouldAutoFix,
   shouldAutoReview,
   worthWaking,
@@ -54,6 +57,7 @@ import {
   changeSize,
   inspectRepo,
   isCommitMerged,
+  isWorktreeIntegrated,
   remoteBaseRef,
   removeReviewCheckout,
   reviewCheckout,
@@ -4669,7 +4673,7 @@ test("sentinel failThreshold debounces transient blips, active dirty Worker supp
 });
 
 test("Worker running->idle waits one scan grace window under same Chief, while running->error wakes Chief immediately", async (t) => {
-  t.mock.timers.enable({ apis: ["setInterval", "Date"] });
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 1_700_000_000_000 });
   const home = mkdtempSync(join(tmpdir(), "ct-idle-grace-"));
   const previous = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
@@ -5191,7 +5195,7 @@ test("tower.pills streams compact scope summaries and deduplicates unrelated sta
 });
 
 test("background scan auto-archives settled workers, closed delegated sessions, and dead reviewers while preserving reusable briefed workers", async (t) => {
-  t.mock.timers.enable({ apis: ["setInterval", "Date"] });
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 1_700_000_000_000 });
   const home = mkdtempSync(join(tmpdir(), "ct-auto-archive-"));
   const previous = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
@@ -5552,7 +5556,7 @@ test("session pathology fixes: interleaved autoLock split, cross-provider auto-r
   // 4. Full server integration: interleaved autoLock draft+dispatch, scoped deliverables,
   //    cross-provider auto-review via providers.snapshot, visible auto-review error fallback,
   //    queue-full breaker, peer-unarchived worker re-archive, and merged worktree workspace cleanup.
-  t.mock.timers.enable({ apis: ["setInterval", "Date"] });
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 1_700_000_000_000 });
   const home = mkdtempSync(join(tmpdir(), "ct-fixes-srv-"));
   const previous = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
@@ -5883,4 +5887,718 @@ test("session pathology fixes: interleaved autoLock split, cross-provider auto-r
     await flush();
   }
   assert.ok(archivedAgents.has(w1.agentId), "peer-unarchived closed worker self-heals back to archived");
+});
+
+test("overnight follow-ups: opencode/pi filtering, RPC verdict seat linking & self-heal, sub-deliverable fission guardrail, integrated/aged-out worktree reclamation, per-track worktree cap, and main-chat denoising", async (t) => {
+  // 1. Provider capability helpers & pure governance checks
+  assert.equal(isUnsupportedReviewerProvider("opencode/logits/kimi-k3.1"), true);
+  assert.equal(isUnsupportedReviewerProvider("pi/default"), true);
+  assert.equal(isUnsupportedReviewerProvider("antigravity/gemini-3.1-pro"), false);
+  assert.equal(isUnsupportedReviewerProvider("codex/gpt-6.3-astra"), false);
+
+  const ranked = rankToolCapableProviders([
+    { provider: "opencode", modes: [{ id: "build" }] },
+    { provider: "pi", modes: [] },
+    { provider: "custom-llm", modes: [] },
+    { provider: "codex", modes: [{ id: "full-access" }] },
+    { provider: "antigravity", modes: [{ id: "full-access" }] },
+  ]);
+  assert.deepEqual(
+    ranked.map((r) => r.provider),
+    ["antigravity", "codex", "custom-llm"],
+  );
+
+  // Pure scoped sub-worker fission guardrail + reset across review / resume / lock + RPC verdict seat linking
+  const s = chief();
+  const cappedCfg = configSchema.parse({ maxScopedWorkersBeforeReview: 3, archiveOnPass: false });
+  assert.match(instructions(s, s.chief!.agentId), /对用户回复压到 1~2 句极简进度/);
+  act(s, {
+    op: "edit_contract",
+    track: "fission",
+    fields: {
+      goal: "防止微工单无限裂变",
+      boundary: "src/**",
+      redLines: [],
+      evidence: [
+        { id: "E1", text: "交付模块 A", kind: "deliverable" },
+        { id: "E2", text: "交付模块 B", kind: "deliverable" },
+        { id: "E3", text: "独立核验通过", kind: "measure", noopFails: true },
+      ],
+    },
+  });
+  act(s, { op: "lock_contract", track: "fission" });
+  for (let i = 1; i <= 3; i++) {
+    apply(
+      s,
+      {
+        op: "register_worker",
+        data: {
+          agentId: `sub-${i}`,
+          track: "fission",
+          goal: `子切片 ${i}`,
+          worktree: `/wt/${i}`,
+          leases: [`src/m${i}`],
+        },
+      },
+      cappedCfg,
+      { assignedDeliverables: ["E1"] },
+    );
+    const wid = s.workers.at(-1)!.workerId;
+    apply(
+      s,
+      {
+        op: "close_worker",
+        data: {
+          workerId: wid,
+          summary: "slice ok",
+          delivered: [{ evidenceId: "E1", where: `src/m${i}/mod.rs` }],
+        },
+      },
+      cappedCfg,
+    );
+  }
+  assert.equal(scopedWorkersSinceLastReview(s, "fission"), 3);
+  assert.throws(
+    () =>
+      apply(
+        s,
+        {
+          op: "register_worker",
+          data: {
+            agentId: "sub-4",
+            track: "fission",
+            goal: "第 4 个碎片子工单",
+            worktree: "/wt/4",
+            leases: ["src/m4"],
+          },
+        },
+        cappedCfg,
+        { assignedDeliverables: ["E1"] },
+      ),
+    /防裂变收敛护栏/,
+  );
+  // Whole-track integration worker (without partial deliverables) is still allowed when partial fission hits the cap!
+  apply(
+    s,
+    {
+      op: "register_worker",
+      data: {
+        agentId: "whole-1",
+        track: "fission",
+        goal: "整轨收拢集成",
+        worktree: "/wt/int",
+        leases: ["src/int"],
+      },
+    },
+    cappedCfg,
+  );
+  apply(
+    s,
+    {
+      op: "close_worker",
+      data: {
+        workerId: s.workers.at(-1)!.workerId,
+        summary: "all integrated",
+        delivered: [
+          { evidenceId: "E1", where: "src/m1" },
+          { evidenceId: "E2", where: "src/m2" },
+        ],
+      },
+    },
+    cappedCfg,
+  );
+  // Registering an independent reviewer resets the scoped sub-worker budget even within the same millisecond!
+  apply(
+    s,
+    {
+      op: "register_reviewer",
+      reviewer: {
+        agentId: "rev-rpc",
+        track: "fission",
+        provider: "antigravity/gemini-3.1-pro",
+        commit: "46d49e8c24a720a676f688ebdf7076c27617f13f",
+        noteLength: 0,
+        worktree: "/reviews/rev-rpc",
+        workspaceId: "wks-rev-rpc",
+      },
+    },
+    cappedCfg,
+  );
+  assert.equal(scopedWorkersSinceLastReview(s, "fission"), 0);
+
+  // Direct RPC verdict (`callerAgentId` absent) matching the open reviewer seat links `seat.verdictId` & inherits reviewer identity!
+  apply(
+    s,
+    {
+      op: "submit_verdict",
+      data: {
+        track: "fission",
+        commit: "46d49e8c24a7",
+        worktree: "/reviews/rev-rpc",
+        note: "submitted via direct tower.control RPC by rev-rpc",
+        criteria: [{ evidenceId: "E3", result: "fail", measured: "mismatch", baseline: "none" }],
+        redLinesBroken: [],
+        findings: [],
+        summary: "RPC fallback verdict",
+      },
+    },
+    cappedCfg,
+  );
+  const rpcSeat = s.reviewers.find((r) => r.agentId === "rev-rpc")!;
+  const rpcVerdict = s.verdicts.at(-1)!;
+  assert.equal(rpcSeat.verdictId, rpcVerdict.verdictId);
+  assert.equal(rpcVerdict.reviewerAgentId, "rev-rpc");
+  assert.equal(rpcVerdict.reviewerProvider, "antigravity/gemini-3.1-pro");
+
+  // 2. Git branch integration check (`isWorktreeIntegrated`) across non-main integration branches
+  const gitRoot = mkdtempSync(join(tmpdir(), "ct-wt-int-"));
+  const wtIntegrated = mkdtempSync(join(tmpdir(), "ct-wt-sub-"));
+  const wtAged = mkdtempSync(join(tmpdir(), "ct-wt-aged-"));
+  const wtFresh = mkdtempSync(join(tmpdir(), "ct-wt-fresh-"));
+  const wtLeaf = mkdtempSync(join(tmpdir(), "ct-wt-leaf-"));
+  const wtDirty = mkdtempSync(join(tmpdir(), "ct-wt-dirty-"));
+  rmSync(wtIntegrated, { recursive: true, force: true });
+  rmSync(wtAged, { recursive: true, force: true });
+  rmSync(wtFresh, { recursive: true, force: true });
+  rmSync(wtLeaf, { recursive: true, force: true });
+  rmSync(wtDirty, { recursive: true, force: true });
+  t.after(() => {
+    for (const dir of [gitRoot, wtIntegrated, wtAged, wtFresh, wtLeaf, wtDirty]) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  const g = (cwd: string, ...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+      cwd,
+      encoding: "utf8",
+    }).trim();
+  g(gitRoot, "init", "-q", "-b", "main");
+  writeFileSync(join(gitRoot, "base.txt"), "v0\n");
+  g(gitRoot, "add", ".");
+  g(gitRoot, "commit", "-q", "-m", "base");
+  g(gitRoot, "update-ref", "refs/remotes/origin/main", g(gitRoot, "rev-parse", "HEAD"));
+
+  g(gitRoot, "worktree", "add", "-q", "-b", "feat/sub-int", wtIntegrated, "main");
+  writeFileSync(join(wtIntegrated, "sub.txt"), "sub-work\n");
+  g(wtIntegrated, "add", ".");
+  g(wtIntegrated, "commit", "-q", "-m", "sub commit");
+  const subHead = g(wtIntegrated, "rev-parse", "HEAD");
+
+  g(gitRoot, "worktree", "add", "-q", "-b", "feat/aged-sub", wtAged, "feat/sub-int");
+  writeFileSync(join(wtAged, "aged.txt"), "aged-work\n");
+  g(wtAged, "add", ".");
+  g(wtAged, "commit", "-q", "-m", "aged commit");
+
+  // Create intermediate integration branch `feat/desk-integration` advancing beyond both sub branches (while `origin/main` stays at v0!)
+  g(gitRoot, "branch", "feat/desk-integration", "feat/aged-sub");
+
+  g(gitRoot, "worktree", "add", "-q", "-b", "feat/fresh-idle", wtFresh, "main");
+
+  g(gitRoot, "worktree", "add", "-q", "-b", "feat/unmerged-leaf", wtLeaf, "main");
+  writeFileSync(join(wtLeaf, "leaf.txt"), "unique unmerged work\n");
+  g(wtLeaf, "add", ".");
+  g(wtLeaf, "commit", "-q", "-m", "unique leaf commit");
+
+  g(gitRoot, "worktree", "add", "-q", "-b", "feat/dirty-sub", wtDirty, "feat/sub-int");
+  writeFileSync(join(wtDirty, "uncommitted.txt"), "dirty\n");
+
+  assert.equal(await isCommitMerged(gitRoot, subHead), false, "not yet merged into origin/main");
+  assert.equal(
+    await isWorktreeIntegrated(gitRoot, wtIntegrated, subHead),
+    true,
+    "reachable from feat/desk-integration -> safe to reclaim",
+  );
+  assert.equal(await isWorktreeIntegrated(gitRoot, wtAged), true);
+  assert.equal(
+    await isWorktreeIntegrated(gitRoot, wtLeaf),
+    false,
+    "unique unmerged leaf commit must NOT be treated as integrated",
+  );
+
+  // 3. Full server integration: provider filtering, per-track worktree cap, scoped fission warnings/cap,
+  //    denoised close notifications, orphan review seat self-healing, and integrated/aged-out worktree cleanup.
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 1_700_000_000_000 });
+  const home = mkdtempSync(join(tmpdir(), "ct-followup-srv-"));
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  // Exact live host provider order where opencode & pi appear before antigravity!
+  const snapshotProviders = [
+    {
+      provider: "codex",
+      status: "ready",
+      enabled: true,
+      modes: [{ id: "full-access", label: "Full Access" }],
+      models: [{ id: "gpt-6.3-astra", isDefault: true, isSelectable: true }],
+    },
+    {
+      provider: "opencode",
+      status: "ready",
+      enabled: true,
+      modes: [{ id: "build", label: "Build" }],
+      models: [{ id: "logits/moonshotai/kimi-k3.1-pro", isDefault: true, isSelectable: true }],
+    },
+    {
+      provider: "pi",
+      status: "ready",
+      enabled: true,
+      modes: [],
+      models: [{ id: "pi-fast", isDefault: true, isSelectable: true }],
+    },
+    {
+      provider: "antigravity",
+      status: "ready",
+      enabled: true,
+      modes: [{ id: "full-access", label: "Full Access" }],
+      models: [{ id: "gemini-3.1-pro", isDefault: true, isSelectable: true }],
+    },
+  ];
+
+  const hooks = new Map<string, Function>(),
+    handlers = new Map<string, Function>();
+  const stop = contribute({
+    registerSettings: () => ({
+      read: async () => ({
+        status: "ready",
+        values: {
+          ...cfg,
+          reviewerProviderMustDiffer: true,
+          reviewerProvider: "codex/gpt-6.3-astra",
+          maxScopedWorkersBeforeReview: 3,
+          maxOpenWorktreesPerTrack: 2,
+        },
+      }),
+    }),
+    addHook: (name: string, fn: Function) => hooks.set(name, fn),
+    handle: (contract: { name: string }, fn: Function) =>
+      handlers.set(contract.name, fn),
+    notifications: { send: async () => ({}) },
+  } as unknown as PluginServerContext);
+  t.after(stop);
+
+  const agentProviders: Record<string, string> = { chief: "codex/gpt-6.3-astra" };
+  const agentStatuses: Record<string, string> = { chief: "idle" };
+  const agentWorkspaces: Record<string, string> = { chief: "wks-main" };
+  const archivedAgents = new Set<string>();
+  const archivedWorkspaces = new Set<string>();
+  const sentToChief: string[] = [];
+  const wsDirs: Record<string, string> = {
+    "wks-main": gitRoot,
+    "wks-int": wtIntegrated,
+    "wks-aged": wtAged,
+    "wks-fresh": wtFresh,
+    "wks-leaf": wtLeaf,
+    "wks-dirty": wtDirty,
+  };
+  const nowStartMs = Date.now();
+
+  const ctx = {
+    paseo: {
+      providers: {
+        snapshot: async () => ({ entries: snapshotProviders }),
+      },
+      agents: {
+        list: async () => ({
+          requestId: "req-ag",
+          entries: Object.keys(agentStatuses)
+            .filter((id) => !archivedAgents.has(id) && agentStatuses[id] === "running")
+            .map((id) => ({
+              agent: {
+                id,
+                workspaceId: agentWorkspaces[id] ?? "wks-main",
+                status: agentStatuses[id],
+                archivedAt: null,
+              },
+            })),
+          pageInfo: { nextCursor: null, prevCursor: null, hasMore: false },
+        }),
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              provider: agentProviders[id] ?? "codex/gpt-6.3-astra",
+              status: agentStatuses[id] ?? "idle",
+              archivedAt: archivedAgents.has(id) ? new Date().toISOString() : null,
+              cwd: wsDirs[agentWorkspaces[id] ?? "wks-main"] ?? gitRoot,
+            },
+          }),
+          workspaceId: agentWorkspaces[id] ?? "wks-main",
+          get archivedAt() {
+            return archivedAgents.has(id) ? new Date().toISOString() : null;
+          },
+          archive: async () => {
+            archivedAgents.add(id);
+            return { archivedAt: new Date().toISOString() };
+          },
+          send: async (text: string) => {
+            if (id === "chief") sentToChief.push(text);
+          },
+          reload: async () => null,
+          timeline: {
+            refetch: async () => ({ entries: [] }),
+            append: async () => ({ seq: 1, epoch: "e" }),
+          },
+        }),
+      },
+      workspaces: {
+        list: async () => ({
+          requestId: "req-ws",
+          entries: [
+            {
+              id: "wks-main",
+              projectId: "prj-followup",
+              projectRootPath: gitRoot,
+              workspaceDirectory: gitRoot,
+              workspaceKind: "local_checkout",
+              status: "done",
+              activityAt: new Date(nowStartMs - 3600_000).toISOString(),
+            },
+            {
+              id: "wks-aged",
+              projectId: "prj-followup",
+              projectRootPath: gitRoot,
+              workspaceDirectory: wtAged,
+              workspaceKind: "worktree",
+              status: "done",
+              // Aged out > 1 hour ago, zero active agents, merged into feat/desk-integration -> reclaim!
+              activityAt: new Date(nowStartMs - 3600_000).toISOString(),
+            },
+            {
+              id: "wks-fresh",
+              projectId: "prj-followup",
+              projectRootPath: gitRoot,
+              workspaceDirectory: wtFresh,
+              workspaceKind: "worktree",
+              status: "done",
+              // Created right now (< 10m grace window) -> must NOT race Chief's next dispatch!
+              activityAt: new Date(Date.now()).toISOString(),
+            },
+          ].filter((w) => !archivedWorkspaces.has(w.id)),
+          pageInfo: { nextCursor: null, prevCursor: null, hasMore: false },
+        }),
+        create: async ({ source }: { source?: { path?: string } }) => {
+          const id = "wks-rev-" + Object.keys(wsDirs).length + "-" + archivedWorkspaces.size;
+          if (source?.path) wsDirs[id] = source.path;
+          return {
+            id,
+            agents: {
+              create: async ({ agentId, config }: { agentId: string; config: { provider: string } }) => {
+                agentProviders[agentId] = config.provider;
+                agentStatuses[agentId] = "running";
+                agentWorkspaces[agentId] = id;
+                return { id: agentId, send: async () => {} };
+              },
+            },
+          };
+        },
+        archive: async (wid: string) => {
+          archivedWorkspaces.add(wid);
+          return { requestId: "r", workspaceId: wid, archivedAt: new Date().toISOString(), error: null };
+        },
+        ref: (wid: string) => ({
+          refresh: async () =>
+            archivedWorkspaces.has(wid)
+              ? null
+              : {
+                  id: wid,
+                  projectId: "prj-followup",
+                  projectRootPath: gitRoot,
+                  workspaceDirectory: wsDirs[wid] ?? gitRoot,
+                  archivingAt: null,
+                },
+          agents: {
+            create: async ({ agentId, config }: { agentId: string; config: { provider: string } }) => {
+              agentProviders[agentId] = config.provider;
+              agentStatuses[agentId] = "running";
+              agentWorkspaces[agentId] = wid;
+              return { id: agentId, send: async () => {} };
+            },
+          },
+        }),
+      },
+    },
+  };
+
+  const rpc = (action: unknown, workspaceId = "wks-main") =>
+    handlers.get("tower.control")!(
+      { workspaceId, action: actionSchema.parse(action) },
+      ctx,
+    );
+
+  await rpc({ op: "crown", agentId: "chief", label: "Chief" });
+  await rpc({ op: "set_auto_lock", on: true });
+
+  // Advisor selection skips `opencode` and `pi` and chooses `antigravity/gemini-3.1-pro`!
+  const advRes = (await rpc({ op: "open_advisor", preset: "audit" })) as { agentId: string };
+  assert.equal(agentProviders[advRes.agentId], "antigravity/gemini-3.1-pro");
+
+  const chiefOpen = await hooks.get("agent.open.before")!(
+    { request: { workspaceId: "wks-main", agentId: "chief", purpose: "interactive", tools: [] } },
+    ctx,
+  );
+  const invoke = (name: string, agentId: string, workspaceId: string, data: unknown) =>
+    chiefOpen.tools
+      .find((tool: { name: string }) => tool.name === name)
+      .execute(data, { ...ctx, agent: { id: agentId, workspaceId } });
+
+  await rpc({ op: "start_contract", requirement: "验证防裂变、Worktree 上限与 Provider 过滤" });
+  await hooks.get("agent.turn.before")!(
+    { agent: { id: "chief", workspaceId: "wks-main" }, turnId: "t-fu-1" },
+    ctx,
+  );
+  await invoke("ct_draft_contract", "chief", "wks-main", {
+    track: "stg-track",
+    goal: "交付执行与对账",
+    boundary: "src/**",
+    redLines: ["不碰生产"],
+    evidence: [
+      { id: "E1", text: "交付执行器", kind: "deliverable" },
+      { id: "E2", text: "交付账本", kind: "deliverable" },
+      { id: "E3", text: "独立复算一致", kind: "measure", noopFails: true },
+    ],
+  });
+  await hooks.get("agent.turn.after")!(
+    { agent: { id: "chief", workspaceId: "wks-main" }, turnId: "t-fu-1" },
+    ctx,
+  );
+
+  // Explicit `ct_request_review` to `opencode` or `pi` is rejected with an actionable error!
+  await assert.rejects(
+    invoke("ct_request_review", "chief", "wks-main", {
+      track: "stg-track",
+      commit: subHead,
+      provider: "opencode/logits/moonshotai/kimi-k3.1-pro",
+    }),
+    /暂不支持注入总控台的 ct_submit_verdict/,
+  );
+
+  // Sub-worker 1 on `wks-int` (`deliverables: ["E1"]`)
+  await invoke("ct_dispatch_worker", "chief", "wks-main", {
+    track: "stg-track",
+    workspaceId: "wks-int",
+    provider: "codex/gpt-6.3-astra",
+    goal: "子切片 1",
+    leases: [join(wtIntegrated, "src/exec")],
+    deliverables: ["E1"],
+  });
+  let board = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  const sw1 = board.workers.at(-1)!;
+  agentStatuses[sw1.agentId] = "closed";
+  await invoke("ct_close_worker", sw1.agentId, "wks-int", {
+    workerId: sw1.workerId,
+    summary: "子切片 1 完成",
+    delivered: [{ evidenceId: "E1", where: "src/exec/mod.rs" }],
+  });
+  assert.match(sentToChief.at(-1)!, /💬 主对话降噪提示/);
+
+  // Sub-worker 2 on `wks-leaf` (`deliverables: ["E1"]`) -> hits soft warning threshold (2/3)!
+  const disp2 = await invoke("ct_dispatch_worker", "chief", "wks-main", {
+    track: "stg-track",
+    workspaceId: "wks-leaf",
+    provider: "codex/gpt-6.3-astra",
+    goal: "子切片 2",
+    leases: [join(wtLeaf, "src/exec2")],
+    deliverables: ["E1"],
+  });
+  assert.match(disp2.text, /⚠️ 子工单收敛提醒[\s\S]*2\/3/);
+  board = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  const sw2 = board.workers.at(-1)!;
+  agentStatuses[sw2.agentId] = "closed";
+  await invoke("ct_close_worker", sw2.agentId, "wks-leaf", {
+    workerId: sw2.workerId,
+    summary: "子切片 2 完成",
+    delivered: [{ evidenceId: "E1", where: "src/exec2/mod.rs" }],
+  });
+  assert.match(sentToChief.at(-1)!, /⚠️ 子工单收敛提醒[\s\S]*2\/3/);
+
+  // Attempting to open a 3rd dedicated worktree `wks-dirty` on `stg-track` hits `maxOpenWorktreesPerTrack: 2`!
+  await assert.rejects(
+    invoke("ct_dispatch_worker", "chief", "wks-main", {
+      track: "stg-track",
+      workspaceId: "wks-dirty",
+      provider: "codex/gpt-6.3-astra",
+      goal: "滥建第 3 个一次性 worktree",
+      leases: [join(wtDirty, "src/dirty")],
+      deliverables: ["E2"],
+    }),
+    /未归档的独立 Worktree 工作区（上限 2 个）[\s\S]*wks-int/,
+  );
+
+  // Reusing existing `wks-int` for sub-worker 3 (`deliverables: ["E2"]`) succeeds (3/3)!
+  await invoke("ct_dispatch_worker", "chief", "wks-main", {
+    track: "stg-track",
+    workspaceId: "wks-int",
+    provider: "codex/gpt-6.3-astra",
+    goal: "复用 wks-int 完成子切片 3",
+    leases: [join(wtIntegrated, "src/ledger")],
+    deliverables: ["E2"],
+  });
+  board = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  const sw3 = board.workers.at(-1)!;
+  agentStatuses[sw3.agentId] = "closed";
+  await invoke("ct_close_worker", sw3.agentId, "wks-int", {
+    workerId: sw3.workerId,
+    summary: "子切片 3 完成",
+    delivered: [{ evidenceId: "E2", where: "src/ledger/mod.rs" }],
+  });
+
+  // 4th partial-slice worker on `stg-track` without review is blocked by fission guardrail!
+  await assert.rejects(
+    invoke("ct_dispatch_worker", "chief", "wks-main", {
+      track: "stg-track",
+      workspaceId: "wks-int",
+      provider: "codex/gpt-6.3-astra",
+      goal: "继续拆第 4 个碎片子工单",
+      leases: [join(wtIntegrated, "src/more")],
+      deliverables: ["E2"],
+    }),
+    /防裂变收敛护栏/,
+  );
+
+  // Whole-track integration worker on `wks-main` succeeds, and on close auto-review skips `codex`, `opencode`, `pi` -> picks `antigravity`!
+  await invoke("ct_dispatch_worker", "chief", "wks-main", {
+    track: "stg-track",
+    workspaceId: "wks-main",
+    provider: "codex/gpt-6.3-astra",
+    goal: "整轨收拢送审",
+    leases: ["src/all"],
+  });
+  board = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  const wholeW = board.workers.at(-1)!;
+  // Wait: `wks-main` is project root so `worktreeDelivery` is null unless worker ran in a worktree; reuse `wks-int` for whole-track delivery!
+  agentStatuses[wholeW.agentId] = "closed";
+  await invoke("ct_close_worker", wholeW.agentId, "wks-main", {
+    workerId: wholeW.workerId,
+    summary: "主目录核对",
+    outcome: "partial",
+    reason: "切换到集成 worktree 提交整轨交付物",
+  });
+
+  await invoke("ct_dispatch_worker", "chief", "wks-main", {
+    track: "stg-track",
+    workspaceId: "wks-int",
+    provider: "codex/gpt-6.3-astra",
+    goal: "在 wks-int 完成整轨集成提交",
+    leases: [join(wtIntegrated, "src/all")],
+  });
+  board = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  const wholeWt = board.workers.at(-1)!;
+  agentStatuses[wholeWt.agentId] = "closed";
+  await invoke("ct_close_worker", wholeWt.agentId, "wks-int", {
+    workerId: wholeWt.workerId,
+    summary: "整轨全部产出已就绪",
+    delivered: [
+      { evidenceId: "E1", where: "src/exec/mod.rs" },
+      { evidenceId: "E2", where: "src/ledger/mod.rs" },
+    ],
+  });
+  board = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  assert.equal(board.reviewers.length, 1);
+  assert.equal(
+    board.reviewers[0].provider,
+    "antigravity/gemini-3.1-pro",
+    "auto-review must skip opencode & pi and pick antigravity",
+  );
+  // Settle the antigravity reviewer with a FAIL verdict (without triggering auto-fix: set active or close), or check orphan seat self-heal!
+  // Let's also inject a pre-existing unlinked legacy `opencode` reviewer seat + matching verdict (like `debdcbcd`) to verify `scan()` self-heal!
+  const orphanCheckoutDir = join(
+    home,
+    "plugin-data",
+    "paseo-control-tower-reviews",
+    "orphan-opencode-rev",
+  );
+  await reviewCheckout(gitRoot, subHead, orphanCheckoutDir);
+  agentProviders["orphan-opencode-rev"] = "opencode/logits/kimi";
+  agentStatuses["orphan-opencode-rev"] = "closed";
+  agentWorkspaces["orphan-opencode-rev"] = "wks-orphan-rev";
+
+  // Settle active antigravity reviewer seat so `wks-int` has no active reviewer blocking it, and inject legacy orphan seat+verdict into store
+  const storeDir = join(home, "plugin-data", "paseo-control-tower");
+  const testStore = new Store(storeDir);
+  const oldIso = new Date(Date.now() - 20 * 60_000).toISOString();
+  testStore.update("project:prj-followup", (st) => {
+    // Mark current antigravity reviewer closed/settled so wks-int is free to archive once all its workers archive
+    for (const r of st.reviewers) {
+      r.verdictId = "v-settled";
+      r.worktree = null;
+      r.tidied = true;
+    }
+    // Mark wholeWt past 24h reuse window (or superseded) so all workers on wks-int archive immediately
+    for (const w of st.workers) {
+      w.startedAtUtc = new Date(Date.now() - 25 * 3600_000).toISOString();
+      w.endedAtUtc = new Date(Date.now() - 25 * 3600_000).toISOString();
+    }
+    st.reviewers.push({
+      agentId: "orphan-opencode-rev",
+      track: "stg-track",
+      revision: 1,
+      provider: "opencode/logits/kimi",
+      commit: subHead,
+      noteLength: 0,
+      createdAtUtc: oldIso,
+      verdictId: null,
+      worktree: orphanCheckoutDir,
+      workspaceId: "wks-orphan-rev",
+      tidied: false,
+      previousVerdictId: null,
+      round: 1,
+    });
+    st.verdicts.push(
+      verdictSchema.parse({
+        verdictId: "v-orphan-rpc",
+        track: "stg-track",
+        revision: 1,
+        attempt: 1,
+        reviewerAgentId: null,
+        reviewerProvider: null,
+        subject: {
+          commit: subHead,
+          worktree: orphanCheckoutDir,
+          note: "actual session orphan-opencode-rev via direct RPC",
+        },
+        criteria: [{ evidenceId: "E3", result: "fail", measured: "x", baseline: "y" }],
+        overall: "FAIL",
+        reasons: ["E3 fail"],
+        submittedAtUtc: oldIso,
+      }),
+    );
+  });
+
+  const sentBeforeScan = sentToChief.length;
+  const flush = async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 80));
+  };
+  for (let i = 0; i < 5; i++) {
+    t.mock.timers.tick(30_000);
+    await flush();
+  }
+
+  const afterScan = ((await rpc({ op: "get_status", data: {} })) as { state: State }).state;
+  const healedSeat = afterScan.reviewers.find((r) => r.agentId === "orphan-opencode-rev")!;
+  assert.equal(healedSeat.verdictId, "v-orphan-rpc", "unlinked RPC verdict self-heals onto matching open seat");
+  assert.equal(healedSeat.tidied, true, "unsupported opencode review checkout tidied after 10m without waiting 24h");
+  assert.equal(existsSync(orphanCheckoutDir), false, "orphan review checkout removed from disk");
+  assert.ok(archivedWorkspaces.has("wks-orphan-rev"), "orphan review workspace archived");
+  assert.ok(
+    !sentToChief.slice(sentBeforeScan).some((m) => /独立审查者异常结束/.test(m)),
+    "reconciled RPC reviewer seat must NOT emit false dead-reviewer alert",
+  );
+
+  // Integrated & aged-out worktrees reclaimed; fresh (<10m), unmerged leaf, and dirty worktrees preserved!
+  assert.ok(
+    archivedWorkspaces.has("wks-int"),
+    "clean worktree integrated into feat/desk-integration auto-archived while contract is still open",
+  );
+  assert.ok(
+    archivedWorkspaces.has("wks-aged"),
+    "aged-out project worktree (>10m idle, integrated into another branch) auto-archived via workspaces.list",
+  );
+  assert.ok(!archivedWorkspaces.has("wks-fresh"), "freshly created (<10m) idle worktree protected from race");
+  assert.ok(!archivedWorkspaces.has("wks-leaf"), "worktree holding unique unmerged leaf commit preserved");
+  assert.ok(!archivedWorkspaces.has("wks-dirty"), "worktree with uncommitted files preserved");
 });

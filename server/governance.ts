@@ -255,6 +255,8 @@ function findOrCreate(s: State, track: string): Contract {
       attempts: 0,
       failStreak: 0,
       halted: false,
+      resumedAtUtc: null,
+      scopedResetAfterWorkerId: null,
       archivedAtUtc: null,
       history: [],
     };
@@ -337,6 +339,9 @@ export function lockContract(
   c.attempts = 0;
   c.failStreak = 0;
   c.halted = false;
+  c.resumedAtUtc = null;
+  c.scopedResetAfterWorkerId =
+    s.workers.filter((w) => w.track === track).at(-1)?.workerId ?? null;
   // A new revision reopens a finished track.
   c.archivedAtUtc = null;
   return c;
@@ -457,6 +462,43 @@ export function providerFamily(p: string | null | undefined) {
 }
 
 /**
+ * Providers whose runtime adapter does not expose dynamic plugin tools (`agent.open.before`
+ * `request.tools`, such as `ct_submit_verdict` or `ct_handoff_to_chief`) or unattended review modes.
+ */
+export const UNSUPPORTED_REVIEWER_FAMILIES = new Set(["opencode", "pi"]);
+export const PREFERRED_TOOL_FAMILIES = ["antigravity", "claude", "codex"] as const;
+
+export function isUnsupportedReviewerProvider(p: string | null | undefined): boolean {
+  return UNSUPPORTED_REVIEWER_FAMILIES.has(providerFamily(p));
+}
+
+export function rankToolCapableProviders<
+  T extends {
+    provider: string;
+    modes?: readonly { id: string; isUnattended?: boolean }[];
+  },
+>(entries: readonly T[]): T[] {
+  const score = (e: T) => {
+    const fam = providerFamily(e.provider);
+    const prefIdx = (PREFERRED_TOOL_FAMILIES as readonly string[]).indexOf(fam);
+    const preferred = prefIdx >= 0 ? 10 - prefIdx : 0;
+    const unattended = e.modes?.some(
+      (m) =>
+        m.isUnattended ||
+        m.id === "full-access" ||
+        m.id === "bypassPermissions",
+    )
+      ? 4
+      : 0;
+    return preferred + unattended;
+  };
+  return entries
+    .filter((e) => !isUnsupportedReviewerProvider(e.provider))
+    .slice()
+    .sort((a, b) => score(b) - score(a));
+}
+
+/**
  * The reviewer's whole brief, built from the locked contract. The Chief contributes
  * the commit and at most a short pointer; it cannot hand the reviewer a conclusion.
  */
@@ -559,6 +601,37 @@ export function recordVerdict(
   const c = contractOf(s, d.track);
   if (!c?.locked)
     throw Error(`轨道「${d.track}」没有已锁定的契约，无从判决`);
+  const commitMatch = (a: string | null | undefined, b: string | null | undefined) => {
+    const x = (a ?? "").trim().toLowerCase();
+    const y = (b ?? "").trim().toLowerCase();
+    if (!x || !y) return false;
+    return (
+      x === y ||
+      (x.length >= 7 && y.startsWith(x)) ||
+      (y.length >= 7 && x.startsWith(y))
+    );
+  };
+  const openTrackSeats = s.reviewers.filter(
+    (r) =>
+      r.track === d.track &&
+      r.revision === c.revision &&
+      !r.verdictId &&
+      !r.closedReason,
+  );
+  const directSeatMatch = !reviewer.agentId
+    ? openTrackSeats.find(
+        (r) =>
+          Boolean(d.worktree?.trim() && r.worktree === d.worktree.trim()) ||
+          Boolean(r.agentId && (d.note ?? "").includes(r.agentId)),
+      )
+    : undefined;
+  const inferredSeat = !reviewer.agentId
+    ? (directSeatMatch ??
+      openTrackSeats.find((r) => commitMatch(r.commit, d.commit)) ??
+      (openTrackSeats.length === 1 && !d.commit?.trim()
+        ? openTrackSeats[0]
+        : undefined))
+    : undefined;
   // Agents must have been dispatched by the plugin for this track; the user (no agent id) may record one by hand.
   const seat = reviewer.agentId
     ? (s.reviewers.find(
@@ -568,7 +641,7 @@ export function recordVerdict(
       s.reviewers.find(
         (r) => r.agentId === reviewer.agentId && r.track === d.track,
       ))
-    : undefined;
+    : inferredSeat;
   if (reviewer.agentId && !seat)
     throw Error(
       "只有总控台派出的审查者才能提交判决：请由大管家调用 ct_request_review 派出",
@@ -632,12 +705,13 @@ export function recordVerdict(
     track: d.track,
     revision: c.revision,
     attempt,
-    reviewerAgentId: reviewer.agentId,
-    reviewerProvider: reviewer.provider,
+    reviewerAgentId: reviewer.agentId ?? (directSeatMatch ? directSeatMatch.agentId : null),
+    reviewerProvider:
+      reviewer.provider ?? (directSeatMatch ? directSeatMatch.provider || null : null),
     subject: {
       // The seat knows which commit was dispatched; the reviewer need not repeat it.
       commit: d.commit?.trim() || seat?.commit || null,
-      worktree: d.worktree?.trim() || null,
+      worktree: d.worktree?.trim() || seat?.worktree || null,
       note: d.note ?? "",
     },
     criteria,
@@ -662,6 +736,7 @@ export function recordVerdict(
     c.failStreak = 0;
     if (cfg.archiveOnPass) c.archivedAtUtc = now;
   }
+  resetScopedWorkerBudget(s, d.track);
   return verdict;
 }
 
@@ -716,6 +791,58 @@ export function isPartialDeliverableSlice(
   if (!all.length) return false;
   const set = new Set(assigned);
   return all.some((e) => !set.has(e.id));
+}
+
+export function resetScopedWorkerBudget(s: State, track: string) {
+  const c = contractOf(s, track);
+  if (!c) return;
+  c.scopedResetAfterWorkerId =
+    s.workers.filter((w) => w.track === track).at(-1)?.workerId ?? null;
+}
+
+/**
+ * Counts partial-deliverable sub-workers dispatched on `track` since the latest contract lock,
+ * manual resume, reviewer dispatch, or recorded verdict on the current revision.
+ */
+export function scopedWorkersSinceLastReview(s: State, track: string): number {
+  const c = contractOf(s, track);
+  if (!c?.locked || c.archivedAtUtc) return 0;
+  if (c.scopedResetAfterWorkerId) {
+    const idx = s.workers.findIndex((w) => w.workerId === c.scopedResetAfterWorkerId);
+    if (idx >= 0) {
+      return s.workers
+        .slice(idx + 1)
+        .filter(
+          (w) =>
+            w.track === track &&
+            isPartialDeliverableSlice(c, w.assignedDeliverables),
+        ).length;
+    }
+  }
+  const ts = (iso: string | null | undefined) => {
+    const n = iso ? Date.parse(iso) : NaN;
+    return Number.isFinite(n) ? n : 0;
+  };
+  const lockMs = ts(c.lockedAtUtc);
+  let reviewOrResumeMs = ts(c.resumedAtUtc);
+  for (const r of s.reviewers) {
+    if (r.track === track && r.revision === c.revision) {
+      reviewOrResumeMs = Math.max(reviewOrResumeMs, ts(r.createdAtUtc));
+    }
+  }
+  for (const v of s.verdicts) {
+    if (v.track === track && v.revision === c.revision) {
+      reviewOrResumeMs = Math.max(reviewOrResumeMs, ts(v.submittedAtUtc));
+    }
+  }
+  return s.workers.filter((w) => {
+    if (w.track !== track || !isPartialDeliverableSlice(c, w.assignedDeliverables))
+      return false;
+    const started = ts(w.startedAtUtc);
+    return reviewOrResumeMs > lockMs
+      ? started > reviewOrResumeMs
+      : started >= lockMs;
+  }).length;
 }
 
 export function oversizedContractHint(f: ContractFields): string | null {

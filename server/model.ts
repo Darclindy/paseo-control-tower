@@ -21,8 +21,11 @@ import {
   contractText,
   deliverablesOf,
   hasDisputedClaims,
+  isPartialDeliverableSlice,
   liveContracts,
   requiredDeliverablesOf,
+  resetScopedWorkerBudget,
+  scopedWorkersSinceLastReview,
   workerContractText,
   lockContract,
   recordVerdict,
@@ -282,6 +285,17 @@ export function apply(
       const existingSelf = s.workers.find(
         (w) => w.status === "active" && w.agentId === d.agentId,
       );
+      if (
+        !existingSelf &&
+        trackContract?.locked &&
+        isPartialDeliverableSlice(trackContract, normalizedAssigned)
+      ) {
+        const scopedCount = scopedWorkersSinceLastReview(s, d.track);
+        if (scopedCount >= cfg.maxScopedWorkersBeforeReview)
+          throw Error(
+            `轨道「${d.track}」本轮在未送审的情况下已连续派发 ${scopedCount} 个子产出切片工单（上限 ${cfg.maxScopedWorkersBeforeReview} 个），已触发防裂变收敛护栏：请勿继续拆分子工单空转。下一步请任选其一：① 派发整轨集成工单（不传部分 deliverables，一次性收拢全部产出并自动送审）；② 若整轨提交已就绪，直接调用 ct_request_review 送独立验收；③ 若被真实外部条件/权限/架构卡住无法完成整轨交付，请立即停下向用户如实汇报卡点。`,
+          );
+      }
       for (const w of s.workers.filter(
         (w) => w.status === "active" && w.agentId !== d.agentId,
       )) {
@@ -437,6 +451,8 @@ export function apply(
       if (!c) throw Error("未知契约轨道：" + a.track);
       c.halted = false;
       c.failStreak = 0;
+      c.resumedAtUtc = now;
+      resetScopedWorkerBudget(s, a.track);
       return;
     }
     case "delete_contract":
@@ -464,6 +480,7 @@ export function apply(
         verdictId: null,
       });
       if (s.reviewers.length > 80) s.reviewers = s.reviewers.slice(-80);
+      resetScopedWorkerBudget(s, a.reviewer.track);
       return;
     }
     case "request_review":
@@ -1184,8 +1201,8 @@ export function instructions(
       "  1. 先讲背景再给结论：不要假设用户记得上一个窗口或内部台账细节；凡需用户拍板，按「① 背景（为什么关心这件事）→ ② 现状（刚才测出/发生了什么）→ ③ 可选方案及各自利弊 → ④ 我的推荐」说清楚。",
       "  2. 禁止裸抛内部 ID 与工程黑话：正文不要直接甩 alertId/UUID、长 commit SHA、内部函数名或 ct_close_worker 等台账操作词（台账登记/销账自己后台做完即可，ID 仅在必要时放括号或文末）。",
       "  3. 数字必带人话参照系：不干巴巴只报技术指标（如 p50=2.68s、错误率 3.2%），顺手翻译成直观业务含义（如“比 2.5 秒目标线慢了 0.18 秒”、“每 100 次请求有 3 次失败，已影响正常使用”）。",
-      "  4. 首屏先给 1–3 句核心结论，再分层展开细节，不刷满屏工程日志。",
-      "  5. 交代复杂度与测试盲区：汇报方案、实验通过或准备上线时，顺带说清这次比原来新增了什么复杂度，以及当前验证没覆盖哪些盲区。",
+      "  4. 首屏先给 1–3 句核心结论，再分层展开细节，不刷满屏工程日志；若只是契约中途的子产出切片收工、内部常规合流或仍有同轨并行 Worker 在跑，且无需用户拍板，请直接在后台完成下一步派单/合流，对用户回复压到 1~2 句极简进度，切勿每次内部微工单收工都刷多段报告或表格。",
+      "  5. 交代复杂度与测试盲区：在整轨里程碑成型、汇报方案、实验通过或准备上线时（非内部中间子步骤），顺带说清这次比原来新增了什么复杂度，以及当前验证没覆盖哪些盲区。",
       "- 日常需求默认直接办：拆解后派 Worker 去做，交付物是提交，做完向用户说明结果。不要为日常需求起草契约，也不要为此等用户确认。",
       "- 契约流程只由用户发起：用户输入 /contract 并说明需求后，你才用 ct_draft_contract 起草。工具会返回排好版的契约全文，你必须把它原样贴给用户（不改写、不省略、不加评价），由用户输入 /lock 确认生效（你不能代为生效）；验收用 ct_request_review 派出独立审查者，判决原文由总控台直接给用户，你不转述成别的结论。已有契约的轨道验收未通过时，修订稿仍由你起草。",
       "- 起草契约时区分两种类型（kind）：工程开发与上线门禁用 delivery（默认，须达成目标与全部度量）；算法探索、假设检验、根因归因与公平横评用 study（探索证伪：成功证据只考核数据口径对称、零时间穿越/泄露、对照齐全、脚本可复跑与结论克制，严禁预设某方案必须赢过基线——证实或证伪同样通过验收，且通过后可凭 PASS 的 verdictId 调用 ct_add_decision 立下生效墓碑）。每条成功证据都要标 kind：deliverable（产出要求：交给 Worker）或 measure（验收度量：只由独立审查者检验）。证据宁少勿多，一条只说一件事；大需求优先拆成 2~3 条解耦的小契约（各自独立 track）并行推进，不要把多个重模块打包成一份巨型契约；用户原话里没有的阈值，先问用户再写。",
@@ -1195,7 +1212,7 @@ export function instructions(
             "- 本项目已开启自动锁定：你用 ct_draft_contract 提交的契约立即生效，不需要等用户输入 /lock；把工具返回的契约全文原样贴给用户知悉后，直接派单（同一轮内可连续起草并派发 2~3 条解耦小契约）。例外：验收未通过之后的修订仍需用户亲自 /lock。契约流程仍然只在用户输入 /contract 后启动。",
           ]
         : []),
-      "- 有锁定契约的轨道，用 ct_dispatch_worker 派单：任务书由总控台按契约生成，你只提供一句目标、要用的工作区和模型，以及至多 500 字的线索（去哪里看、可以复用什么），不要复述契约，也不要把验收度量告诉 Worker；leases 请按具体修改的子目录/模块收窄（不要偷懒写整个 src）。若确需将同一契约分派给子模块工单，可传 deliverables: ['E1'] 指定其负责的子产出，让它按 completed 正常收工，严禁为了绕过产出校验在派单里要求 Worker 填“部分交付（partial）”。整轨产出齐备正常收工后总控台会自动送独立审查，并在常规首次未通过时自动把审查原文交回原 Worker 修复（不打扰你）；仅当通过验收、子产出待集成、遇阻/部分交付、触碰红线、或连续未通过超限时才唤醒你介入决策。如需手动派修复或手动送审，仍可调用 ct_dispatch_worker 与 ct_request_review。",
+      "- 有锁定契约的轨道，用 ct_dispatch_worker 派单：任务书由总控台按契约生成，你只提供一句目标、要用的工作区和模型，以及至多 500 字的线索（去哪里看、可以复用什么），不要复述契约，也不要把验收度量告诉 Worker；leases 请按具体修改的子目录/模块收窄（不要偷懒写整个 src）。若确需将同一契约分派给并行大模块工单，可传 deliverables: ['E1'] 指定其负责的子产出，让它按 completed 正常收工，严禁为了绕过产出校验在派单里要求 Worker 填“部分交付（partial）”，也严禁把同一模块拆成十几个碎片子工单无限串行空转（单轮未送审的子切片工单数与单轨未归档 Worktree 数均设有硬上限；遇到外部环境/权限卡点请如实停下问用户，优先复用同一轨道已有集成 Worktree）。整轨产出齐备正常收工后总控台会自动送独立审查，并在常规首次未通过时自动把审查原文交回原 Worker 修复（不打扰你）；仅当通过验收、子产出待集成、遇阻/部分交付、触碰红线、或连续未通过超限时才唤醒你介入决策。如需手动派修复或手动送审，仍可调用 ct_dispatch_worker 与 ct_request_review。",
       "- 严禁主动轮询盯梢：派单或送审后请立即结束当前回复轮次等待事件通知，严禁调用 sleep，也严禁循环调用 get_agent_activity、ct_get_status 或 git log 等待子任务完成。",
       "- 没有契约的日常派单由你自己写：写清目标、边界和怎样算完成即可，实现方式留给 Worker；你的技术判断写成「线索」而不是要求，不写「必须通过」「务必清零」这类话。Worker 报告做不到或发现你的前提有误，是有效交付。",
       "- 会话与工作区回收边界：由 ct_dispatch_worker 派出的契约 Worker 与独立审查者由总控台自动管理 24h 返工复用与归档，严禁你手动对它们调用 archive_agent（否则会破坏首轮返工复用并引发重复唤醒）；仅你自己临时创建的非契约调研/只读子会话，在读完结果且不再追问后顺手调用 archive_agent 归档。临时 Worktree 分支合入主干或废弃后，顺手调用 archive_workspace 回收工作区，避免工作区无限堆积。",

@@ -26,6 +26,11 @@ export const configSchema = z.object({
   // Off by default: the review is already isolated by its own session, checkout and brief.
   reviewerProviderMustDiffer: z.boolean().default(false),
   failStreakHalt: num.default(5),
+  // Maximum partial-deliverable sub-workers allowed on a locked contract before requiring
+  // whole-track integration or an independent review round.
+  maxScopedWorkersBeforeReview: z.number().int().min(2).max(50).default(8),
+  // Maximum unarchived dedicated worktree workspaces allowed simultaneously on one track.
+  maxOpenWorktreesPerTrack: z.number().int().min(2).max(30).default(6),
   // Routine FAIL rounds the plugin automatically sends back to the Worker before waking Chief (0 = off).
   autoFixRounds: z.number().int().min(0).max(3).default(1),
   autoSyncMain: z.boolean().default(true),
@@ -111,6 +116,8 @@ export const contractSchema = z.object({
   attempts: z.number().int().nonnegative().default(0),
   failStreak: z.number().int().nonnegative().default(0),
   halted: z.boolean().default(false),
+  resumedAtUtc: z.string().nullable().default(null),
+  scopedResetAfterWorkerId: z.string().nullable().default(null),
   // Set when the track is done. An archived contract is kept for the record only.
   archivedAtUtc: z.string().nullable().default(null),
   history: z

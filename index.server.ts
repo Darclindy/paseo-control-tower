@@ -34,10 +34,13 @@ import {
   hasDisputedClaims,
   insightText,
   isPartialDeliverableSlice,
+  isUnsupportedReviewerProvider,
   liveContracts,
   oversizedContractHint,
   providerFamily,
+  rankToolCapableProviders,
   recheckBrief,
+  scopedWorkersSinceLastReview,
   workerBrief,
   fixBrief,
   contractText,
@@ -54,6 +57,7 @@ import {
   fetchRemote,
   inspectRepo,
   isCommitMerged,
+  isWorktreeIntegrated,
   remoteBaseRef,
   removeReviewCheckout,
   resolveCommit,
@@ -202,16 +206,18 @@ export default function contribute(server: PluginServerContext) {
     }
     const chiefFamily = chiefProvider ? providerFamily(chiefProvider) : "";
     const candidates: string[] = [];
-    if (defaultReviewer.trim()) candidates.push(defaultReviewer.trim());
+    if (defaultReviewer.trim() && !isUnsupportedReviewerProvider(defaultReviewer))
+      candidates.push(defaultReviewer.trim());
     let hasSnapshot = false;
     try {
       const snap = await paseo.providers?.snapshot?.({ cwd: cwd || undefined });
       if (snap?.entries?.length) {
         hasSnapshot = true;
-        for (const entry of snap.entries) {
-          if (entry.status === "ready" && entry.enabled !== false) {
-            candidates.push(entry.provider);
-          }
+        const ready = rankToolCapableProviders(
+          snap.entries.filter((e) => e.status === "ready" && e.enabled !== false),
+        );
+        for (const entry of ready) {
+          candidates.push(entry.provider);
         }
       }
     } catch {
@@ -224,8 +230,11 @@ export default function contribute(server: PluginServerContext) {
       const cross = candidates.find((c) => providerFamily(c) !== chiefFamily);
       if (cross) return resolveProviderSpec(cross, paseo, cwd);
     }
+    const fallbackChief = !isUnsupportedReviewerProvider(chiefProvider)
+      ? chiefProvider
+      : "";
     return resolveProviderSpec(
-      candidates[0] || chiefProvider || "antigravity",
+      candidates[0] || fallbackChief || "antigravity",
       paseo,
       cwd,
     );
@@ -265,7 +274,7 @@ export default function contribute(server: PluginServerContext) {
     const c = contractOf(s, track);
     const configured = [c?.locked?.reviewer, cfg.reviewerProvider]
       .map((x) => (x ?? "").trim())
-      .filter((x, i, a) => x && a.indexOf(x) === i);
+      .filter((x, i, a) => x && a.indexOf(x) === i && !isUnsupportedReviewerProvider(x));
     const used = new Set<string>();
     if (cfg.reviewerProviderMustDiffer) {
       for (const w of s.workers.filter((x) => x.track === track).slice(-8)) {
@@ -286,8 +295,10 @@ export default function contribute(server: PluginServerContext) {
     }
     try {
       const snap = await paseo.providers?.snapshot?.({ cwd: cwd || undefined });
-      const ready = (snap?.entries ?? []).filter(
-        (e) => e.status === "ready" && e.enabled !== false,
+      const ready = rankToolCapableProviders(
+        (snap?.entries ?? []).filter(
+          (e) => e.status === "ready" && e.enabled !== false,
+        ),
       );
       const cross = cfg.reviewerProviderMustDiffer
         ? ready.find((e) => !used.has(providerFamily(e.provider)))
@@ -301,6 +312,7 @@ export default function contribute(server: PluginServerContext) {
         const chiefInfo = await paseo.agents.ref(s.chief.agentId).refresh();
         if (
           chiefInfo?.agent.provider &&
+          !isUnsupportedReviewerProvider(chiefInfo.agent.provider) &&
           (!cfg.reviewerProviderMustDiffer ||
             !used.has(providerFamily(chiefInfo.agent.provider)))
         ) {
@@ -333,15 +345,36 @@ export default function contribute(server: PluginServerContext) {
         closeRetryState.delete(id);
         return;
       }
+      const currentCfg = await config();
       const c = contractOf(current, w.track);
-      const partialSlice =
-        c?.locked && isPartialDeliverableSlice(c, w.assignedDeliverables)
-          ? `本单负责子产出：${w.assignedDeliverables!.join("、")}（待整轨全部产出集成齐备后再送独立验收）`
+      const isPartial = Boolean(
+        c?.locked && isPartialDeliverableSlice(c, w.assignedDeliverables),
+      );
+      const partialSlice = isPartial
+        ? `本单负责子产出：${w.assignedDeliverables!.join("、")}（待整轨全部产出集成齐备后再送独立验收）`
+        : "";
+      const scopedCount = isPartial
+        ? scopedWorkersSinceLastReview(current, w.track)
+        : 0;
+      const scopedWarn =
+        isPartial &&
+        scopedCount >= Math.max(2, currentCfg.maxScopedWorkersBeforeReview - 2)
+          ? `⚠️ 子工单收敛提醒：轨道「${w.track}」本轮已派发 ${scopedCount}/${currentCfg.maxScopedWorkersBeforeReview} 个子产出切片工单；达到上限后将禁止继续拆分子切片，请尽快收拢整轨集成送审，或把真实外部卡点直接汇报给用户。`
+          : "";
+      const hasSiblingActive = current.workers.some(
+        (x) => x.track === w.track && x.status === "active",
+      );
+      const denoiseHint =
+        !autoReviewError &&
+        (w.outcome ?? "completed") === "completed" &&
+        (isPartial || hasSiblingActive)
+          ? "💬 主对话降噪提示：本次为轨道中途子步骤收工；若无需用户拍板，请直接安排后续合流或等待在跑同轨工单，对用户回复保持 1~2 句极简摘要即可，切勿每单展开长篇汇报。"
           : "";
       const text = [
         `🔔 Worker 收工 [${w.track}] ${w.outcome ?? "completed"}（workerId=${id}，agentId=${w.agentId}）`,
         `任务：${w.goal.slice(0, 300)}`,
         partialSlice,
+        scopedWarn,
         w.deliveredCommit && `工作区 HEAD：${w.deliveredCommit}`,
         w.uncommittedAtClose && `未提交改动：${w.uncommittedAtClose} 处`,
         ...(w.delivered ?? []).map((d) => `${d.evidenceId}：${d.where}`),
@@ -349,6 +382,7 @@ export default function contribute(server: PluginServerContext) {
         autoReviewError
           ? `⚠️ 自动送审未能启动（${autoReviewError}），已转交你接手：请传入可用异源模型或处理上述问题后调用 ct_request_review 送审。`
           : "",
+        denoiseHint,
         "租约已释放。请核对交付和未解决项，再按任务约定继续。收工不代表验收通过。",
       ].filter(Boolean).join("\n");
       await paseo.agents.ref(current.chief.agentId).send(text, { activeTurnBehavior: "queue" });
@@ -1080,6 +1114,64 @@ export default function contribute(server: PluginServerContext) {
       const ws = await paseo.workspaces.ref(d.workspaceId).refresh();
       const worktree = ws?.workspaceDirectory || "";
       if (!worktree) throw Error("找不到目标工作区的目录：请先创建工作区，再把它的 ID 传进来");
+      const rootForWt = current.root || resolvedRoot;
+      const isDedicatedWorktree =
+        d.workspaceId !== current.chief?.workspaceId &&
+        (!rootForWt || normRoot(worktree) !== normRoot(rootForWt));
+      if (isDedicatedWorktree) {
+        const candidateWids = [
+          ...new Set(
+            current.workers
+              .filter(
+                (w) =>
+                  w.track === d.track &&
+                  w.workspaceId &&
+                  w.workspaceId !== current.chief?.workspaceId &&
+                  !w.workspaceArchived &&
+                  (!rootForWt || normRoot(w.worktree) !== normRoot(rootForWt)),
+              )
+              .map((w) => w.workspaceId!),
+          ),
+        ];
+        if (
+          candidateWids.length >= cfg.maxOpenWorktreesPerTrack &&
+          !candidateWids.includes(d.workspaceId)
+        ) {
+          const goneWids = new Set<string>();
+          for (const wid of candidateWids) {
+            try {
+              const info = await paseo.workspaces.ref(wid).refresh();
+              const dir = info?.workspaceDirectory ?? "";
+              if (!info || info.archivingAt || (dir && rootForWt && existsSync(rootForWt) && !existsSync(dir))) {
+                goneWids.add(wid);
+              }
+            } catch {
+              goneWids.add(wid);
+            }
+          }
+          if (goneWids.size) {
+            store.update(scopeId, (s) => {
+              for (const w of s.workers)
+                if (w.workspaceId && goneWids.has(w.workspaceId))
+                  w.workspaceArchived = true;
+            });
+          }
+          const liveWids = candidateWids.filter((wid) => !goneWids.has(wid));
+          if (liveWids.length >= cfg.maxOpenWorktreesPerTrack) {
+            const activeWids = new Set(
+              store
+                .read(scopeId)
+                .workers.filter((w) => w.status === "active" && w.workspaceId)
+                .map((w) => w.workspaceId!),
+            );
+            const idleWids = liveWids.filter((wid) => !activeWids.has(wid));
+            const hintList = (idleWids.length ? idleWids : liveWids).slice(-5).join("、");
+            throw Error(
+              `轨道「${d.track}」当前已累积 ${liveWids.length} 个未归档的独立 Worktree 工作区（上限 ${cfg.maxOpenWorktreesPerTrack} 个），禁止为每个微任务继续新建一次性 Worktree：请直接复用该轨道现有工作区（${hintList}），或先将已合入/废弃分支通过 archive_workspace 归档后再派新工作区`,
+            );
+          }
+        }
+      }
       const resolvedWorkerProvider = await resolveProviderSpec(
         d.provider,
         paseo,
@@ -1166,11 +1258,23 @@ export default function contribute(server: PluginServerContext) {
       const who = sameWorker
         ? `已把修复交回原 Worker（agentId=${agentId}）`
         : `已派出 Worker（${resolvedWorkerProvider}，agentId=${agentId}）`;
+      const updatedAfterDispatch = store.read(scopeId);
+      const isPartialDispatch = Boolean(
+        c.locked && isPartialDeliverableSlice(c, d.deliverables),
+      );
+      const scopedUsed = isPartialDispatch
+        ? scopedWorkersSinceLastReview(updatedAfterDispatch, d.track)
+        : 0;
+      const scopedDispatchHint =
+        isPartialDispatch &&
+        scopedUsed >= Math.max(2, cfg.maxScopedWorkersBeforeReview - 2)
+          ? ` ⚠️ 子工单收敛提醒：本轨本轮已派发 ${scopedUsed}/${cfg.maxScopedWorkersBeforeReview} 个子产出切片工单；达到上限后将禁止继续拆分子切片，请尽快收拢整轨集成并送审。`
+          : "";
       return {
-        state: store.read(scopeId),
+        state: updatedAfterDispatch,
         brief: failed.length
-          ? `${who}。修复任务书由总控台生成：审查者的发现原文、要求它自己确认根因并排查同类问题${failed.length >= 2 ? "；因为已连续未通过，要求它先找共同根源再动手" : ""}。不要再另发消息向它转述判决、指定修法或给出期望结果。修复提交后用 ct_request_review 申请复验。`
-          : `${who}。任务书由总控台按契约生成：目标、边界、红线和必须交付的产出；验收度量没有给它。它状态变化时你会收到通知，无需再向它复述契约。`,
+          ? `${who}。修复任务书由总控台生成：审查者的发现原文、要求它自己确认根因并排查同类问题${failed.length >= 2 ? "；因为已连续未通过，要求它先找共同根源再动手" : ""}。不要再另发消息向它转述判决、指定修法或给出期望结果。修复提交后用 ct_request_review 申请复验。${scopedDispatchHint}`
+          : `${who}。任务书由总控台按契约生成：目标、边界、红线和必须交付的产出；验收度量没有给它。它状态变化时你会收到通知，无需再向它复述契约。${scopedDispatchHint}`,
       };
     }
 
@@ -1212,7 +1316,12 @@ export default function contribute(server: PluginServerContext) {
           : undefined;
       // The same reviewer keeps re-checking for as long as the track is allowed to keep trying:
       // it carries what it learned in the earlier rounds.
-      if (last && prevSeat && prevSeat.round < cfg.failStreakHalt) {
+      if (
+        last &&
+        prevSeat &&
+        prevSeat.round < cfg.failStreakHalt &&
+        !isUnsupportedReviewerProvider(prevSeat.provider)
+      ) {
         let alive = false;
         try {
           const info = await paseo.agents.ref(prevSeat.agentId).refresh();
@@ -1287,34 +1396,63 @@ export default function contribute(server: PluginServerContext) {
       // Who reviews: the contract's own choice first, then what the caller asked for, then the
       // default from the settings. When reviewer and Worker must differ, the first of these
       // that does is used, so a clashing default does not stall the review.
-      const candidates = [c.locked?.reviewer, d.provider, cfg.reviewerProvider]
+      if (d.provider?.trim() && isUnsupportedReviewerProvider(d.provider))
+        throw Error(
+          `审查模型「${d.provider.trim()}」（${providerFamily(d.provider)}）暂不支持注入总控台的 ct_submit_verdict 判决工具，无法完成独立验收：请在 provider 里改传支持插件工具的模型来源（如 antigravity、claude 或 codex）`,
+        );
+      const rawCandidates = [c.locked?.reviewer, d.provider, cfg.reviewerProvider]
         .map((x) => (x ?? "").trim())
         .filter((x, i, a) => x && a.indexOf(x) === i);
+      if (!rawCandidates.length)
+        throw Error(
+          "未指定审查者模型：请传 provider（如 antigravity、claude 或 codex），或在契约里写明审查模型，或由用户在总控台设置里填写默认审查模型",
+        );
+      const candidates = rawCandidates.filter(
+        (x) => !isUnsupportedReviewerProvider(x),
+      );
       if (!candidates.length)
         throw Error(
-          "未指定审查者模型：请传 provider（如 codex/gpt-5.4），或在契约里写明审查模型，或由用户在总控台设置里填写默认审查模型",
+          `当前配置的审查模型（${rawCandidates.join("、")}）暂不支持注入总控台的 ct_submit_verdict 判决工具：请在 provider 里显式传支持插件工具的模型来源（如 antigravity、claude 或 codex）`,
         );
       let provider = candidates[0];
+      const rootDir = current.root || resolvedRoot;
       if (cfg.reviewerProviderMustDiffer) {
         const used = new Set<string>();
         for (const w of current.workers
           .filter((x) => x.track === d.track)
           .slice(-8)) {
-          try {
-            const info = await paseo.agents.ref(w.agentId).refresh();
-            if (info?.agent.provider) used.add(providerFamily(info.agent.provider));
-          } catch {
-            // A vanished worker cannot be compared; the verdict-time check still applies.
+          if (w.provider) used.add(providerFamily(w.provider));
+          else {
+            try {
+              const info = await paseo.agents.ref(w.agentId).refresh();
+              if (info?.agent.provider) used.add(providerFamily(info.agent.provider));
+            } catch {
+              // A vanished worker cannot be compared; the verdict-time check still applies.
+            }
           }
         }
-        const free = candidates.find((x) => !used.has(providerFamily(x)));
+        let free = candidates.find((x) => !used.has(providerFamily(x)));
+        if (!free && !d.provider?.trim()) {
+          try {
+            const snap = await paseo.providers?.snapshot?.({
+              cwd: rootDir || undefined,
+            });
+            const snapCross = rankToolCapableProviders(
+              (snap?.entries ?? []).filter(
+                (e) => e.status === "ready" && e.enabled !== false,
+              ),
+            ).find((e) => !used.has(providerFamily(e.provider)));
+            if (snapCross) free = snapCross.provider;
+          } catch {
+            // Test mocks may omit providers.snapshot
+          }
+        }
         if (!free)
           throw Error(
-            `审查者不能与该轨道执行者使用同一模型来源（${[...used].join("、")}），而可选的审查模型（${candidates.join("、")}）都与之相同：请在 provider 里传一个不同来源的模型再调用一次，不需要用户改设置`,
+            `审查者不能与该轨道执行者使用同一模型来源（${[...used].join("、")}），而可选的审查模型（${candidates.join("、")}）都与之相同：请在 provider 里传一个不同来源的模型（如 antigravity、claude 或 codex，勿选不支持插件工具的 opencode / pi）再调用一次，不需要用户改设置`,
           );
         provider = free;
       }
-      const rootDir = current.root || resolvedRoot;
       provider = await resolveProviderSpec(provider, paseo, rootDir);
       const agentId = randomUUID();
       const title = `验收 · ${d.track} · 第 ${c.revision} 版`;
@@ -2780,8 +2918,9 @@ export default function contribute(server: PluginServerContext) {
           }
           // Settled Worktree workspace auto-archive: once all workers in a dedicated worktree
           // workspace are closed & archived, no active base/reviewer references it, its tree is
-          // clean, and its contract is archived or its HEAD is merged into main, archive the
-          // workspace so Paseo does not accumulate dozens of idle git watchers.
+          // clean, and its contract is archived or its HEAD is merged into main or integrated
+          // into another branch, archive the workspace so Paseo does not accumulate dozens of
+          // idle git watchers.
           if (scanTick % 4 === 1 && s.root && typeof paseo.workspaces?.archive === "function") {
             const latestState = store.read(s.workspaceId);
             const rootNorm = normRoot(s.root);
@@ -2789,8 +2928,23 @@ export default function contribute(server: PluginServerContext) {
               .map((b) => normRoot(isAbsolute(b.location) ? b.location : join(s.root, b.location)))
               .filter(Boolean);
             const checkedWorkspaces = new Set<string>();
+            let archivedThisPass = 0;
+            const MAX_WORKTREE_ARCHIVES_PER_PASS = 15;
+            const hasBlockingRef = (wid: string, wtNorm: string) =>
+              latestState.reviewers.some(
+                (r) =>
+                  !r.verdictId &&
+                  !r.closedReason &&
+                  (r.workspaceId === wid || (r.worktree && normRoot(r.worktree) === wtNorm)),
+              ) ||
+              activeBaseNorms.some(
+                (bn) =>
+                  bn === wtNorm ||
+                  bn.startsWith(wtNorm + "/") ||
+                  wtNorm.startsWith(bn + "/"),
+              );
             for (const w of latestState.workers) {
-              if (closed) return;
+              if (closed || archivedThisPass >= MAX_WORKTREE_ARCHIVES_PER_PASS) break;
               const wid = w.workspaceId;
               if (!wid || wid === latestState.chief?.workspaceId || w.workspaceArchived) continue;
               if (checkedWorkspaces.has(wid)) continue;
@@ -2799,33 +2953,21 @@ export default function contribute(server: PluginServerContext) {
               if (!wtNorm || wtNorm === rootNorm) continue;
               const wsWorkers = latestState.workers.filter((x) => x.workspaceId === wid);
               if (!wsWorkers.every((x) => x.status === "closed" && x.agentArchived)) continue;
-              if (
-                latestState.reviewers.some(
-                  (r) =>
-                    !r.verdictId &&
-                    !r.closedReason &&
-                    (r.workspaceId === wid || (r.worktree && normRoot(r.worktree) === wtNorm)),
-                )
-              )
-                continue;
-              if (
-                activeBaseNorms.some(
-                  (bn) => bn === wtNorm || bn.startsWith(wtNorm + "/") || wtNorm.startsWith(bn + "/"),
-                )
-              )
-                continue;
+              if (hasBlockingRef(wid, wtNorm)) continue;
               const delivery = await worktreeDelivery(s.root, w.worktree);
               if (!delivery || delivery.dirty > 0) continue;
               const tracksOnWs = [...new Set(wsWorkers.map((x) => x.track))];
               const allTracksArchived =
                 tracksOnWs.length > 0 &&
                 tracksOnWs.every((tName) => Boolean(contractOf(latestState, tName)?.archivedAtUtc));
-              const merged = allTracksArchived
+              const integrated = allTracksArchived
                 ? true
-                : (await isCommitMerged(s.root, delivery.head)) === true;
-              if (!merged) continue;
+                : (await isCommitMerged(s.root, delivery.head)) === true ||
+                  (await isWorktreeIntegrated(s.root, w.worktree, delivery.head)) === true;
+              if (!integrated) continue;
               try {
                 await paseo.workspaces.archive(wid);
+                archivedThisPass++;
                 store.update(s.workspaceId, (x) => {
                   for (const item of x.workers)
                     if (item.workspaceId === wid) item.workspaceArchived = true;
@@ -2840,6 +2982,109 @@ export default function contribute(server: PluginServerContext) {
                 } else {
                   console.warn("Control Tower worker workspace archive", wid, e);
                 }
+              }
+            }
+            // Also reclaim idle project git worktrees whose closed worker entries aged out past
+            // MAX_CLOSED, provided the project is governed, the worktree has been idle >= 10m,
+            // has zero active agents, is clean, and its HEAD is already integrated into another branch.
+            const governedProject =
+              s.workspaceId.startsWith("project:") &&
+              Boolean(
+                latestState.chief ||
+                  latestState.previousChiefAgentId ||
+                  latestState.contracts.length,
+              );
+            if (
+              !closed &&
+              governedProject &&
+              archivedThisPass < MAX_WORKTREE_ARCHIVES_PER_PASS &&
+              typeof paseo.workspaces.list === "function" &&
+              typeof paseo.agents?.list === "function"
+            ) {
+              try {
+                const projectId = s.workspaceId.slice("project:".length);
+                const wsList = await paseo.workspaces.list({
+                  includeBackground: true,
+                  filter: { projectId, includeBackground: true },
+                  page: { limit: 200 },
+                });
+                const busyWorkspaceIds = new Set<string>();
+                let agentCursor: string | undefined;
+                let agentListComplete = true;
+                for (let pageIdx = 0; pageIdx < 10; pageIdx++) {
+                  const agPage = await paseo.agents.list({
+                    scope: "active",
+                    includeBackground: true,
+                    page: { limit: 200, ...(agentCursor ? { cursor: agentCursor } : {}) },
+                  });
+                  for (const entry of agPage.entries ?? []) {
+                    if (entry.agent?.workspaceId && !entry.agent.archivedAt) {
+                      busyWorkspaceIds.add(entry.agent.workspaceId);
+                    }
+                  }
+                  if (!agPage.pageInfo?.hasMore) break;
+                  if (!agPage.pageInfo.nextCursor) {
+                    agentListComplete = false;
+                    break;
+                  }
+                  agentCursor = agPage.pageInfo.nextCursor;
+                  if (pageIdx === 9) agentListComplete = false;
+                }
+                if (agentListComplete) {
+                  const nowMs = Date.now();
+                  for (const wsEntry of wsList.entries ?? []) {
+                    if (closed || archivedThisPass >= MAX_WORKTREE_ARCHIVES_PER_PASS) break;
+                    if (
+                      wsEntry.workspaceKind !== "worktree" ||
+                      wsEntry.id === latestState.chief?.workspaceId ||
+                      checkedWorkspaces.has(wsEntry.id) ||
+                      wsEntry.pinnedAt ||
+                      wsEntry.archivingAt ||
+                      wsEntry.status === "running" ||
+                      wsEntry.status === "needs_input" ||
+                      busyWorkspaceIds.has(wsEntry.id)
+                    )
+                      continue;
+                    const actMs = wsEntry.activityAt ? Date.parse(wsEntry.activityAt) : NaN;
+                    const creMs = wsEntry.createdAt ? Date.parse(wsEntry.createdAt) : NaN;
+                    const lastTouchMs = Number.isFinite(actMs) && Number.isFinite(creMs)
+                      ? Math.max(actMs, creMs)
+                      : Number.isFinite(actMs)
+                        ? actMs
+                        : creMs;
+                    // Grace period prevents racing a freshly created workspace before Chief dispatches onto it.
+                    if (!Number.isFinite(lastTouchMs) || nowMs - lastTouchMs < 10 * 60000) continue;
+                    const wsDir = wsEntry.workspaceDirectory ?? "";
+                    const wtNorm = wsDir ? normRoot(wsDir) : "";
+                    if (!wtNorm || wtNorm === rootNorm || isReviewCheckoutRoot(wsDir)) continue;
+                    if (
+                      latestState.workers.some(
+                        (x) =>
+                          (x.workspaceId === wsEntry.id || normRoot(x.worktree) === wtNorm) &&
+                          (x.status === "active" || !x.agentArchived),
+                      )
+                    )
+                      continue;
+                    if (hasBlockingRef(wsEntry.id, wtNorm)) continue;
+                    const delivery = await worktreeDelivery(s.root, wsDir);
+                    if (!delivery || delivery.dirty > 0) continue;
+                    const integrated =
+                      (await isCommitMerged(s.root, delivery.head)) === true ||
+                      (await isWorktreeIntegrated(s.root, wsDir, delivery.head)) === true;
+                    if (!integrated) continue;
+                    try {
+                      await paseo.workspaces.archive(wsEntry.id);
+                      archivedThisPass++;
+                    } catch (e) {
+                      const msg = String((e as Error)?.message ?? e);
+                      if (!/not found|already archived|404/i.test(msg)) {
+                        console.warn("Control Tower project worktree archive", wsEntry.id, e);
+                      }
+                    }
+                  }
+                }
+              } catch (e) {
+                console.warn("Control Tower project worktree sweep", s.workspaceId, e);
               }
             }
           }
@@ -2869,8 +3114,45 @@ export default function contribute(server: PluginServerContext) {
               console.warn("Control Tower delegated archive check", agentId, e);
             }
           }
+          // Reconcile open reviewer seats whose verdicts were submitted via direct RPC (`caller = undefined`),
+          // so they are never misreported as dead/unsubmitted and their review checkouts settle cleanly.
+          if (s.reviewers.some((x) => !x.verdictId && !x.closedReason) && s.verdicts.length) {
+            const linkedIds = new Set(
+              s.reviewers.map((x) => x.verdictId).filter((x): x is string => Boolean(x)),
+            );
+            const unlinkedVerdicts = s.verdicts.filter((v) => !linkedIds.has(v.verdictId));
+            if (unlinkedVerdicts.length) {
+              store.update(s.workspaceId, (x) => {
+                const taken = new Set(
+                  x.reviewers.map((r) => r.verdictId).filter((id): id is string => Boolean(id)),
+                );
+                for (const seat of x.reviewers) {
+                  if (seat.verdictId || seat.closedReason) continue;
+                  const match = x.verdicts.find(
+                    (v) =>
+                      !taken.has(v.verdictId) &&
+                      v.track === seat.track &&
+                      v.revision === seat.revision &&
+                      ((seat.worktree && v.subject.worktree === seat.worktree) ||
+                        (seat.agentId && v.subject.note.includes(seat.agentId)) ||
+                        (seat.commit &&
+                          v.subject.commit &&
+                          (v.subject.commit === seat.commit ||
+                            seat.commit.startsWith(v.subject.commit) ||
+                            v.subject.commit.startsWith(seat.commit)))),
+                  );
+                  if (match) {
+                    seat.verdictId = match.verdictId;
+                    match.reviewerAgentId ??= seat.agentId;
+                    match.reviewerProvider ??= seat.provider || null;
+                    taken.add(match.verdictId);
+                  }
+                }
+              });
+            }
+          }
           // Reviewer liveness watcher: detect dead/archived reviewers before they stall a track or leak checkouts.
-          for (const r of s.reviewers.filter((x) => !x.verdictId && !x.closedReason)) {
+          for (const r of store.read(s.workspaceId).reviewers.filter((x) => !x.verdictId && !x.closedReason)) {
             if (closed) return;
             try {
               const info = await paseo.agents.ref(r.agentId).refresh();
@@ -2945,22 +3227,26 @@ export default function contribute(server: PluginServerContext) {
             });
           }
         // A reviewer's checkout goes once its verdict has settled, or after a day without one.
-        for (const r of s.reviewers.filter((x) => x.worktree)) {
+        const freshForReviewCleanup = store.read(s.workspaceId);
+        for (const r of freshForReviewCleanup.reviewers.filter((x) => x.worktree)) {
           const settledAt = r.verdictId
-            ? s.verdicts.find((v) => v.verdictId === r.verdictId)?.submittedAtUtc
+            ? freshForReviewCleanup.verdicts.find((v) => v.verdictId === r.verdictId)?.submittedAtUtc
             : null;
           // Kept for a day while the track is still failing: the same reviewer re-checks the
-          // fix there, with the data and environment it already has.
-          const contract = s.contracts.find((x) => x.track === r.track);
+          // fix there, with the data and environment it already has (unless the provider cannot
+          // run ct_submit_verdict and will never be reused for a re-check).
+          const contract = freshForReviewCleanup.contracts.find((x) => x.track === r.track);
+          const reusableSeat = !isUnsupportedReviewerProvider(r.provider);
           const open =
+            reusableSeat &&
             contract &&
             !contract.archivedAtUtc &&
-            s.verdicts.filter((v) => v.track === r.track).at(-1)?.overall !== "PASS";
+            freshForReviewCleanup.verdicts.filter((v) => v.track === r.track).at(-1)?.overall !== "PASS";
           const age = Date.now() - Date.parse(settledAt ?? r.createdAtUtc);
           const done =
             r.verdictId && !open ? age > 10 * 60000 : age > 24 * 3600000;
           // A later seat on the same checkout (a re-check in progress) keeps it alive.
-          const newer = s.reviewers.some(
+          const newer = freshForReviewCleanup.reviewers.some(
             (x) =>
               x.worktree === r.worktree &&
               x !== r &&

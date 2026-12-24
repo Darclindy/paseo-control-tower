@@ -322,3 +322,48 @@ export async function isCommitMerged(
     return null;
   }
 }
+
+/**
+ * Whether every commit in a worktree is already reachable from at least one OTHER local
+ * or origin branch in the repository (e.g. merged into an integration branch or main, or
+ * a zero-commit branch sitting on its base branch). False when the worktree holds any
+ * unique unmerged leaf commit or cannot be verified.
+ */
+export async function isWorktreeIntegrated(
+  root: string,
+  worktree: string,
+  head?: string | null,
+): Promise<boolean> {
+  if (!root || !worktree || !existsSync(root) || !existsSync(worktree)) return false;
+  if (norm(worktree) === norm(root)) return false;
+  try {
+    const resolved =
+      (head ? await resolveCommit(root, head) : "") ||
+      (await git(worktree, ["rev-parse", "--verify", "--quiet", "HEAD"]));
+    if (!resolved) return false;
+    const wtBranch = await git(worktree, ["branch", "--show-current"]);
+    const out = await git(root, [
+      "for-each-ref",
+      "--format=%(refname)",
+      `--contains=${resolved}`,
+      "refs/heads/",
+      "refs/remotes/origin/",
+    ]);
+    if (!out) return false;
+    const ownLocal = wtBranch ? `refs/heads/${wtBranch}` : "";
+    const ownRemote = wtBranch ? `refs/remotes/origin/${wtBranch}` : "";
+    const otherRefs = out
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(
+        (r) =>
+          r &&
+          r !== "refs/remotes/origin/HEAD" &&
+          r !== ownLocal &&
+          r !== ownRemote,
+      );
+    return otherRefs.length > 0;
+  } catch {
+    return false;
+  }
+}
